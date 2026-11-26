@@ -8,10 +8,7 @@
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub fn choose(n: u8, k: i8) -> u8 {
-    if k < 0 {
-        return 0;
-    }
+pub fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 
@@ -52,9 +49,9 @@ mod tests {
     fn test_choose_symmetry_and_identities() {
         for n in 0..=8 {
             assert_eq!(choose(n, 0), 1);
-            assert_eq!(choose(n, n as i8), 1);
-            for k in 0..=n as i8 {
-                assert_eq!(choose(n, k), choose(n, n as i8 - k));
+            assert_eq!(choose(n, n), 1);
+            for k in 0..=n {
+                assert_eq!(choose(n, k), choose(n, n - k));
             }
         }
     }
@@ -62,8 +59,6 @@ mod tests {
     #[test]
     fn test_choose_negative_and_k_gt_n() {
         assert_eq!(choose(0, 2), 0);
-        assert_eq!(choose(4, -1), 0);
-        assert_eq!(choose(0, -5), 0);
         assert_eq!(choose(3, 5), 0);
         assert_eq!(choose(0, 8), 0);
     }

@@ -9,7 +9,7 @@ use std::{
 };
 
 #[cfg(test)]
-use crate::solver::cell::{CellFlags, CellNeighbors};
+use crate::solver::cell::{CellFlags, NeighborSets};
 use crate::{
     InferredValue,
     solver::{
@@ -36,33 +36,41 @@ mod utils;
 /// Represents the state of a Minesweeper board and its active solving partitions.
 #[derive(Debug, Clone)]
 pub struct MineField {
-    /// Width of the board in cells, including the shared border column of `WALL` cells (`width + 1`).
+    /// Width of the board in cells, including the shared border column of `WALL` cells (`width +
+    /// 1`).
     width_with_border: u32,
-    /// Height of the board in cells, including the top and bottom border rows of `WALL` cells (`height + 2`).
+    /// Height of the board in cells, including the top and bottom border rows of `WALL` cells
+    /// (`height + 2`).
     height_with_border: u32,
     /// Precomputed signed index offsets for all 8 compass neighbors (`NW..SE`).
     neighbor_offsets: [i32; 8],
     /// Total number of mines on the board.
     mine_count: Option<u32>,
-    /// Row-major contiguous array of packed 8-byte per-cell state (neighbor masks, partition ID, value, flags).
+    /// Row-major contiguous array of packed 8-byte per-cell state (neighbor masks, partition ID,
+    /// value, flags).
     cells: Box<[Cell]>,
-    /// Active board partitions, mapping each [`PartitionId`] to its [`Partition`] metadata (seed cell and size).
+    /// Active board partitions, mapping each [`PartitionId`] to its [`Partition`] metadata (seed
+    /// cell and size).
     partitions: HashMap<PartitionId, Partition, FastNumberHasherBuilder>,
     /// Next unique ID to assign to a newly walked partition.
     next_partition_id: PartitionId,
     /// User-supplied cell updates waiting to be applied by [`MineField::index_pending`].
     pending: Vec<IndexedCellValue>,
-    /// Queue of opened (or formerly opened) cells whose breaking changes require inferences in their connected components to be reset.
+    /// Queue of opened (or formerly opened) cells whose breaking changes require inferences in
+    /// their connected components to be reset.
     desolved_queue: GuardedQueue<{ FlagMask::DESOLVE_FLAG.mask() }>,
-    /// Reusable scratch buffer used by [`MineField::process_desolved`] (lazily allocated on first desolve).
+    /// Reusable scratch buffer used by [`MineField::process_desolved`] (lazily allocated on first
+    /// desolve).
     desolve_buf: Vec<CellIdx>,
     /// Reusable BFS buffers used by [`MineField::partition`] to collect partition members.
     partition_opened_buf: Vec<CellIdx>,
     partition_unknown_buf: Vec<CellIdx>,
-    /// Queue of cells (typically satisfying [`CellValue::is_opened`]) whose neighbors may have become trivially solvable;
-    /// non-open cells forwarded from `desolved_queue` are skipped for solving and forwarded to `pending_partition_queue`.
+    /// Queue of cells (typically satisfying [`CellValue::is_opened`]) whose neighbors may have
+    /// become trivially solvable; non-open cells forwarded from `desolved_queue` are skipped for
+    /// solving and forwarded to `pending_partition_queue`.
     solved_queue: GuardedQueue<{ FlagMask::SOLVED_QUEUE.mask() }>,
-    /// Queue of opened or unknown cells whose connected frontier needs to be partitioned, repartitioned, or reset to unpartitioned.
+    /// Queue of opened or unknown cells whose connected frontier needs to be partitioned,
+    /// repartitioned, or reset to unpartitioned.
     pending_partition_queue: GuardedQueue<{ FlagMask::PENDING_PARTITION.mask() }>,
     /// Performance and step counters recorded during solving.
     metrics: Metrics,
@@ -158,11 +166,13 @@ impl MineField {
         Ok(field)
     }
 
-    /// Creates a new [`MineField`] with dimensions inferred from `field_spec` and populates its initial cells.
+    /// Creates a new [`MineField`] with dimensions inferred from `field_spec` and populates its
+    /// initial cells.
     ///
-    /// The board's `width` and `height` are determined by the maximum `x + 1` and `y + 1` coordinates
-    /// encountered across all rows in `field_spec` (including `'.'` and `' '` characters).
-    /// Leading whitespace on each row is trimmed, so use `'.'` to represent a leading unspecified cell.
+    /// The board's `width` and `height` are determined by the maximum `x + 1` and `y + 1`
+    /// coordinates encountered across all rows in `field_spec` (including `'.'` and `' '`
+    /// characters). Leading whitespace on each row is trimmed, so use `'.'` to represent a leading
+    /// unspecified cell.
     ///
     /// # Examples
     ///
@@ -187,9 +197,11 @@ impl MineField {
     /// # Panics
     ///
     /// Panics if:
-    /// - `field_spec` contains any character outside `'0'..='8'`, `'*'`, `'x'`, `'#'`, `'_'`, `'@'`, `'.'`, `' '`, or `'\n'`.
-    /// * The parsed board dimensions or `mine_count` fail [`MineField::new`] / [`MineField::with_mine_count`]
-    ///   validation (e.g., an empty spec or `mine_count > width * height`).
+    /// - `field_spec` contains any character outside `'0'..='8'`, `'*'`, `'x'`, `'#'`, `'_'`,
+    ///   `'@'`, `'.'`, `' '`, or `'\n'`.
+    /// * The parsed board dimensions or `mine_count` fail [`MineField::new`] /
+    ///   [`MineField::with_mine_count`] validation (e.g., an empty spec or `mine_count > width *
+    ///   height`).
     #[track_caller]
     pub fn create(field_spec: &str) -> MineField {
         let (width, height, cell_iter) = Self::cells_and_size_from_spec(field_spec);
@@ -236,7 +248,8 @@ impl MineField {
         self.cells[self.cell_idx(p)].value.into()
     }
 
-    /// Applies a batch of cell updates to an existing [`MineField`] using the ASCII `field_spec` format.
+    /// Applies a batch of cell updates to an existing [`MineField`] using the ASCII `field_spec`
+    /// format.
     ///
     /// Coordinates with `'.'` or `' '` are filtered out and left unmodified on `field`. Coordinates
     /// with `'_'`, `'x'`, or `'#'` are explicitly set to
@@ -295,17 +308,20 @@ impl MineField {
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::CoordinatesOutOfBounds`] if `cell.point` is outside the board dimensions.
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] if `cell.point` is outside the board
+    /// dimensions.
     #[track_caller]
     pub fn set_cell(&mut self, cell: UserCell) -> Result<(), SolverError> {
         self.set_cells([cell])
     }
 
-    /// Updates a batch of [`crate::Cell`]s and runs a single solver pass after all updates are applied.
+    /// Updates a batch of [`crate::Cell`]s and runs a single solver pass after all updates are
+    /// applied.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::CoordinatesOutOfBounds`] if any cell in `cells` lies outside the board.
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] if any cell in `cells` lies outside the
+    /// board.
     pub fn set_cells(
         &mut self,
         cells: impl IntoIterator<Item = UserCell>,
@@ -394,10 +410,9 @@ impl MineField {
 
         // Update the new value and all neighbor back references
         self.cells[idx].value = new_value;
-        CellValue::update_neighbors(
+        idx.update_neighbors(
             &mut self.cells,
             self.width_with_border,
-            idx,
             prev_value,
             new_value,
         );
@@ -408,7 +423,8 @@ impl MineField {
             Self::validate_board(self, &pre_change, idx, new_value);
         }
 
-        // If `idx` was previously opened, any partition/solved state recorded under it may be stale.
+        // If `idx` was previously opened, any partition/solved state recorded under it may be
+        // stale.
         if prev_value.is_opened() {
             self.desolved_queue.push(&mut self.cells, idx);
         }
@@ -660,8 +676,7 @@ impl MineField {
                 // walk all opened neighbors
                 self.metrics
                     .inc_neighbor_visits(inferred_neighbors.opened());
-                for opened_idx in
-                    inferred_idx.neighbor_iter(&offsets, inferred_neighbors.opened())
+                for opened_idx in inferred_idx.neighbor_iter(&offsets, inferred_neighbors.opened())
                 {
                     let opened_cell = self.cells[opened_idx];
                     if opened_cell.partition_id != self.next_partition_id {
@@ -842,13 +857,14 @@ impl MineField {
         Point { x: x - 1, y: y - 1 }
     }
 
-    /// Parses `field_spec` into an iterator of [`Cell`] updates, omitting skipped (`'.'` and `' '`) positions.
+    /// Parses `field_spec` into an iterator of [`Cell`] updates, omitting skipped (`'.'` and `' '`)
+    /// positions.
     fn cells_from_spec(field_spec: &str) -> impl Iterator<Item = UserCell> {
         Self::to_cell_iter(Self::spec_to_iter(field_spec))
     }
 
-    /// Parses `field_spec` and returns the inferred `(width, height)` board dimensions along with an
-    /// iterator of [`Cell`] updates for all non-skipped positions.
+    /// Parses `field_spec` and returns the inferred `(width, height)` board dimensions along with
+    /// an iterator of [`Cell`] updates for all non-skipped positions.
     pub(self) fn cells_and_size_from_spec(
         field_spec: &str,
     ) -> (u32, u32, impl Iterator<Item = UserCell> + use<>) {
@@ -872,7 +888,8 @@ impl MineField {
             .filter_map(move |(point, v)| v.map(|value| UserCell { point, value }))
     }
 
-    /// Parses `field_spec` into `(x, y, Option<CellValue>)` tuples for every character position in the spec.
+    /// Parses `field_spec` into `(x, y, Option<CellValue>)` tuples for every character position in
+    /// the spec.
     fn spec_to_iter(field_spec: &str) -> impl Iterator<Item = (Point, Option<UserCellValue>)> {
         fn char_to_value(c: char) -> Option<UserCellValue> {
             match c {
@@ -929,7 +946,8 @@ impl Display for MineField {
 }
 
 impl MineField {
-    /// Rebuilds a fresh [`MineField`] from the non-inferred known cells of this field and solves it from scratch.
+    /// Rebuilds a fresh [`MineField`] from the non-inferred known cells of this field and solves it
+    /// from scratch.
     #[cfg(test)]
     pub(super) fn rebuild_from_scratch(&self) -> Self {
         let mut cells = self.cells.clone();
@@ -1039,8 +1057,9 @@ mod tests {
     /// Asserts structural invariants across the 4 neighbor bitmasks in [`CellNeighbors`]:
     /// - `unknown`, `opened`, `mines`, and `inferred` are subsets of `all()`.
     /// - `unknown`, `opened`, and `mines` are pairwise disjoint.
-    /// - `inferred` cannot overlap with `unknown` or `opened` (only `Cleared` and `Flag` are inferred).
-    fn assert_neighbor_invariants(neighbors: CellNeighbors) {
+    /// - `inferred` cannot overlap with `unknown` or `opened` (only `Cleared` and `Flag` are
+    ///   inferred).
+    fn assert_neighbor_invariants(neighbors: NeighborSets) {
         let all_neighbors = neighbors.all();
         // all direction sets are subsets of all_neighbors
         assert_eq!(neighbors.unknown() | all_neighbors, all_neighbors);
@@ -1138,7 +1157,8 @@ mod tests {
         // 1. Unknown -> Opened(1) on cell 0
         change_cell_value(&mut field, c0, CellValue::for_mine_count(1));
         assert_eq!(field.cells[c0].value, CellValue::for_mine_count(1));
-        // Cell 0's `unknown` mask points to Cell 1 (E), and Cell 1's `opened` mask points to Cell 0 (W)
+        // Cell 0's `unknown` mask points to Cell 1 (E), and Cell 1's `opened` mask points to Cell 0
+        // (W)
         assert_eq!(field.cells[c0].neighbors.unknown(), !!E);
         assert_eq!(field.cells[c1].neighbors.opened(), !!W);
 
@@ -1576,7 +1596,7 @@ mod tests {
         field.update("..\n..\n1");
     }
 
-    fn cell(field: &MineField, x: u32, y: u32) -> (CellValue, CellNeighbors) {
+    fn cell(field: &MineField, x: u32, y: u32) -> (CellValue, NeighborSets) {
         let idx = field.cell_idx(Point { x, y });
         (field.cells[idx].value, field.cells[idx].neighbors)
     }
@@ -1633,7 +1653,8 @@ mod tests {
     #[test]
     fn test_partitioning_and_repartitioning_across_updates() {
         // 5x2 board with Opened(1) at top-left (0, 0) and top-right (4, 0)
-        // Each corner has 3 unknown neighbors (choose(3, 1) = 3 > 1), so neither is trivially solved.
+        // Each corner has 3 unknown neighbors (choose(3, 1) = 3 > 1), so neither is trivially
+        // solved.
         let mut field = MineField::create(
             "1...1
              .....",
@@ -1875,8 +1896,9 @@ mod tests {
     fn test_basic_solve_cascade_multi_step_chain() {
         // 6x1 strip: [(0,0)=1, (1,0)=., (2,0)=2, (3,0)=., (4,0)=1, (5,0)=.]
         // Hop 1: (0,0)=1 has 1 unknown neighbor (1,0) -> infers (1,0) is Mine.
-        // Hop 2: (2,0)=2 now has 1 mine at (1,0), so 1 remaining mine for (3,0) -> infers (3,0) is Mine.
-        // Hop 3: (4,0)=1 now has 1 mine at (3,0), so 0 remaining mines for (5,0) -> infers (5,0) is Safe.
+        // Hop 2: (2,0)=2 now has 1 mine at (1,0), so 1 remaining mine for (3,0) -> infers (3,0) is
+        // Mine. Hop 3: (4,0)=1 now has 1 mine at (3,0), so 0 remaining mines for (5,0) -> infers
+        // (5,0) is Safe.
         let field = MineField::create("1.2.1.");
         let c1 = field.cell_idx(Point::new(1, 0));
         let c3 = field.cell_idx(Point::new(3, 0));
@@ -1953,8 +1975,8 @@ mod tests {
         assert!(field.cells[c0].value.is_safe());
         assert!(field.cells[c2].value.is_safe());
 
-        // Round 4 (Inference-breaking Case B): Directly violate inference on (0,0) by setting it to Mine,
-        // and simultaneously change (1,0) to Opened(1).
+        // Round 4 (Inference-breaking Case B): Directly violate inference on (0,0) by setting it to
+        // Mine, and simultaneously change (1,0) to Opened(1).
         // (2,0) must remain/be recomputed as Safe, and all neighbor/partition invariants must hold.
         field.update("*1");
         assert!(!field.cells[c0].value.is_inferred());
@@ -1974,8 +1996,8 @@ mod tests {
 
     #[test]
     fn test_inference_breaking_update_preserves_untouched_partitions() {
-        // 5x1 strip: [(0,0)=Opened(1), (1,0)=Unknown, (2,0)=Unknown, (3,0)=Unknown, (4,0)=Opened(1)]
-        // Two independent partitions:
+        // 5x1 strip: [(0,0)=Opened(1), (1,0)=Unknown, (2,0)=Unknown, (3,0)=Unknown,
+        // (4,0)=Opened(1)] Two independent partitions:
         // - Left partition {(0,0), (1,0)} infers (1,0) is Mine.
         // - Right partition {(3,0), (4,0)} infers (3,0) is Mine.
         let mut field = MineField::create("1...1");
@@ -2069,8 +2091,8 @@ mod tests {
         assert_eq!(field.recent_invalid().count(), 1);
 
         // Step 2: Reveal (0,0) = Opened(0) on the left side.
-        // Its Opened(0) conflicts with (2,0)=Opened(1), so the left solve pass produces an invalid cell
-        // while the untouched right side keeps its contradiction.
+        // Its Opened(0) conflicts with (2,0)=Opened(1), so the left solve pass produces an invalid
+        // cell while the untouched right side keeps its contradiction.
         field.update("0");
         assert_eq!(field.recent_invalid().count(), 1);
         assert_ne!(
@@ -2079,8 +2101,9 @@ mod tests {
         );
 
         // Step 3: Resolve ONLY the left side by setting (0,0) = Opened(1) and (1,0) = Mine.
-        // Because `recent_invalid` only tracks the latest solve pass (which touched only the left side),
-        // `recent_invalid` is empty while the untouched right side's contradiction remains intact.
+        // Because `recent_invalid` only tracks the latest solve pass (which touched only the left
+        // side), `recent_invalid` is empty while the untouched right side's contradiction remains
+        // intact.
         field.update("1*");
         assert!(field.recent_invalid().next().is_none());
         assert_ne!(
@@ -2094,9 +2117,12 @@ mod tests {
     fn test_repartition_after_basic_solve_splits_via_inferred_mine() {
         // 5x2 board where a bridge is inferred as Mine during process_solved,
         // splitting a single 10-cell partition into two independent 3-cell partitions:
-        // - (2,0)=Opened(3) has only 3 unknown neighbors: (1,1), (2,1), (3,1) -> all 3 inferred as Mine!
-        // - (1,0)=Opened(3) now has 2 inferred mines at (1,1) and (2,1), leaving 1 mine among {(0,0), (0,1)}!
-        // - (3,0)=Opened(3) now has 2 inferred mines at (2,1) and (3,1), leaving 1 mine among {(4,0), (4,1)}!
+        // - (2,0)=Opened(3) has only 3 unknown neighbors: (1,1), (2,1), (3,1) -> all 3 inferred as
+        //   Mine!
+        // - (1,0)=Opened(3) now has 2 inferred mines at (1,1) and (2,1), leaving 1 mine among
+        //   {(0,0), (0,1)}!
+        // - (3,0)=Opened(3) now has 2 inferred mines at (2,1) and (3,1), leaving 1 mine among
+        //   {(4,0), (4,1)}!
         let field = MineField::create(
             ".333.
              .....",
@@ -2328,7 +2354,8 @@ mod tests {
     fn test_non_count_on_solved_queue() {
         let mut field = MineField::create(".11.");
         // Reset both `1` cells to Unknown. Processing the first puts both into `desolved_queue`
-        // and cell #2 into `solved_queue`; resetting the second leaves a non-opened cell in `solved_queue`.
+        // and cell #2 into `solved_queue`; resetting the second leaves a non-opened cell in
+        // `solved_queue`.
         field.update(".__");
         assert!(field.partitions.is_empty());
         for cell in field.cells() {
@@ -2461,7 +2488,8 @@ mod tests {
         let recent_1: Vec<_> = field.recent_inferred().collect();
         assert_eq!(recent_1, vec![Point::new(1, 0)]);
 
-        // Confirming the inferred mine directly keeps inferences unchanged and clears recent_inferred
+        // Confirming the inferred mine directly keeps inferences unchanged and clears
+        // recent_inferred
         field.update(".*..");
         assert!(field.recent_inferred().next().is_none());
 
