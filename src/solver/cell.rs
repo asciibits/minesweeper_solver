@@ -26,7 +26,8 @@ pub(super) fn cell_idx(p: Point, width: u32) -> u32 {
     p.to_index(width)
 }
 
-/// A single cell on the Minesweeper board, pairing its [`Point`] coordinates with its [`UserCellValue`].
+/// A single cell on the Minesweeper board, pairing its [`Point`] coordinates with its
+/// [`UserCellValue`].
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct UserCell {
     /// Grid coordinates of the cell.
@@ -135,6 +136,55 @@ impl CellIdx {
     pub(super) fn val(&self) -> u32 {
         self.0
     }
+
+    /// Applies an in-place XOR across all 8 neighbor [`CellNeighbors`] structs using a
+    /// precomputed 16-entry lookup table indexed by the 4-bit [`CellType`] difference (`prev ^
+    /// new`).
+    ///
+    /// Lane `k` (`0..=7`, corresponding to NW..SE) toggles bit `7 - k` in the neighbor because
+    /// from that neighbor's point of view, `idx` lies in the opposite compass direction.
+    pub(super) fn update_neighbors(
+        &self,
+        cells: &mut [Cell],
+        width: u32,
+        prev_value: CellValue,
+        new_value: CellValue,
+    ) {
+        const TOGGLE_MASKS: [[u32; 8]; 16] = {
+            let mut table = [[0u32; 8]; 16];
+            let mut bits = 0usize;
+            while bits < 16 {
+                let spread = ((bits as u32 * 0x204081) & 0x1010101).to_le();
+                let mut lane = 0usize;
+                while lane < 8 {
+                    table[bits][lane] = spread << (7 - lane);
+                    lane += 1;
+                }
+                bits += 1;
+            }
+            table
+        };
+
+        let i = self.0 as usize;
+        let width = width as usize;
+        let toggle_bits = (prev_value.cell_type().mask() ^ new_value.cell_type().mask()) as usize;
+        let masks = TOGGLE_MASKS[toggle_bits];
+
+        // Single contiguous window covering all 8 neighbors around `i` so LLVM proves every
+        // neighbor offset is in bounds from a single slice check.
+        let start = i
+            .checked_sub(width + 1)
+            .expect("cell index must not lie in top/left border");
+        let window = &mut cells[start..][..2 * width + 3];
+        *window[0].neighbors.as_u32_mut() ^= masks[0];
+        *window[1].neighbors.as_u32_mut() ^= masks[1];
+        *window[2].neighbors.as_u32_mut() ^= masks[2];
+        *window[width].neighbors.as_u32_mut() ^= masks[3];
+        *window[width + 2].neighbors.as_u32_mut() ^= masks[4];
+        *window[2 * width].neighbors.as_u32_mut() ^= masks[5];
+        *window[2 * width + 1].neighbors.as_u32_mut() ^= masks[6];
+        *window[2 * width + 2].neighbors.as_u32_mut() ^= masks[7];
+    }
 }
 
 impl From<u32> for CellIdx {
@@ -176,9 +226,10 @@ impl Display for CellIdx {
 ///
 /// # Invariants & Predicates
 ///
-/// - `is_safe()` (test-only helper): value $\le 9$ (all opened cells `0..=8` and inferred cleared `9`).
-/// - [`Self::is_opened`]: value $< 9$ (`0..=8`). Use [`Self::safe_mine_count`] or [`Self::is_opened`]
-///   to identify true opened cells.
+/// - `is_safe()` (test-only helper): value $\le 9$ (all opened cells `0..=8` and inferred cleared
+///   `9`).
+/// - [`Self::is_opened`]: value $< 9$ (`0..=8`). Use [`Self::safe_mine_count`] or
+///   [`Self::is_opened`] to identify true opened cells.
 /// - [`Self::is_mine`]: value $\ge 14$ (user mine `14` and inferred flag `15`).
 /// - `is_wall()` (debug/test helper): value $== 10$ ([`Self::WALL`]).
 /// - `is_inferred()` (debug/test helper): `value & 0b1001 == 0b1001` (matches only `9` and `15`).
@@ -267,7 +318,7 @@ impl CellValue {
         }
     }
 
-    pub(super) fn remaining_mines(&self, neighbors: CellNeighbors) -> i8 {
+    pub(super) fn remaining_mines(&self, neighbors: NeighborSets) -> i8 {
         // only valid for count cells
         debug_assert!(self.is_opened());
         self.mine_count() as i8 - neighbors.mines.len() as i8
@@ -276,7 +327,7 @@ impl CellValue {
     /// Returns `true` if this cell's count cannot be satisfied by its neighbors, i.e. it needs
     /// more mines than it has unknown neighbors left to hold, or it has more
     /// mines than remaining spaces
-    pub(super) fn is_invalid(&self, neighbors: CellNeighbors) -> bool {
+    pub(super) fn is_invalid(&self, neighbors: NeighborSets) -> bool {
         // only valid for count cells
         debug_assert!(self.is_opened());
         let mine_neighbors = neighbors.mines.len() as i8;
@@ -288,7 +339,7 @@ impl CellValue {
 
     /// Returns the inferred neighbor value (`CLEARED` or `FLAGGED`) if all remaining
     /// unknown neighbors of this opened count cell are forced, or `None` otherwise.
-    pub(super) fn infer_neighbors(&self, neighbors: CellNeighbors) -> Option<CellValue> {
+    pub(super) fn infer_neighbors(&self, neighbors: NeighborSets) -> Option<CellValue> {
         // only valid for count cells
         debug_assert!(self.is_opened());
 
@@ -300,54 +351,6 @@ impl CellValue {
         } else {
             None
         }
-    }
-
-    /// Applies an in-place XOR across all 8 neighbor [`CellNeighbors`] structs using a
-    /// precomputed 16-entry lookup table indexed by the 4-bit [`CellType`] difference (`prev ^ new`).
-    ///
-    /// Lane `k` (`0..=7`, corresponding to NW..SE) toggles bit `7 - k` in the neighbor because
-    /// from that neighbor's point of view, `idx` lies in the opposite compass direction.
-    pub(super) fn update_neighbors(
-        cells: &mut [Cell],
-        width: u32,
-        idx: CellIdx,
-        prev_value: CellValue,
-        new_value: CellValue,
-    ) {
-        const TOGGLE_MASKS: [[u32; 8]; 16] = {
-            let mut table = [[0u32; 8]; 16];
-            let mut bits = 0usize;
-            while bits < 16 {
-                let spread = ((bits as u32 * 0x204081) & 0x1010101).to_le();
-                let mut lane = 0usize;
-                while lane < 8 {
-                    table[bits][lane] = spread << (7 - lane);
-                    lane += 1;
-                }
-                bits += 1;
-            }
-            table
-        };
-
-        let i = idx.0 as usize;
-        let width = width as usize;
-        let toggle_bits = (prev_value.cell_type().mask() ^ new_value.cell_type().mask()) as usize;
-        let masks = TOGGLE_MASKS[toggle_bits];
-
-        // Single contiguous window covering all 8 neighbors around `i` so LLVM proves every
-        // neighbor offset is in bounds from a single slice check.
-        let start = i
-            .checked_sub(width + 1)
-            .expect("cell index must not lie in top/left border");
-        let window = &mut cells[start..][..2 * width + 3];
-        *window[0].neighbors.as_u32_mut() ^= masks[0];
-        *window[1].neighbors.as_u32_mut() ^= masks[1];
-        *window[2].neighbors.as_u32_mut() ^= masks[2];
-        *window[width].neighbors.as_u32_mut() ^= masks[3];
-        *window[width + 2].neighbors.as_u32_mut() ^= masks[4];
-        *window[2 * width].neighbors.as_u32_mut() ^= masks[5];
-        *window[2 * width + 1].neighbors.as_u32_mut() ^= masks[6];
-        *window[2 * width + 2].neighbors.as_u32_mut() ^= masks[7];
     }
 }
 
@@ -448,18 +451,18 @@ pub(super) struct Cell {
     pub(super) value: CellValue,
     pub(super) flags: CellFlags,
     pub(super) partition_id: PartitionId,
-    pub(super) neighbors: CellNeighbors,
+    pub(super) neighbors: NeighborSets,
 }
 
 impl Cell {
     pub(super) const UNKNOWN: Self = Self {
-        neighbors: CellNeighbors::all_unknown(),
+        neighbors: NeighborSets::all_unknown(),
         partition_id: PartitionId::ZERO,
         value: CellValue::UNKNOWN,
         flags: CellFlags::new(),
     };
     pub(super) const WALL: Self = Self {
-        neighbors: CellNeighbors::all_unknown(),
+        neighbors: NeighborSets::all_unknown(),
         partition_id: PartitionId::ZERO,
         value: CellValue::WALL,
         flags: CellFlags::new(),
@@ -585,7 +588,7 @@ impl CellType {
 /// neighbor with a single precomputed `u32` XOR.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 #[repr(C, align(4))]
-pub(super) struct CellNeighbors {
+pub(super) struct NeighborSets {
     /// The directions of neighboring [`CellType::Unknown`] cells
     unknown: DirectionSet,
 
@@ -599,7 +602,7 @@ pub(super) struct CellNeighbors {
     inferred: DirectionSet,
 }
 
-impl CellNeighbors {
+impl NeighborSets {
     pub(super) const fn all_unknown() -> Self {
         Self {
             unknown: DirectionSet::ALL,
@@ -613,7 +616,7 @@ impl CellNeighbors {
         const {
             assert!(size_of::<Self>() == 4 && align_of::<Self>() == 4);
         }
-        unsafe { &mut *(self as *mut CellNeighbors as *mut u32) }
+        unsafe { &mut *(self as *mut NeighborSets as *mut u32) }
     }
 
     pub(super) fn unknown(&self) -> DirectionSet {
@@ -657,7 +660,7 @@ impl CellNeighbors {
     }
 }
 
-impl Display for CellNeighbors {
+impl Display for NeighborSets {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let spacer;
         if f.alternate() {
@@ -680,8 +683,8 @@ impl Display for CellNeighbors {
     }
 }
 
-impl Index<CellIdx> for [CellNeighbors] {
-    type Output = CellNeighbors;
+impl Index<CellIdx> for [NeighborSets] {
+    type Output = NeighborSets;
 
     #[inline]
     fn index(&self, index: CellIdx) -> &Self::Output {
@@ -689,7 +692,7 @@ impl Index<CellIdx> for [CellNeighbors] {
     }
 }
 
-impl IndexMut<CellIdx> for [CellNeighbors] {
+impl IndexMut<CellIdx> for [NeighborSets] {
     #[inline]
     fn index_mut(&mut self, index: CellIdx) -> &mut Self::Output {
         &mut self[index.0 as usize]
@@ -725,6 +728,29 @@ impl PartialOrd for IndexedCellValue {
 impl Ord for IndexedCellValue {
     fn cmp(&self, other: &Self) -> Ordering {
         self.idx.cmp(&other.idx)
+    }
+}
+
+/// A set of cells surrounding a given point, as determined by the neighbors mask
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) struct IndexedNeighbors {
+    pub(super) idx: CellIdx,
+    pub(super) neighbors: DirectionSet,
+}
+
+impl IndexedNeighbors {
+    pub(super) fn normalized(&self, width: u32) -> IndexedNeighbors {
+        let (dx, dy, neighbors) = self.neighbors.normalize_in_grid();
+        let idx = CellIdx(
+            self.idx
+                .0
+                .wrapping_add_signed(dy as i32 * width as i32 + dx as i32),
+        );
+        IndexedNeighbors { idx, neighbors }
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.idx.0 << 8 | self.neighbors.mask() as u32
     }
 }
 
@@ -807,9 +833,9 @@ impl FlagMask {
 /// A LIFO queue of [`CellIdx`] instances backed by a [`Vec`] and guarded by a
 /// compile-time `MASK` bit in each cell's [`CellFlags`].
 ///
-/// Ensures elements are added at most once without linear duplicate scans. When an element is pushed,
-/// its corresponding flag bit is marked; pushing an already-marked cell is a no-op. When popped, the flag
-/// bit is automatically cleared.
+/// Ensures elements are added at most once without linear duplicate scans. When an element is
+/// pushed, its corresponding flag bit is marked; pushing an already-marked cell is a no-op. When
+/// popped, the flag bit is automatically cleared.
 #[derive(Debug, Clone)]
 pub(super) struct GuardedQueue<const MASK: u8> {
     queue: Vec<CellIdx>,
@@ -934,17 +960,19 @@ pub(super) struct CellOrdering {
     remaining_mines: i8,
     /// Number of adjacent unknown cells available to hold `remaining_mines`.
     available_cells: u8,
-    /// Number of ways to choose `remaining_mines` from `available_cells` ($\binom{\text{available}}{\text{remaining}}$).
+    /// Number of ways to choose `remaining_mines` from `available_cells`
+    /// ($\binom{\text{available}}{\text{remaining}}$).
     solution_count: u8,
 }
 
 #[allow(dead_code)]
 impl CellOrdering {
-    /// Constructs a [`CellOrdering`] if `cell` holds a known count (`Opened(n)`), or `None` otherwise.
+    /// Constructs a [`CellOrdering`] if `cell` holds a known count (`Opened(n)`), or `None`
+    /// otherwise.
     pub(super) fn from_cell(
         idx: CellIdx,
         cell: CellValue,
-        neighbors: CellNeighbors,
+        neighbors: NeighborSets,
     ) -> Option<CellOrdering> {
         if let Some(mine_count) = cell.safe_mine_count() {
             let available_cells = neighbors.unknown.len();
@@ -1010,7 +1038,7 @@ mod tests {
     use std::{assert_matches, collections::HashMap};
 
     use super::*;
-    use crate::solver::grid::{E, S, SE, SW, W};
+    use crate::solver::grid::{E, N, NE, NW, S, SE, SW, W};
 
     #[test]
     fn test_cell_value_is_known_and_display() {
@@ -1146,7 +1174,8 @@ mod tests {
         let cell_a = CellValue::for_mine_count(2);
         neighbors_a.unknown = E | S;
 
-        // Trivial cell B: 5 available, 0 remaining (1 mine already found) -> choose(5, 0) = 1 solution, lower mine_count
+        // Trivial cell B: 5 available, 0 remaining (1 mine already found) -> choose(5, 0) = 1
+        // solution, lower mine_count
         let mut neighbor_b = grid[1].neighbors;
         let cell_b = CellValue::for_mine_count(1);
         neighbor_b.unknown = neighbor_b.all() - S;
@@ -1231,7 +1260,8 @@ mod tests {
         let hash2 = h2.finish();
 
         assert_ne!(hash1, hash2);
-        // Top 7 bits (SwissTable H2 tag) should be non-zero and well-distributed for small sequential IDs
+        // Top 7 bits (SwissTable H2 tag) should be non-zero and well-distributed for small
+        // sequential IDs
         assert_ne!(hash1 >> 57, hash2 >> 57);
 
         let mut h3 = builder.build_hasher();
@@ -1377,7 +1407,8 @@ mod tests {
         queue.push(&mut cells, CellIdx(0));
         queue.push(&mut cells, CellIdx(2));
 
-        // pop_keep_mask pops LIFO while keeping SOLVED_QUEUE marked so duplicate pushes remain blocked
+        // pop_keep_mask pops LIFO while keeping SOLVED_QUEUE marked so duplicate pushes remain
+        // blocked
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(2)));
         assert!(cells[2].flags.is_marked(FlagMask::SOLVED_QUEUE));
         queue.push(&mut cells, CellIdx(2));
@@ -1399,7 +1430,7 @@ mod tests {
         let val = CellValue::for_mine_count(2);
 
         // 1 adjacent mine, 2 unknown -> 1 remaining mine, ambiguous (not inferable, valid)
-        let ambiguous = CellNeighbors {
+        let ambiguous = NeighborSets {
             unknown: N | S,
             opened: DirectionSet::EMPTY,
             mines: !!E,
@@ -1410,7 +1441,7 @@ mod tests {
         assert!(!val.is_invalid(ambiguous));
 
         // 1 adjacent mine, 1 unknown -> 1 remaining == unknown.len() -> infer FLAGGED
-        let force_mine = CellNeighbors {
+        let force_mine = NeighborSets {
             unknown: !!N,
             opened: DirectionSet::EMPTY,
             mines: !!E,
@@ -1421,7 +1452,7 @@ mod tests {
         assert!(!val.is_invalid(force_mine));
 
         // 2 adjacent mines, 1 unknown -> 0 remaining -> infer CLEARED
-        let force_safe = CellNeighbors {
+        let force_safe = NeighborSets {
             unknown: !!S,
             opened: DirectionSet::EMPTY,
             mines: E | W,
@@ -1432,7 +1463,7 @@ mod tests {
         assert!(!val.is_invalid(force_safe));
 
         // Too few unknowns for remaining mines (1 mine, 0 unknowns for count 2) -> invalid
-        let underconstrained = CellNeighbors {
+        let underconstrained = NeighborSets {
             unknown: DirectionSet::EMPTY,
             opened: DirectionSet::EMPTY,
             mines: !!E,
@@ -1441,7 +1472,7 @@ mod tests {
         assert!(val.is_invalid(underconstrained));
 
         // Excess mines (3 mines for count 2) -> negative remaining_mines and invalid
-        let excess_mines = CellNeighbors {
+        let excess_mines = NeighborSets {
             unknown: DirectionSet::EMPTY,
             opened: DirectionSet::EMPTY,
             mines: N | E | W,
@@ -1449,5 +1480,59 @@ mod tests {
         };
         assert_eq!(val.remaining_mines(excess_mines), -1);
         assert!(val.is_invalid(excess_mines));
+    }
+
+    #[test]
+    fn test_indexed_neighbor_normalized() {
+        // assume a 4X4 grid
+        assert_eq!(
+            IndexedNeighbors {
+                idx: CellIdx(9),
+                neighbors: N | NE
+            }
+            .normalized(4),
+            IndexedNeighbors {
+                idx: CellIdx(1),
+                neighbors: S | SE
+            }
+        );
+        assert_eq!(
+            IndexedNeighbors {
+                idx: CellIdx(10),
+                neighbors: N | NW
+            }
+            .normalized(4),
+            IndexedNeighbors {
+                idx: CellIdx(1),
+                neighbors: S | SE
+            }
+        );
+    }
+
+    #[test]
+    fn test_indexed_neighbor_normalized_id() {
+        eprintln!(
+            "{}",
+            IndexedNeighbors {
+                idx: CellIdx(10),
+                neighbors: N | NW
+            }
+            .normalized(4)
+            .id()
+        );
+        assert_eq!(
+            IndexedNeighbors {
+                idx: CellIdx(10),
+                neighbors: N | NW
+            }
+            .normalized(4)
+            .id(),
+            IndexedNeighbors {
+                idx: CellIdx(10),
+                neighbors: N | NW
+            }
+            .normalized(4)
+            .id(),
+        );
     }
 }

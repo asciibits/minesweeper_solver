@@ -9,15 +9,17 @@
 //! separate rows.
 //!
 //! Each character in a row maps to a coordinate `(x, y)` as follows:
-//! - `'0'..='8'`: Sets the cell to [`crate::CellValue::Opened(n)`](crate::CellValue::Opened) (or, in
-//!   [`FieldBuilder::from_spec`], asserts that the computed adjacent mine count equals `n`).
+//! - `'0'..='8'`: Sets the cell to [`crate::CellValue::Opened(n)`](crate::CellValue::Opened) (or,
+//!   in [`FieldBuilder::from_spec`], asserts that the computed adjacent mine count equals `n`).
 //! - `'*'`: Sets the cell to [`crate::CellValue::Mine`].
-//! - `'_'`, `'x'`, or `'#'`: Explicitly sets the cell to [`crate::CellValue::Unknown`] (useful with [`MineField::update`]
-//!   to revert a previously known cell back to unknown; `'x'` represents an inferred mine and `'#'` represents an inferred safe cell in text output).
+//! - `'_'`, `'x'`, or `'#'`: Explicitly sets the cell to [`crate::CellValue::Unknown`] (useful with
+//!   [`MineField::update`] to revert a previously known cell back to unknown; `'x'` represents an
+//!   inferred mine and `'#'` represents an inferred safe cell in text output).
 //! - `'.'` or `' '`: Skips the cell ("do nothing"). During [`MineField::create`] and
 //!   [`FieldBuilder::from_spec`], the coordinate still contributes to the board dimensions and
-//!   defaults to [`crate::CellValue::Unknown`]; during [`MineField::update`], the existing cell value at
-//!   `(x, y)` is left untouched. Note that leading whitespace is trimmed from each line, so use `'.'` for leading unspecified cells.
+//!   defaults to [`crate::CellValue::Unknown`]; during [`MineField::update`], the existing cell
+//!   value at `(x, y)` is left untouched. Note that leading whitespace is trimmed from each line,
+//!   so use `'.'` for leading unspecified cells.
 //! - Any other character panics with `"Invalid field character"`.
 
 use crate::{
@@ -42,8 +44,8 @@ use std::{
 /// Unlike [`MineField::create`], which directly sets cell states on a [`MineField`] without
 /// requiring all mines to be placed, `FieldBuilder` maintains the complete ground-truth board
 /// (`mines`)—computing the exact adjacent mine count for every non-mine cell—while keeping
-/// the underlying [`MineField`] cells unexposed ([`crate::CellValue::Unknown`]) until `expose_points`
-/// or `expand_points` is called.
+/// the underlying [`MineField`] cells unexposed ([`crate::CellValue::Unknown`]) until
+/// `expose_points` or `expand_points` is called.
 ///
 /// # Examples
 ///
@@ -63,9 +65,11 @@ use std::{
 /// ```
 #[derive(Debug)]
 pub struct FieldBuilder {
-    /// Ground-truth board values in row-major order: `0..=8` for clue counts, or `MineOrCount::MINE` for mines.
+    /// Ground-truth board values in row-major order: `0..=8` for clue counts, or
+    /// `MineOrCount::MINE` for mines.
     mines: Box<[MineOrCount]>,
-    /// The solver's [`MineField`] instance whose cells are progressively revealed via [`Self::expose_points`] or [`Self::expand_points`].
+    /// The solver's [`MineField`] instance whose cells are progressively revealed via
+    /// [`Self::expose_points`] or [`Self::expand_points`].
     field: MineField,
 }
 
@@ -167,35 +171,38 @@ impl FieldBuilder {
     ///
     /// The `spec` can be formatted in one of two ways:
     ///
-    /// 1. **Single field spec (ground truth only)**:
-    ///    Contains only the mine layout (`'*'` for mines, `'.'` for safe cells, or optional verified
-    ///    clue digits `'0'..='8'`). True neighbor mine counts are computed for all non-mine cells,
-    ///    and all cells in the underlying [`MineField`] start as [`CellValue::Unknown`](crate::CellValue::Unknown)
-    ///    until revealed with `expose_points` or `expand_points`.
+    /// 1. **Single field spec (ground truth only)**: Contains only the mine layout (`'*'` for
+    ///    mines, `'.'` for safe cells, or optional verified clue digits `'0'..='8'`). True neighbor
+    ///    mine counts are computed for all non-mine cells, and all cells in the underlying
+    ///    [`MineField`] start as [`CellValue::Unknown`](crate::CellValue::Unknown) until revealed
+    ///    with `expose_points` or `expand_points`.
     ///
-    /// 2. **Two-part field spec (ground truth and field state)**:
-    ///    Consists of two field specs separated by a single line containing one contiguous set of
-    ///    `'='` characters (such as `===`).
-    ///    - The upper section defines the ground-truth mine layout (same as the single spec format).
+    /// 2. **Two-part field spec (ground truth and field state)**: Consists of two field specs
+    ///    separated by a single line containing one contiguous set of `'='` characters (such as
+    ///    `===`).
+    ///    - The upper section defines the ground-truth mine layout (same as the single spec
+    ///      format).
     ///    - The lower section defines cell states applied to the underlying [`MineField`] via
-    ///      [`MineField::update`](crate::MineField::update), allowing tests to initialize boards with
-    ///      pre-revealed clues, flags, or inferences.
+    ///      [`MineField::update`](crate::MineField::update), allowing tests to initialize boards
+    ///      with pre-revealed clues, flags, or inferences.
     ///
     /// This two-part format directly lines up with the output of [`Display::fmt`](Self#impl-Display-for-FieldBuilder),
-    /// making it possible to serialize and deserialize field builder states or copy test scenarios directly
-    /// from displayed board output.
+    /// making it possible to serialize and deserialize field builder states or copy test scenarios
+    /// directly from displayed board output.
     ///
-    /// Leading whitespace on each row is trimmed, so multi-line string literals can follow code indentation.
-    /// Use `'.'` to represent leading unspecified cells.
+    /// Leading whitespace on each row is trimmed, so multi-line string literals can follow code
+    /// indentation. Use `'.'` to represent leading unspecified cells.
     ///
     /// # Note
     ///
     /// Numbered clue cells in the ground-truth portion should generally not be provided as they are
-    /// calculated directly from the placed mines. If specified, they must match the calculated values.
+    /// calculated directly from the placed mines. If specified, they must match the calculated
+    /// values.
     ///
     /// # Examples
     ///
-    /// Initializing with both ground-truth mines and pre-revealed field cells separated by `'='` characters:
+    /// Initializing with both ground-truth mines and pre-revealed field cells separated by `'='`
+    /// characters:
     ///
     /// ```
     /// # use minesweeper_solver::{CellValue, FieldBuilder, Point};
@@ -228,7 +235,8 @@ impl FieldBuilder {
     ///
     /// Panics if:
     /// - `spec` contains an invalid character.
-    /// - Any digit `'0'..='8'` in the ground-truth spec does not match the actual number of mines adjacent to that coordinate.
+    /// - Any digit `'0'..='8'` in the ground-truth spec does not match the actual number of mines
+    ///   adjacent to that coordinate.
     /// - The inferred board dimensions and mine count fail [`MineField::new`] validation.
     pub fn from_spec(spec: &str) -> Self {
         let mut offset = 0;
@@ -274,12 +282,14 @@ impl FieldBuilder {
         builder
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly placed mines.
+    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
+    /// placed mines.
     ///
     /// The caller provides a `shuffle` closure that randomly permutes the provided slice of cells.
-    /// This allows callers to use their own random number generator (such as `slice.shuffle(&mut rng)`
-    /// from [`rand::seq::SliceRandom`](https://docs.rs/rand/latest/rand/seq/trait.SliceRandom.html))
-    /// or a deterministic shuffling algorithm without requiring `minesweeper_solver` to depend directly on `rand`.
+    /// This allows callers to use their own random number generator (such as `slice.shuffle(&mut
+    /// rng)` from [`rand::seq::SliceRandom`](https://docs.rs/rand/latest/rand/seq/trait.SliceRandom.html))
+    /// or a deterministic shuffling algorithm without requiring `minesweeper_solver` to depend
+    /// directly on `rand`.
     ///
     /// # Examples
     ///
@@ -300,11 +310,12 @@ impl FieldBuilder {
         Self::random_helper(width, height, mine_count, [], shuffle)
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly placed mines,
-    /// guaranteeing that `zero_cell` and all of its neighbors are mine-free (so `zero_cell` has count `0`).
+    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
+    /// placed mines, guaranteeing that `zero_cell` and all of its neighbors are mine-free (so
+    /// `zero_cell` has count `0`).
     ///
-    /// Like `FieldBuilder::random`, the `shuffle` closure permutes the slice of available (non-reserved)
-    /// cells so callers can supply their own random number generator.
+    /// Like `FieldBuilder::random`, the `shuffle` closure permutes the slice of available
+    /// (non-reserved) cells so callers can supply their own random number generator.
     ///
     /// # Examples
     ///
@@ -365,8 +376,10 @@ impl FieldBuilder {
 
         let ptr = field.as_mut_ptr() as *mut i8;
         // SAFETY:
-        // 1. `MineOrCount` is `#[repr(transparent)]` over `i8`, guaranteeing identical memory layout, size, and alignment.
-        // 2. `ptr` is non-null and valid for writes up to `end_shuffle` elements (`end_shuffle <= field.len()`).
+        // 1. `MineOrCount` is `#[repr(transparent)]` over `i8`, guaranteeing identical memory
+        //    layout, size, and alignment.
+        // 2. `ptr` is non-null and valid for writes up to `end_shuffle` elements (`end_shuffle <=
+        //    field.len()`).
         // 3. No other references to `field` exist while `bytes` is borrowed by `shuffle`.
         let bytes = unsafe { slice::from_raw_parts_mut(ptr, end_shuffle) };
         shuffle(bytes);
@@ -413,7 +426,8 @@ impl FieldBuilder {
         self.field
     }
 
-    /// Reveals the ground-truth values at `points` on the underlying [`MineField`] and runs a solver pass.
+    /// Reveals the ground-truth values at `points` on the underlying [`MineField`] and runs a
+    /// solver pass.
     pub fn expose_points(&mut self, points: impl IntoIterator<Item = Point>) -> &mut Self {
         let width = self.field.width();
         self.field
@@ -782,7 +796,8 @@ mod tests {
         builder.expand_points([Point { x: 0, y: 1 }]);
 
         let displayed = builder.to_string();
-        // The display output should contain ground-truth mines, the '===' separator, and field cells
+        // The display output should contain ground-truth mines, the '===' separator, and field
+        // cells
         assert!(displayed.contains("==="));
 
         let round_tripped = FieldBuilder::from_spec(&displayed);
@@ -1053,7 +1068,8 @@ mod tests {
             builder.expand_points([start_pt]);
             validate_incremental_field(&builder.field, &mut validation_metrics);
 
-            // Step through incremental playthrough, validating against rebuild_from_scratch at each step
+            // Step through incremental playthrough, validating against rebuild_from_scratch at each
+            // step
             for _ in 0..40 {
                 let inferred: Vec<_> = builder.field.recent_inferred_safe().collect();
                 if !inferred.is_empty() {

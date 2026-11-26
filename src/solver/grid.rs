@@ -79,7 +79,8 @@ impl From<Point> for (u32, u32) {
 /// Human-readable compass abbreviations ordered by bit position (`0..8`).
 const DIRECTION_NAMES: [&str; 8] = ["NW", "N", "NE", "W", "E", "SW", "S", "SE"];
 
-/// All 8 compass directions ordered by bitmask position (`NW`, `N`, `NE`, `W`, `E`, `SW`, `S`, `SE`).
+/// All 8 compass directions ordered by bitmask position (`NW`, `N`, `NE`, `W`, `E`, `SW`, `S`,
+/// `SE`).
 ///
 /// Opposite directions use bit-reversed masks (`mask.reverse_bits()`), allowing O(1)
 /// reversal via [`Direction::reverse`].
@@ -220,7 +221,7 @@ impl DirectionSet {
                     let mut dx = 0u8;
                     while dx <= 3 {
                         // create a 3x3 mask (with a hole) in a 6x5 grid, shifted into position
-                        let mask = 0b111000111000111 << (dx + dy * 6);
+                        let mask = 0b111000101000111 << (dx + dy * 6);
                         if mask & cells == cells {
                             // new mask works
                             let shift = (dx << 4) | dy;
@@ -228,8 +229,9 @@ impl DirectionSet {
 
                             let shifted_neighbors = cells & 0b111
                                 | (cells & 0b1_000000) >> 3
-                                | (cells & 0b10_000000) >> 4
+                                | (cells & 0b100_000000) >> 4
                                 | (cells & 0b111_000000_000000) >> 7;
+
                             table[i as usize] =
                                 (shift, DirectionSet::from_mask(shifted_neighbors as u8));
                             i += 1;
@@ -546,8 +548,8 @@ impl Iterator for BinaryIterator<u8> {
 }
 impl ExactSizeIterator for BinaryIterator<u8> {}
 
-impl Iterator for BinaryIterator<usize> {
-    type Item = usize;
+impl Iterator for BinaryIterator<u64> {
+    type Item = u32;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -556,7 +558,26 @@ impl Iterator for BinaryIterator<usize> {
         }
         let t = self.0;
         self.0 &= t - 1;
-        Some(t.trailing_zeros() as usize)
+        Some(t.trailing_zeros())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+impl ExactSizeIterator for BinaryIterator<u64> {}
+
+impl Iterator for BinaryIterator<usize> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0 == 0 {
+            return None;
+        }
+        let t = self.0;
+        self.0 &= t - 1;
+        Some(t.trailing_zeros())
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = self.0.count_ones() as usize;
@@ -785,8 +806,18 @@ mod tests {
         // NW gets normalized to SE
         assert_eq!((!!NW).normalize_in_grid(), (-2, -2, !!SE));
 
-        //
-        eprintln!("{}", (N | W).normalize_in_grid().2);
         assert_eq!((N | W).normalize_in_grid(), (-1, -1, E | S));
+
+        assert_eq!((N | E).normalize_in_grid(), (1, -1, W | S));
+
+        assert_eq!((NW | W | SW).normalize_in_grid(), (-2, 0, NE | E | SE));
+
+        assert_eq!(
+            (NW | N | SW | S).normalize_in_grid(),
+            (-1, 0, N | NE | S | SE)
+        );
+
+        assert_eq!((N | NE).normalize_in_grid(), (0, -2, S | SE));
+        assert_eq!((NW | N).normalize_in_grid(), (-1, -2, S | SE));
     }
 }
