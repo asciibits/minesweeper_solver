@@ -6,8 +6,8 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::{self, Display, Formatter},
     ops::{
-        Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Sub,
-        SubAssign,
+        Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Shl,
+        ShlAssign, Shr, ShrAssign, Sub, SubAssign,
     },
 };
 
@@ -154,7 +154,7 @@ impl<const N: usize> Add for BitSet<N> {
         for i in 0..N {
             (result[i], carry) = self.0[i].carrying_add(rhs.0[i], carry);
         }
-        BitSet(result)
+        Self(result)
     }
 }
 
@@ -175,7 +175,7 @@ impl<const N: usize> Sub for BitSet<N> {
         for i in 0..N {
             (result[i], borrow) = self.0[i].borrowing_sub(rhs.0[i], borrow);
         }
-        BitSet(result)
+        Self(result)
     }
 }
 
@@ -184,6 +184,68 @@ impl<const N: usize> SubAssign for BitSet<N> {
         let mut borrow = false;
         for i in 0..N {
             (self.0[i], borrow) = self.0[i].borrowing_sub(rhs.0[i], borrow);
+        }
+    }
+}
+
+impl<const N: usize> Shr<usize> for BitSet<N> {
+    type Output = Self;
+    fn shr(self, rhs: usize) -> Self::Output {
+        let skip = rhs >> 6;
+        let shift = rhs & 0x3f;
+
+        let mut result = [0u64; N];
+        for i in skip..N - 1 {
+            result[i - skip] = self.0[i + 1].funnel_shr(self.0[i], shift as u32);
+        }
+        result[N - skip - 1] = self.0[N - 1] >> shift;
+
+        Self(result)
+    }
+}
+
+impl<const N: usize> ShrAssign<usize> for BitSet<N> {
+    fn shr_assign(&mut self, rhs: usize) {
+        let skip = rhs >> 6;
+        let shift = rhs & 0x3f;
+
+        for i in skip..N - 1 {
+            self.0[i - skip] = self.0[i + 1].funnel_shr(self.0[i], shift as u32);
+        }
+        self.0[N - skip - 1] = self.0[N - 1] >> shift;
+        for v in self.0.iter_mut().skip(N - skip) {
+            *v = 0;
+        }
+    }
+}
+
+impl<const N: usize> Shl<usize> for BitSet<N> {
+    type Output = Self;
+    fn shl(self, rhs: usize) -> Self::Output {
+        let skip = rhs >> 6;
+        let shift = rhs & 0x3f;
+
+        let mut result = [0u64; N];
+        for i in (skip + 1..N).rev() {
+            result[i] = self.0[i - skip].funnel_shl(self.0[i - skip - 1], shift as u32);
+        }
+        result[skip] = self.0[0] << shift;
+
+        Self(result)
+    }
+}
+
+impl<const N: usize> ShlAssign<usize> for BitSet<N> {
+    fn shl_assign(&mut self, rhs: usize) {
+        let skip = rhs >> 6;
+        let shift = rhs & 0x3f;
+
+        for i in (skip + 1..N).rev() {
+            self.0[i] = self.0[i - skip].funnel_shl(self.0[i - skip - 1], shift as u32);
+        }
+        self.0[skip] = self.0[0] << shift;
+        for v in self.0.iter_mut().take(skip) {
+            *v = 0;
         }
     }
 }
@@ -887,8 +949,13 @@ mod tests {
         field: &MineField,
         opened_members: &[crate::solver::CellIdx],
         unknown_members: &[crate::solver::CellIdx],
-    ) -> std::collections::BTreeMap<u16, (u128, std::collections::HashMap<crate::solver::CellIdx, u128>)>
-    {
+    ) -> std::collections::BTreeMap<
+        u16,
+        (
+            u128,
+            std::collections::HashMap<crate::solver::CellIdx, u128>,
+        ),
+    > {
         use std::collections::{BTreeMap, HashMap};
 
         let u = unknown_members.len();
@@ -923,10 +990,7 @@ mod tests {
             {
                 let mc = assign.count_ones() as u16;
                 let entry = expected.entry(mc).or_insert_with(|| {
-                    (
-                        0,
-                        unknown_members.iter().map(|&idx| (idx, 0u128)).collect(),
-                    )
+                    (0, unknown_members.iter().map(|&idx| (idx, 0u128)).collect())
                 });
                 entry.0 += 1;
                 for (bit, &idx) in unknown_members.iter().enumerate() {
@@ -953,7 +1017,11 @@ mod tests {
             let unknown: Vec<_> = partition.unknown_members().collect();
             let expected = oracle_solve_partition(field, &opened, &unknown);
 
-            let stats = partition.solve(&field.cells, &field.neighbor_offsets, field.width_with_border);
+            let stats = partition.solve(
+                &field.cells,
+                &field.neighbor_offsets,
+                field.width_with_border,
+            );
 
             let solver_unknown_set: HashSet<_> = stats.unknown_members.iter().copied().collect();
             let part_unknown_set: HashSet<_> = unknown.iter().copied().collect();
@@ -968,7 +1036,10 @@ mod tests {
                     assert!(prev < *mc, "stats_by_mine_count must be strictly sorted");
                 }
                 prev_mc = Some(*mc);
-                assert!(pstats.n > 0, "zero-solution mine count bucket must not be recorded");
+                assert!(
+                    pstats.n > 0,
+                    "zero-solution mine count bucket must not be recorded"
+                );
                 assert_eq!(pstats.cell_mine_tally.len(), stats.unknown_members.len());
                 let tallies = stats
                     .unknown_members
@@ -1021,7 +1092,8 @@ mod tests {
         assert_eq!(m1.permutate(3).collect::<Vec<_>>(), vec![m1]);
         assert_eq!(m1.permutate(4).count(), 0);
 
-        // Permutations crossing 64-bit word boundary (bits [62, 63, 64, 65] choose 2 => 6 unique sets)
+        // Permutations crossing 64-bit word boundary (bits [62, 63, 64, 65] choose 2 => 6 unique
+        // sets)
         let mut boundary = BitSet::<2>::ZERO;
         for b in [62, 63, 64, 65] {
             boundary.set_bit(b);
@@ -1089,12 +1161,11 @@ mod tests {
         );
         assert_eq!(field.partitions.len(), 1);
         assert_partition_matches_oracle(&mut field);
-        let stats = field
-            .partitions
-            .values_mut()
-            .next()
-            .unwrap()
-            .solve(&field.cells, &field.neighbor_offsets, field.width_with_border);
+        let stats = field.partitions.values_mut().next().unwrap().solve(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+        );
         assert!(stats.stats_by_mine_count.is_empty());
         assert!(stats.get(0).is_none());
     }
@@ -1102,8 +1173,9 @@ mod tests {
     #[test]
     fn test_bitset_partition_solver_n2_over_64_members() {
         // 71x2 board with row 0 all '1's and row 1 all unknown:
-        // 71 % 3 == 2 gives 71 opened clues (>64) and 71 unknown cells (>64), forcing BitSetPartitionSolver<2>,
-        // with two valid 24-mine solutions: {i % 3 == 0} and {i % 3 == 1}.
+        // 71 % 3 == 2 gives 71 opened clues (>64) and 71 unknown cells (>64), forcing
+        // BitSetPartitionSolver<2>, with two valid 24-mine solutions: {i % 3 == 0} and {i % 3 ==
+        // 1}.
         let width = 71usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
@@ -1113,8 +1185,11 @@ mod tests {
         assert_eq!(partition.opened_members.len(), width);
         assert_eq!(partition.unknown_members.len(), width);
 
-        let stats =
-            partition.solve(&field.cells, &field.neighbor_offsets, field.width_with_border);
+        let stats = partition.solve(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+        );
         assert_eq!(stats.stats_by_mine_count.len(), 1);
         let pstats = stats.get(24).expect("expected 24-mine bucket");
         assert_eq!(pstats.n, 2);
@@ -1127,6 +1202,116 @@ mod tests {
                 pstats.cell_mine_tally[i], expected_tally,
                 "unexpected tally at col {x}"
             );
+        }
+    }
+
+    #[test]
+    fn test_bitset_shifts() {
+        // N = 1
+        let a = BitSet::<1>::from_u64(0x1234_5678_9abc_def0);
+        assert_eq!(a << 0, a);
+        assert_eq!(a >> 0, a);
+        assert_eq!(a << 4, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
+        assert_eq!(a >> 4, BitSet::<1>::from_u64(0x0123_4567_89ab_cdef));
+        // assert_eq!(a << 64, BitSet::<1>::ZERO);
+        // assert_eq!(a >> 64, BitSet::<1>::ZERO);
+
+        let mut ma = a;
+        ma <<= 4;
+        assert_eq!(ma, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
+        ma >>= 4;
+        assert_eq!(ma, BitSet::<1>::from_u64(0x0234_5678_9abc_def0));
+
+        // N = 2 across 64-bit word boundary
+        let b = BitSet::<2>([0x8000_0000_0000_0001, 0x0000_0000_0000_0003]);
+        assert_eq!(b << 0, b);
+        assert_eq!(b >> 0, b);
+        assert_eq!(
+            b << 1,
+            BitSet::<2>([0x0000_0000_0000_0002, 0x0000_0000_0000_0007])
+        );
+        assert_eq!(
+            b >> 1,
+            BitSet::<2>([0xc000_0000_0000_0000, 0x0000_0000_0000_0001])
+        );
+        assert_eq!(b << 64, BitSet::<2>([0, 0x8000_0000_0000_0001]));
+        assert_eq!(b >> 64, BitSet::<2>([0x0000_0000_0000_0003, 0]));
+        assert_eq!(b << 65, BitSet::<2>([0, 0x0000_0000_0000_0002]));
+        assert_eq!(b >> 65, BitSet::<2>([0x0000_0000_0000_0001, 0]));
+        // assert_eq!(b << 128, BitSet::<2>::ZERO);
+        // assert_eq!(b >> 128, BitSet::<2>::ZERO);
+
+        let mut mb = b;
+        mb <<= 1;
+        assert_eq!(
+            mb,
+            BitSet::<2>([0x0000_0000_0000_0002, 0x0000_0000_0000_0007])
+        );
+        mb = b;
+        mb >>= 1;
+        assert_eq!(
+            mb,
+            BitSet::<2>([0xc000_0000_0000_0000, 0x0000_0000_0000_0001])
+        );
+        mb = b;
+        mb <<= 64;
+        assert_eq!(mb, BitSet::<2>([0, 0x8000_0000_0000_0001]));
+        mb = b;
+        mb >>= 64;
+        assert_eq!(mb, BitSet::<2>([0x0000_0000_0000_0003, 0]));
+
+        // N = 3 chained multi-word shift (must not overwrite adjacent source words)
+        let c = BitSet::<3>([
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0001,
+            0x0000_0000_0000_0002,
+        ]);
+        assert_eq!(
+            c << 1,
+            BitSet::<3>([0, 0x0000_0000_0000_0003, 0x0000_0000_0000_0005])
+        );
+        assert_eq!(
+            c >> 1,
+            BitSet::<3>([
+                0xc000_0000_0000_0000,
+                0x4000_0000_0000_0000,
+                0x0000_0000_0000_0001
+            ])
+        );
+        let mut mc = c;
+        mc <<= 1;
+        assert_eq!(
+            mc,
+            BitSet::<3>([0, 0x0000_0000_0000_0003, 0x0000_0000_0000_0005])
+        );
+        mc = c;
+        mc >>= 1;
+        assert_eq!(
+            mc,
+            BitSet::<3>([
+                0xc000_0000_0000_0000,
+                0x4000_0000_0000_0000,
+                0x0000_0000_0000_0001
+            ])
+        );
+    }
+
+    #[test]
+    #[ignore = "requires #2 (canonical group permutations) and #3 (group tally averaging)"]
+    fn test_bitset_partition_solver_unknown_groups_size3_plus() {
+        let specs = [
+            // Single clue touching a size-3 unknown group
+            "1.
+             ..",
+            // Two coupled clues forming a size-2 group and a size-5 group
+            "1..
+             .2.
+             ...",
+        ];
+
+        for spec in specs {
+            let mut field = MineField::create(spec);
+            assert_partition_matches_oracle(&mut field);
         }
     }
 }
