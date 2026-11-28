@@ -111,7 +111,7 @@ pub struct UserCellWithInference {
     pub inferred: InferredValue,
 }
 
-#[derive(Debug, Copy, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CellIdx(pub(super) u32);
 
 impl CellIdx {
