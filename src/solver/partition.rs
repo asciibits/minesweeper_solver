@@ -334,21 +334,23 @@ impl<const N: usize> Iterator for BitSetPermutationIterator<N> {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone)]
 struct UnsolvedCell<const N: usize> {
-    unknown_set: BitSet<N>,
-    opened_siblings: BitSet<N>,
     idx: CellIdx,
-    missing_mine_count: u8,
+    remaining_mines: u8,
+    unknown_groups: BitSet<N>,
+    opened_siblings: BitSet<N>,
     solution_count: u8,
+    unknown_count: u8,
 }
 
 impl<const N: usize> Display for UnsolvedCell<N> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{{")?;
         write!(f, "idx: {}, ", self.idx)?;
-        write!(f, "missing_mine_count: {}, ", self.missing_mine_count)?;
-        write!(f, "unknown_set: {}, ", self.unknown_set)?;
+        write!(f, "remaining_mines: {}, ", self.remaining_mines)?;
+        write!(f, "unknown_count: {}, ", self.unknown_count)?;
+        write!(f, "unknown_groups: {}, ", self.unknown_groups)?;
         write!(f, "opened_siblings: {}, ", self.opened_siblings)?;
         write!(f, "solution_count: {}", self.solution_count)?;
         write!(f, "}}")
@@ -379,13 +381,12 @@ impl Ord for CellOrdering {
 struct BitSetPartitionSolver<const N: usize> {
     unsolved: Box<[UnsolvedCell<N>]>,
     unknown_members: Box<[CellIdx]>,
-    mines_set: BitSet<N>,
-    mines_locked: BitSet<N>,
+    groups_locked: BitSet<N>,
     opened_locked: BitSet<N>,
     // A bitset identifying which unknown cells can be treated as a single group (i.e. cells that
     // share the exact same set of opened neighbors). For each bit set, the corresponding entry in
     // `unknown_members` belongs to the same group as the preceeding entry.
-    unknown_group_set: BitSet<N>,
+    unknown_groups: Box<[UnknownGroup]>,
     ordered_by_solutions: BTreeSet<CellOrdering>,
     solution_tallies: Vec<(u16, PartitionStats)>,
 }
@@ -422,30 +423,41 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             .collect::<HashMap<_, _>>();
         let mut unknown_members: Box<[CellIdx]> = unknown_members.into();
         unknown_members.sort_unstable_by_key(|i| opened_id_map[i]);
-        let mut unknown_group_set = BitSet::<N>::ZERO;
+
+        let mut unknown_to_group_map =
+            HashMap::with_capacity_and_hasher(unknown_members.len(), FastNumberHasherBuilder);
+        let mut unknown_groups = Vec::with_capacity(unknown_members.len());
+
         let mut last_opened_id = 0u32;
         for (i, idx) in unknown_members.iter().enumerate() {
             let opened_id = opened_id_map[idx];
-            if opened_id == last_opened_id {
-                unknown_group_set.set_bit(i);
-            }
-            last_opened_id = opened_id;
+            if opened_id != last_opened_id {
+                unknown_to_group_map.insert(idx, unknown_groups.len());
+                unknown_groups.push(UnknownGroup {
+                    start: i as u8,
+                    len: 1,
+                });
+                last_opened_id = opened_id;
+            } else {
+                unknown_to_group_map.insert(idx, unknown_groups.len() - 1);
+                let unknown_group = unknown_groups.last_mut().unwrap();
+                unknown_group.len += 1;
+            };
         }
 
-        let mut unknown_map =
-            HashMap::with_capacity_and_hasher(unknown_members.len(), FastNumberHasherBuilder);
-        unknown_map.extend(unknown_members.iter().enumerate().map(|(k, &v)| (v, k)));
         let mut ordered_by_solutions = BTreeSet::new();
 
         let mut unsolved = Vec::with_capacity(opened_members.len());
         for (id, &opened_idx) in opened_members.iter().enumerate() {
             let cell = cells[opened_idx];
-            let missing_mine_count = cell.value.remaining_mines(cell.neighbors) as u8;
+            let remaining_mines = cell.value.remaining_mines(cell.neighbors) as u8;
+            let unknown_count = cell.neighbors.unknown().len();
 
-            let mut unknown_set = BitSet::<N>::ZERO;
+            let mut unknown_groups = BitSet::<N>::ZERO;
             let mut opened_siblings = BitSet::<N>::ZERO;
             for unknown_idx in opened_idx.neighbor_iter(offsets, cell.neighbors.unknown()) {
-                unknown_set.set_bit(unknown_map[&unknown_idx]);
+                // Note: this work is being duplicated for all members in an unknown_group
+                unknown_groups.set_bit(unknown_to_group_map[&unknown_idx]);
                 let unknown_cell = cells[unknown_idx];
                 for sibling_opened_idx in
                     unknown_idx.neighbor_iter(offsets, unknown_cell.neighbors.opened())
@@ -456,14 +468,15 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                 }
             }
 
-            let solution_count = choose(cell.neighbors.unknown().len(), missing_mine_count);
+            let solution_count = choose(cell.neighbors.unknown().len(), remaining_mines);
 
             unsolved.push(UnsolvedCell {
-                unknown_set,
                 idx: opened_idx,
+                unknown_groups,
                 opened_siblings,
-                missing_mine_count,
+                remaining_mines,
                 solution_count,
+                unknown_count,
             });
 
             ordered_by_solutions.insert(CellOrdering {
@@ -473,19 +486,49 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         }
 
         Self {
-            mines_set: BitSet::<N>::default(),
-            mines_locked: BitSet::<N>::default(),
+            groups_locked: BitSet::<N>::default(),
             opened_locked: BitSet::<N>::default(),
             unknown_members,
-            unknown_group_set,
             unsolved: unsolved.into(),
+            unknown_groups: unknown_groups.into(),
             solution_tallies: Vec::with_capacity(5),
             ordered_by_solutions,
         }
     }
 
     fn solve_partition(&mut self) -> PartitionStatsByMineCount {
-        self.solve_helper(1);
+        #[cfg(feature = "debug")]
+        {
+            eprintln!("Solving partition:\n{self:#}");
+        }
+        self.solve_helper(BitSet::<N>::ZERO, 1);
+        #[cfg(feature = "debug")]
+        {
+            eprintln!("Solved partition:\n{self:#}");
+        }
+
+        // distribute unknown_group mines
+        for UnknownGroup { start, len } in self.unknown_groups.iter().filter(|g| g.len > 1).copied()
+        {
+            for (
+                _,
+                PartitionStats {
+                    cell_mine_tally, ..
+                },
+            ) in self.solution_tallies.iter_mut()
+            {
+                let start = start as usize;
+                let len = len as usize;
+                let mut tally = 0;
+                for &mine_tally in &cell_mine_tally[start..start + len] {
+                    tally += mine_tally;
+                }
+                tally /= len as u64;
+                for mine_tally in &mut cell_mine_tally[start..start + len] {
+                    *mine_tally = tally;
+                }
+            }
+        }
 
         let mut stats_by_mine_count = self.solution_tallies.clone();
         stats_by_mine_count.sort_unstable_by_key(|(mine_count, _)| *mine_count);
@@ -496,89 +539,204 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         }
     }
 
-    fn solve_helper(&mut self, multiplier: u64) {
-        if let Some(CellOrdering { id, solution_count }) = self.ordered_by_solutions.pop_first() {
-            self.opened_locked.set_bit(id as usize);
-            let unsolved = self.unsolved[id as usize];
-            let mine_count = (unsolved.unknown_set & self.mines_set).len() as u8;
-            let remaining_mines = unsolved.missing_mine_count - mine_count;
-            let unknown = unsolved.unknown_set & !self.mines_locked;
-            // iterate over all solutions
-            let old_mines_locked = self.mines_locked;
-            self.mines_locked |= unsolved.unknown_set;
-            let old_mines_set = self.mines_set;
-            let unlocked_siblings = unsolved.opened_siblings & !self.opened_locked;
-            'mine_permutations: for solution_set in unknown.permutate(remaining_mines) {
-                self.mines_set = old_mines_set | solution_set;
+    fn solve_helper(&mut self, mines: BitSet<N>, multiplier: u64) {
+        // local processing caches
+        let mut groups = [UnknownGroup::default(); 9];
+        let mut suffix_caps = [0u8; 9];
+        let mut siblings = [(0u16, 0u8, 0u8, 0u8); 20];
 
-                // remove siblings with old count
-                for sibling_id in unlocked_siblings.iter() {
-                    let sibling = &mut self.unsolved[sibling_id as usize];
-                    let sibling_unknown_count =
-                        (sibling.unknown_set & !self.mines_locked).len() as u8;
-                    let sibling_mine_count = (sibling.unknown_set & self.mines_set).len() as u8;
-                    if sibling_mine_count > sibling.missing_mine_count {
-                        // invalid solution path (too many mines) - abort
-                        continue 'mine_permutations;
-                    }
-                    let sibling_remaining_mines = sibling.missing_mine_count - sibling_mine_count;
-                    if sibling_remaining_mines > sibling_unknown_count {
-                        // invalid solution path (not enough unknown cells) - abort
-                        continue 'mine_permutations;
-                    }
-                    let new_solution_count = choose(sibling_unknown_count, sibling_remaining_mines);
-                    if new_solution_count != sibling.solution_count {
-                        self.ordered_by_solutions.remove(&CellOrdering {
-                            id: sibling_id as u16,
-                            solution_count: sibling.solution_count,
-                        });
-                        sibling.solution_count = new_solution_count;
-                        self.ordered_by_solutions.insert(CellOrdering {
-                            id: sibling_id as u16,
-                            solution_count: new_solution_count,
-                        });
-                    }
-                }
-                self.solve_helper(multiplier);
+        if let Some(CellOrdering { id, solution_count }) = self.ordered_by_solutions.pop_first() {
+            #[cfg(feature = "debug")]
+            {
+                eprintln!(
+                    "Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}"
+                );
             }
-            self.mines_set = old_mines_set;
-            self.mines_locked = old_mines_locked;
+            self.opened_locked.set_bit(id as usize);
+
+            let unsolved = &self.unsolved[id as usize];
+
+            let mut group_len = 0;
+            let unknown_groups = unsolved.unknown_groups & !self.groups_locked;
+            for (i, group_idx) in unknown_groups.iter().enumerate() {
+                group_len += 1;
+                groups[i] = self.unknown_groups[group_idx as usize];
+                self.groups_locked.set_bit(group_idx as usize);
+            }
+
+            if group_len == 0 {
+                // nothing more to do on this path
+                self.solve_helper(mines, multiplier);
+                self.ordered_by_solutions
+                    .insert(CellOrdering { id, solution_count });
+                self.opened_locked.clear_bit(id as usize);
+                return;
+            }
+
+            suffix_caps[group_len - 1] = 0;
+            for i in (0..group_len - 1).rev() {
+                suffix_caps[i] = suffix_caps[i + 1] + groups[i + 1].len;
+            }
+
+            let mut sibling_count = 0;
+            for sibling_idx in (unsolved.opened_siblings & !self.opened_locked).iter() {
+                let sibling = self.unsolved[sibling_idx as usize];
+                siblings[sibling_count] = (
+                    sibling_idx as u16,
+                    sibling.remaining_mines,
+                    sibling.unknown_count,
+                    sibling.solution_count,
+                );
+                sibling_count += 1;
+            }
+            let siblings = &siblings[..sibling_count];
+
+            Self::visit_group_assignments(
+                &groups[..group_len],
+                &suffix_caps[..group_len],
+                0,
+                unsolved.remaining_mines,
+                mines,
+                multiplier,
+                &mut |mines, multiplier: u64| {
+                    for &(sibling_idx, remaining_mines, unknown_count, _) in siblings.iter() {
+                        let sibling = &mut self.unsolved[sibling_idx as usize];
+                        sibling.remaining_mines = remaining_mines;
+                        sibling.unknown_count = unknown_count;
+                        for unknown_group_idx in (sibling.unknown_groups & unknown_groups).iter() {
+                            let unknown_group = self.unknown_groups[unknown_group_idx as usize];
+                            let group_mine_count = (unknown_group.as_mask() & mines).len() as u8;
+                            if group_mine_count > sibling.remaining_mines {
+                                // too many mines - this is an invalid path
+                                return;
+                            }
+                            sibling.remaining_mines -= group_mine_count;
+                            sibling.unknown_count -= unknown_group.len;
+                        }
+                        if sibling.unknown_count < sibling.remaining_mines {
+                            // not enough spaces for remaining mines - invalid path
+                            return;
+                        }
+
+                        // TODO: optimize path for remaining_mines == 0 || remaining_mines ==
+                        // unknown_count
+
+                        let old_solution_count = sibling.solution_count;
+                        sibling.solution_count =
+                            choose(sibling.unknown_count, sibling.remaining_mines);
+                        if old_solution_count != sibling.solution_count {
+                            self.ordered_by_solutions.remove(&CellOrdering {
+                                id: sibling_idx,
+                                solution_count: old_solution_count,
+                            });
+                            self.ordered_by_solutions.insert(CellOrdering {
+                                id: sibling_idx,
+                                solution_count: sibling.solution_count,
+                            });
+                        }
+                    }
+                    self.solve_helper(mines, multiplier);
+                },
+            );
+
             // restore siblings
-            for sibling_id in unlocked_siblings.iter() {
-                let sibling = &mut self.unsolved[sibling_id as usize];
-                let sibling_unknown_count = (sibling.unknown_set & !self.mines_locked).len() as u8;
-                let sibling_mine_count = (sibling.unknown_set & self.mines_set).len() as u8;
-                let sibling_remaining_mines = sibling.missing_mine_count - sibling_mine_count;
-                let new_solution_count = choose(sibling_unknown_count, sibling_remaining_mines);
-                if new_solution_count != sibling.solution_count {
+            for &(sibling_idx, remaining_mines, unknown_count, solution_count) in siblings.iter() {
+                let sibling = &mut self.unsolved[sibling_idx as usize];
+                let old_solution_count = sibling.solution_count;
+                sibling.remaining_mines = remaining_mines;
+                sibling.unknown_count = unknown_count;
+                sibling.solution_count = solution_count;
+                if sibling.solution_count != old_solution_count {
                     self.ordered_by_solutions.remove(&CellOrdering {
-                        id: sibling_id as u16,
+                        id: sibling_idx,
+                        solution_count: old_solution_count,
+                    });
+                    self.ordered_by_solutions.insert(CellOrdering {
+                        id: sibling_idx,
                         solution_count: sibling.solution_count,
                     });
-                    sibling.solution_count = new_solution_count;
-                    self.ordered_by_solutions.insert(CellOrdering {
-                        id: sibling_id as u16,
-                        solution_count: new_solution_count,
-                    });
                 }
             }
 
-            // replace the cell and return
+            for i in unknown_groups.iter() {
+                self.groups_locked.clear_bit(i as usize);
+            }
+
             self.ordered_by_solutions
                 .insert(CellOrdering { id, solution_count });
             self.opened_locked.clear_bit(id as usize);
         } else {
-            self.record_tally(multiplier);
+            self.record_tally(multiplier, mines);
         }
     }
 
-    fn record_tally(&mut self, count: u64) {
-        let mine_count = self.mines_set.len() as u16;
+    // Given the <= 8 unlocked groups `[(start_bit, group_len)]` for this clue:
+    // Precompute suffix_cap[g] = 0; suffix_cap[j] = suffix_cap[j + 1] + groups[j].len
+    fn visit_group_assignments(
+        groups: &[UnknownGroup], // (start_bit, group_len), len <= 8
+        suffix_cap: &[u8],       // remaining max capacity from j..g
+        j: usize,
+        rem_mines: u8,
+        cur_set: BitSet<N>,
+        cur_mult: u64,
+        on_assignment: &mut impl FnMut(BitSet<N>, u64),
+    ) {
+        #[cfg(feature = "debug")]
+        {
+            eprintln!("Visiting group assignments:");
+            eprintln!(
+                "  groups: [{}],",
+                groups
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            eprintln!(
+                "  suffix_caps: [{}],",
+                suffix_cap
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            eprintln!("  j: {j},");
+            eprintln!("  rem_mines: {rem_mines},");
+            eprintln!("  cur_set: {cur_set},");
+            eprintln!("  cur_mult: {cur_mult}");
+        }
+        if j == groups.len() {
+            on_assignment(cur_set, cur_mult);
+            return;
+        }
+        let UnknownGroup { start, len } = groups[j];
+        let min_c = rem_mines.saturating_sub(suffix_cap[j]);
+        let max_c = rem_mines.min(len);
+        for c in min_c..=max_c {
+            let mut next_set = cur_set;
+            // Set first `c` bits starting at `start` (for len <= 8; or read precomputed prefix[c])
+            for offset in 0..c {
+                next_set.set_bit((start + offset) as usize);
+            }
+            Self::visit_group_assignments(
+                groups,
+                suffix_cap,
+                j + 1,
+                rem_mines - c,
+                next_set,
+                cur_mult * choose(len, c) as u64,
+                on_assignment,
+            );
+        }
+    }
+
+    fn record_tally(&mut self, count: u64, mines: BitSet<N>) {
+        let mine_count = mines.len() as u16;
         #[cfg(feature = "debug")]
         {
             eprintln!(
                 "Recording tally: count: {count}, mine_count: {mine_count}, mines: {}",
-                self.mines_set
+                mines
             );
         }
 
@@ -601,7 +759,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         };
 
         tallies.n += count;
-        for i in self.mines_set.iter() {
+        for i in mines.iter() {
             tallies.cell_mine_tally[i as usize] += count;
         }
     }
@@ -622,10 +780,17 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
                 .collect::<Vec<_>>()
                 .join(",")
         )?;
-        write!(f, "{spacer}mines_locked: {},", self.mines_locked)?;
+        write!(f, "{spacer}groups_locked: {},", self.groups_locked)?;
         write!(f, "{spacer}opened_locked: {},", self.opened_locked)?;
-        write!(f, "{spacer}mines_set: {},", self.mines_set)?;
-        write!(f, "{spacer}unknown_group_set: {},", self.unknown_group_set)?;
+        write!(
+            f,
+            "{spacer}unknown_groups: [{}],",
+            self.unknown_groups
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )?;
         write!(f, "{spacer}ordered_by_solutions: [")?;
         for CellOrdering { id, solution_count } in self.ordered_by_solutions.iter() {
             write!(f, "{spacer2}{id}: {solution_count},")?;
@@ -653,6 +818,24 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
             writeln!(f)?;
         }
         write!(f, "}}")
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct UnknownGroup {
+    start: u8,
+    len: u8,
+}
+
+impl UnknownGroup {
+    fn as_mask<const N: usize>(&self) -> BitSet<N> {
+        ((BitSet::<N>::ONE << self.len as usize) - BitSet::<N>::ONE) << self.start as usize
+    }
+}
+
+impl Display for UnknownGroup {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{{start: {}, len: {}}}", self.start, self.len)
     }
 }
 
@@ -808,10 +991,7 @@ impl Display for PartitionId {
 mod tests {
     use crate::{
         MineField, Point,
-        solver::{
-            display::ColoredMineField,
-            partition::{BitSet, BitSetPartitionSolver, PartitionId},
-        },
+        solver::partition::{BitSet, PartitionId},
     };
 
     #[test]
@@ -868,79 +1048,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
-    }
-
-    #[test]
-    fn masked_partition_solve_n1() {
-        let mut field = MineField::create(
-            "11.
-             ...",
-        );
-        assert_eq!(field.partitions.len(), 1);
-
-        let partition = field.partitions.values_mut().next().unwrap();
-
-        let mut solver = BitSetPartitionSolver::<1>::new(
-            &field.cells,
-            &field.neighbor_offsets,
-            field.width_with_border,
-            &partition.opened_members,
-            &partition.unknown_members,
-        );
-
-        ColoredMineField::eprintln(&field);
-        eprintln!("{solver:#}");
-
-        // there are two distinct unknown-groups: [9,10] and [7,11]. Regardless of the sorting order
-        // of unknown_group, this should yield a BitSet of: 0b1010
-        assert_eq!(solver.unknown_group_set, BitSet::<1>::from_u64(0b1010));
-
-        // there are two opened cells, both with a missing_mine_count of 1, and both should be
-        // referring to each other via their opened_siblings
-        assert_eq!(solver.unsolved.len(), 2);
-        assert_eq!(solver.unsolved[0].missing_mine_count, 1);
-        assert_eq!(solver.unsolved[0].opened_siblings.len(), 1);
-        assert_eq!(solver.unsolved[0].opened_siblings.iter().next().unwrap(), 1);
-        assert_eq!(solver.unsolved[1].missing_mine_count, 1);
-        assert_eq!(solver.unsolved[1].opened_siblings.len(), 1);
-        assert_eq!(solver.unsolved[1].opened_siblings.iter().next().unwrap(), 0);
-
-        // The upper left cell has two members in its unknown_set (S | SE), while the upper middle
-        // has four (E|SW|S|SW). Due to the group sorting, the upper left's two members *must* be in
-        // either positions [0, 1] or [2, 3].
-        let ul_idx = if solver.unsolved[0].unknown_set.len() == 2 {
-            0
-        } else {
-            1
-        };
-        let um_idx = ul_idx ^ 1;
-
-        assert_eq!(solver.unsolved[ul_idx].unknown_set.len(), 2);
-        assert!(
-            solver.unsolved[ul_idx]
-                .unknown_set
-                .iter()
-                .collect::<Vec<_>>()
-                == vec![0, 1]
-                || solver.unsolved[ul_idx]
-                    .unknown_set
-                    .iter()
-                    .collect::<Vec<_>>()
-                    == vec![2, 3]
-        );
-        assert_eq!(solver.unsolved[um_idx].unknown_set.len(), 4);
-        assert_eq!(
-            solver.unsolved[um_idx]
-                .unknown_set
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2, 3]
-        );
-
-        let stats = solver.solve_partition();
-        eprintln!("{solver:#}");
-        assert_eq!(stats.stats_by_mine_count.len(), 1);
-        assert_eq!(stats.get(1).unwrap().n, 2);
     }
 
     /// Exhaustive oracle over all `2^U` mine assignments for a partition, returning
@@ -1213,14 +1320,28 @@ mod tests {
         assert_eq!(a >> 0, a);
         assert_eq!(a << 4, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
         assert_eq!(a >> 4, BitSet::<1>::from_u64(0x0123_4567_89ab_cdef));
-        // assert_eq!(a << 64, BitSet::<1>::ZERO);
-        // assert_eq!(a >> 64, BitSet::<1>::ZERO);
+        assert!(std::panic::catch_unwind(|| a << 64).is_err());
+        assert!(std::panic::catch_unwind(|| a >> 64).is_err());
 
         let mut ma = a;
         ma <<= 4;
         assert_eq!(ma, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
         ma >>= 4;
         assert_eq!(ma, BitSet::<1>::from_u64(0x0234_5678_9abc_def0));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut x = a;
+                x <<= 64;
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut x = a;
+                x >>= 64;
+            })
+            .is_err()
+        );
 
         // N = 2 across 64-bit word boundary
         let b = BitSet::<2>([0x8000_0000_0000_0001, 0x0000_0000_0000_0003]);
@@ -1238,8 +1359,8 @@ mod tests {
         assert_eq!(b >> 64, BitSet::<2>([0x0000_0000_0000_0003, 0]));
         assert_eq!(b << 65, BitSet::<2>([0, 0x0000_0000_0000_0002]));
         assert_eq!(b >> 65, BitSet::<2>([0x0000_0000_0000_0001, 0]));
-        // assert_eq!(b << 128, BitSet::<2>::ZERO);
-        // assert_eq!(b >> 128, BitSet::<2>::ZERO);
+        assert!(std::panic::catch_unwind(|| b << 128).is_err());
+        assert!(std::panic::catch_unwind(|| b >> 128).is_err());
 
         let mut mb = b;
         mb <<= 1;
@@ -1297,7 +1418,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires #2 (canonical group permutations) and #3 (group tally averaging)"]
     fn test_bitset_partition_solver_unknown_groups_size3_plus() {
         let specs = [
             // Single clue touching a size-3 unknown group
@@ -1313,5 +1433,60 @@ mod tests {
             let mut field = MineField::create(spec);
             assert_partition_matches_oracle(&mut field);
         }
+    }
+
+    #[test]
+    fn test_bitset_partition_solver_deep_tree_and_max_siblings() {
+        let deep_specs = [
+            // Multi-level branching chain with overlapping clues and backtracks
+            "12221
+             .....",
+            // Coupled 4x3 frontier exercising multi-branch sibling restore + group_len == 0
+            "12.1
+             ....
+             .12.",
+            // 5x3 pocket with multiple mine counts and branching depth >= 3
+            ".121.
+             1...1
+             .....",
+            // Interlocking 4x3 loop of 1s and 2s
+            "1.2.
+             .2.1
+             1.1.",
+        ];
+
+        for spec in deep_specs {
+            let mut field = MineField::create(spec);
+            assert_partition_matches_oracle(&mut field);
+        }
+
+        // Center (3,3)=2 has 4 unknown corners (NW, NE, SW, SE) adjacent to 20 opened siblings
+        // (the geometric maximum in 2D Minesweeper), all left unsolved by basic propagation.
+        let mut max_sibling_field = MineField::create(
+            "*.*.*.*
+             .42324.
+             *2.1.2*
+             .31213.
+             *2.1.2*
+             .42324.
+             *.*.*.*",
+        );
+        assert_eq!(max_sibling_field.partitions.len(), 1);
+        let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
+        let partition = max_sibling_field.partitions.values().next().unwrap();
+        let solver = super::BitSetPartitionSolver::<1>::new(
+            &max_sibling_field.cells,
+            &max_sibling_field.neighbor_offsets,
+            max_sibling_field.width_with_border,
+            &partition.opened_members,
+            &partition.unknown_members,
+        );
+        let center_unsolved = solver
+            .unsolved
+            .iter()
+            .find(|u| u.idx == center_idx)
+            .expect("center clue must be in partition");
+        assert_eq!(center_unsolved.opened_siblings.len(), 20);
+        assert_partition_matches_oracle(&mut max_sibling_field);
     }
 }
