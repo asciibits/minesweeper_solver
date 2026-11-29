@@ -5,9 +5,10 @@ use std::{
 };
 
 use crate::solver::{
-    Cell, CellIdx, FastNumberHasherBuilder,
+    Cell, CellIdx, CellValue, FastNumberHasherBuilder,
     bitset::{BitSet, BitWord, IndexBox, IndexVec, define_u8_idx},
     cell::IndexedNeighbors,
+    partition::MineCountTallies::{U64, U128},
     priority_queue::{IndexedSolutionCount, SolutionCountQueue},
     utils::choose,
 };
@@ -208,6 +209,46 @@ impl MineCountTallies {
 pub(super) struct PartitionStatsByMineCount {
     pub(super) unknown_members: IndexBox<UnknownIdx, CellIdx>,
     pub(super) stats_by_mine_count: MineCountTallies,
+}
+
+impl PartitionStatsByMineCount {
+    fn visit_forced_cells_helper<T: TallyCount>(
+        unknown_members: &IndexBox<UnknownIdx, CellIdx>,
+        tallies: &[(u16, PartitionStats<T>)],
+        mut visit: impl FnMut(CellIdx, CellValue),
+    ) {
+        if tallies.is_empty() {
+            return;
+        }
+
+        'unknown: for (unknown_idx, &cell_idx) in unknown_members.enumerate_idx() {
+            let mut is_cleared = true;
+            let mut is_flagged = true;
+            for (_, stats) in tallies {
+                let tally = stats.cell_mine_tally[unknown_idx];
+                is_cleared &= tally == T::from(0);
+                is_flagged &= tally == stats.n;
+                if !is_cleared && !is_flagged {
+                    continue 'unknown;
+                }
+            }
+            visit(
+                cell_idx,
+                if is_cleared {
+                    CellValue::CLEARED
+                } else {
+                    CellValue::FLAGGED
+                },
+            );
+        }
+    }
+
+    pub(super) fn visit_forced_cells(&self, visit: impl FnMut(CellIdx, CellValue)) {
+        match &self.stats_by_mine_count {
+            U64(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
+            U128(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -748,7 +789,11 @@ impl Display for PartitionId {
 #[cfg(test)]
 mod tests {
     use crate::{
-        MineField, Point, solver::{display::ColoredMineField, partition::{BitSet, PartitionId}},
+        MineField, Point,
+        solver::{
+            display::ColoredMineField,
+            partition::{BitSet, PartitionId},
+        },
     };
 
     #[test]

@@ -91,7 +91,8 @@ impl<'a> ColoredMineField<'a> {
                 },
             };
 
-            let printable = if let Some(&i) = partition_ids.get(&self.field.cells[idx].partition_id)
+            let printable = if user_value.inferred == InferredValue::None
+                && let Some(&i) = partition_ids.get(&self.field.cells[idx].partition_id)
             {
                 match i % 3 {
                     0 => printable.bold().on_bright_yellow(),

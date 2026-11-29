@@ -26,9 +26,14 @@ pub(super) struct Metrics {
     desolved_duration: AggregatedMetric,
     last_solve_duration: u64,
     solve_duration: AggregatedMetric,
+    last_partition_duration: u64,
     partition_duration: AggregatedMetric,
+    last_brute_force_duration: u64,
+    brute_force_duration: AggregatedMetric,
     total_time_duration: AggregatedMetric,
+    total_with_brute_force_duration: AggregatedMetric,
     mark_time: Option<Instant>,
+    hints_needed: u64,
 }
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
@@ -112,6 +117,7 @@ impl Metrics {
     pub(super) fn inc_partition_duration(&mut self) {
         let now = Instant::now();
         let duration = now - *self.mark_time.get_or_insert(now);
+        self.last_partition_duration = duration.as_nanos() as u64;
         self.partition_duration.apply(duration.as_nanos() as f64);
         self.total_time_duration.apply(
             (self.last_desolved_duration
@@ -122,12 +128,44 @@ impl Metrics {
         self.mark_time = Some(now);
     }
 
+    pub(super) fn inc_brute_force_duration(&mut self) {
+        let now = Instant::now();
+        let duration = now - *self.mark_time.get_or_insert(now);
+        self.last_brute_force_duration += duration.as_nanos() as u64;
+        self.brute_force_duration.apply(duration.as_nanos() as f64);
+        self.mark_time = Some(now);
+    }
+
+    pub(super) fn brute_force_duration(&self) -> AggregatedMetric {
+        self.brute_force_duration
+    }
+
+    pub(super) fn finish_brute_force(&mut self) {
+        self.total_with_brute_force_duration.apply(
+            (self.last_desolved_duration
+                + self.last_indexing_duration
+                + self.last_solve_duration
+                + self.last_partition_duration
+                + self.last_brute_force_duration) as f64,
+        );
+        self.last_brute_force_duration = 0;
+    }
+
+    pub(super) fn total_with_brute_force_duration(&self) -> AggregatedMetric {
+        self.total_with_brute_force_duration
+    }
+
     pub(super) fn mark_now(&mut self) {
         self.mark_time = Some(Instant::now());
     }
 
     pub(super) fn total_duration(&self) -> AggregatedMetric {
         self.total_time_duration
+    }
+
+    #[cfg(test)]
+    pub(super) fn inc_hints(&mut self) {
+        self.hints_needed += 1;
     }
 }
 
@@ -176,6 +214,7 @@ impl Display for Metrics {
             self.neighbor_visits,
             self.neighbor_visits as f64 / self.solve_passes as f64
         )?;
+        write!(f, "\n    Hints needed {}", self.hints_needed,)?;
         write_duration_field(f, "Time spent on indexing", self.indexing_duration())?;
         write_duration_field(
             f,
@@ -188,7 +227,13 @@ impl Display for Metrics {
             self.basic_solve_duration(),
         )?;
         write_duration_field(f, "Time spent on partition", self.partition_duration())?;
-        write_duration_field(f, "Total time", self.total_duration())?;
+        write_duration_field(f, "Total basic solve time", self.total_duration())?;
+        write_duration_field(f, "Time spent on brute force", self.brute_force_duration())?;
+        write_duration_field(
+            f,
+            "Total time with brute force",
+            self.total_with_brute_force_duration(),
+        )?;
 
         writeln!(f, "\n}}")?;
         Ok(())
@@ -207,7 +252,11 @@ pub(super) struct AggregatedMetrics {
     desolved_duration: AggregatedMetric,
     solve_duration: AggregatedMetric,
     partition_duration: AggregatedMetric,
+    brute_force_duration: AggregatedMetric,
     total_duration: AggregatedMetric,
+    total_with_brute_force_duration: AggregatedMetric,
+    hints_needed: AggregatedMetric,
+    no_guess: u64,
 }
 
 #[cfg(test)]
@@ -228,6 +277,14 @@ impl AggregatedMetrics {
             .apply(metrics.partition_duration.total());
         self.total_duration
             .apply(metrics.total_time_duration.total());
+        self.brute_force_duration
+            .apply(metrics.brute_force_duration.total());
+        self.total_with_brute_force_duration
+            .apply(metrics.total_with_brute_force_duration.total());
+        self.hints_needed.apply(metrics.hints_needed as f64);
+        if metrics.hints_needed == 0 {
+            self.no_guess += 1;
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -293,6 +350,12 @@ impl Display for AggregatedMetrics {
         write!(f, "\n    Max partition size: {}", self.max_partition_size)?;
         write_usize_field(f, "Partitions created", self.partitions_created)?;
         write_usize_field(f, "Neighbor visits", self.neighbor_visits)?;
+        write_usize_field(f, "Hints", self.hints_needed)?;
+        write!(
+            f,
+            "\n    No Guess Percentage: {:.1}",
+            self.no_guess as f64 * 100.0 / self.solve_passes.n
+        )?;
         write_duration_field(f, "Time spent on indexing", self.indexing_duration)?;
         write_duration_field(
             f,
@@ -305,7 +368,13 @@ impl Display for AggregatedMetrics {
             self.solve_duration,
         )?;
         write_duration_field(f, "Time spent on partition", self.partition_duration)?;
-        write_duration_field(f, "Total time", self.total_duration)?;
+        write_duration_field(f, "Total time on basic solve", self.total_duration)?;
+        write_duration_field(f, "Time spent on brute force", self.brute_force_duration)?;
+        write_duration_field(
+            f,
+            "Total time with brute force",
+            self.total_with_brute_force_duration,
+        )?;
 
         writeln!(f, "\n}}")?;
         Ok(())
