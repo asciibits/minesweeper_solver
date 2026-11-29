@@ -1,69 +1,77 @@
 use std::fmt::Display;
 
 use crate::solver::{
-    bitset::{BitSet, BitWord},
-    partition::UnsolvedCell,
+    bitset::{BitSet, BitWord, IndexArray, IndexBox, define_u8_idx},
+    partition::{UnsolvedCell, UnsolvedIdx},
 };
+
+define_u8_idx! {
+    struct BucketIdx;
+}
+
+impl BucketIdx {
+    const NONE: Self = Self(u8::MAX);
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct SolutionCountQueue<T> {
-    table: [BitSet<T>; 16],
-    id_to_bucket: Box<[u8]>,
-    non_empty_buckets: u16,
+    table: IndexArray<BucketIdx, BitSet<T, UnsolvedIdx>, 16>,
+    id_to_bucket: IndexBox<UnsolvedIdx, BucketIdx>,
+    non_empty_buckets: BitSet<u16, BucketIdx>,
 }
 
-const SOLUTION_COUNTS: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 21, 28, 35, 56, 70];
+const SOLUTION_COUNTS: IndexArray<BucketIdx, u8, 16> =
+    IndexArray::new([1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 21, 28, 35, 56, 70]);
+
 impl<T: BitWord> SolutionCountQueue<T> {
     // these are the unique values of all nCk values for 1 <= k <= n <= 8
-    const SOL_COUNT_TO_BUCKET: [u8; 71] = {
-        let mut result = [u8::MAX; 71];
+    const SOL_COUNT_TO_BUCKET: [BucketIdx; 71] = {
+        let mut result = [BucketIdx::NONE; 71];
+        let counts = SOLUTION_COUNTS.as_array();
         let mut i = 0;
-        while i < SOLUTION_COUNTS.len() as u8 {
-            result[SOLUTION_COUNTS[i as usize] as usize] = i;
+        while i < counts.len() {
+            result[counts[i] as usize] = BucketIdx(i as u8);
             i += 1;
         }
         result
     };
 
     #[inline]
-    fn bucket_index(solution_count: u8) -> usize {
+    fn bucket_index(solution_count: u8) -> BucketIdx {
         debug_assert!(
             (solution_count as usize) < Self::SOL_COUNT_TO_BUCKET.len()
-                && Self::SOL_COUNT_TO_BUCKET[solution_count as usize] != u8::MAX,
+                && Self::SOL_COUNT_TO_BUCKET[solution_count as usize] != BucketIdx::NONE,
             "invalid solution_count {solution_count}: expected valid C(n, k) in 1..=70"
         );
-        Self::SOL_COUNT_TO_BUCKET[solution_count as usize] as usize
+        Self::SOL_COUNT_TO_BUCKET[solution_count as usize]
     }
 
-    pub(super) fn new(unsolved_cells: &[UnsolvedCell<T>]) -> Self {
-        let mut id_to_bucket = Vec::with_capacity(unsolved_cells.len());
-        let mut table = [BitSet::<T>::ZERO; 16];
-        let mut non_empty_buckets = 0u16;
+    pub(super) fn new(unsolved_cells: &IndexBox<UnsolvedIdx, UnsolvedCell<T>>) -> Self {
+        let mut id_to_bucket = IndexBox::filled(BucketIdx::NONE, unsolved_cells.len());
+        let mut table = IndexArray::new([BitSet::<T, UnsolvedIdx>::ZERO; 16]);
+        let mut non_empty_buckets = BitSet::ZERO;
 
-        for (i, unsolved) in unsolved_cells.iter().enumerate() {
+        for (i, unsolved) in unsolved_cells.enumerate_idx() {
             let bucket = Self::bucket_index(unsolved.solution_count());
-            id_to_bucket.push(bucket as u8);
-            table[bucket].set_bit(i as u8);
-            non_empty_buckets |= 1 << bucket;
+            id_to_bucket[i] = bucket;
+            table[bucket].set_bit(i);
+            non_empty_buckets.set_bit(bucket);
         }
 
         SolutionCountQueue {
             table,
-            id_to_bucket: id_to_bucket.into_boxed_slice(),
+            id_to_bucket,
             non_empty_buckets,
         }
     }
 
     pub(super) fn pop_min(&mut self) -> Option<IndexedSolutionCount> {
-        if self.non_empty_buckets == 0 {
-            return None;
-        }
-        let min_bucket = self.non_empty_buckets.trailing_zeros() as usize;
+        let min_bucket = self.non_empty_buckets.min_bit()?;
         let min_cells = &mut self.table[min_bucket];
         let min_cell_idx = min_cells.pop_min_bit().unwrap();
-        self.id_to_bucket[min_cell_idx as usize] = u8::MAX;
-        if *min_cells == BitSet::<T>::ZERO {
-            self.non_empty_buckets &= !(1 << min_bucket);
+        self.id_to_bucket[min_cell_idx] = BucketIdx::NONE;
+        if min_cells.is_empty() {
+            self.non_empty_buckets.clear_bit(min_bucket);
         }
         Some(IndexedSolutionCount {
             id: min_cell_idx,
@@ -71,18 +79,18 @@ impl<T: BitWord> SolutionCountQueue<T> {
         })
     }
 
-    pub(super) fn update(&mut self, i: u8, solution_count: u8) {
+    pub(super) fn update(&mut self, i: UnsolvedIdx, solution_count: u8) {
         let new_bucket = Self::bucket_index(solution_count);
-        let old_bucket = self.id_to_bucket[i as usize] as usize;
-        if old_bucket < self.table.len() {
+        let old_bucket = self.id_to_bucket[i];
+        if old_bucket != BucketIdx::NONE {
             self.table[old_bucket].clear_bit(i);
-            if self.table[old_bucket] == BitSet::<T>::ZERO {
-                self.non_empty_buckets &= !(1 << old_bucket);
+            if self.table[old_bucket].is_empty() {
+                self.non_empty_buckets.clear_bit(old_bucket);
             }
         }
-        self.id_to_bucket[i as usize] = new_bucket as u8;
+        self.id_to_bucket[i] = new_bucket;
         self.table[new_bucket].set_bit(i);
-        self.non_empty_buckets |= 1 << new_bucket;
+        self.non_empty_buckets.set_bit(new_bucket);
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = IndexedSolutionCount> {
@@ -95,13 +103,13 @@ impl<T: BitWord> Display for SolutionCountQueue<T> {
         let spacer = if f.alternate() { "\n  " } else { " " };
         let spacer2 = if f.alternate() { "\n    " } else { " " };
         write!(f, "{{")?;
-        write!(f, "{spacer}table_row_mask: {:b},", self.non_empty_buckets)?;
+        write!(f, "{spacer}non_empty_buckets: {},", self.non_empty_buckets)?;
         write!(f, "{spacer}id_lookup: [")?;
-        for (i, &id) in self.id_to_bucket.iter().enumerate() {
+        for (i, &id) in self.id_to_bucket.enumerate_idx() {
             write!(f, "{spacer2}[{i}]: {id},")?;
         }
         write!(f, "{spacer}table: [")?;
-        for (i, &cells) in self.table.iter().enumerate() {
+        for (i, &cells) in self.table.enumerate_idx() {
             write!(f, "{spacer2}[{i}]: {cells},")?;
         }
         write!(f, "{spacer}]")?;
@@ -114,14 +122,14 @@ impl<T: BitWord> Display for SolutionCountQueue<T> {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct IndexedSolutionCount {
-    pub(super) id: u8,
+    pub(super) id: UnsolvedIdx,
     pub(super) solution_count: u8,
 }
 
 #[derive(Debug, Copy, Clone)]
 struct SolutionCountQueueIter<'a, T> {
-    remaining_buckets: u16,
-    remaining_bits: BitSet<T>,
+    remaining_buckets: BitSet<u16, BucketIdx>,
+    remaining_bits: BitSet<T, UnsolvedIdx>,
     solution_count: u8,
     queue: &'a SolutionCountQueue<T>,
 }
@@ -130,7 +138,7 @@ impl<'a, T: BitWord> SolutionCountQueueIter<'a, T> {
     fn new(queue: &'a SolutionCountQueue<T>) -> Self {
         Self {
             remaining_buckets: queue.non_empty_buckets,
-            remaining_bits: BitSet::<T>::ZERO,
+            remaining_bits: BitSet::<T, UnsolvedIdx>::ZERO,
             solution_count: 0u8,
             queue,
         }
@@ -141,14 +149,10 @@ impl<'a, T: BitWord> Iterator for SolutionCountQueueIter<'a, T> {
     type Item = IndexedSolutionCount;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining_bits == BitSet::<T>::ZERO {
-            if self.remaining_buckets == 0 {
-                return None;
-            }
-            let bucket = self.remaining_buckets.trailing_zeros();
-            self.solution_count = SOLUTION_COUNTS[bucket as usize];
-            self.remaining_buckets &= self.remaining_buckets - 1;
-            self.remaining_bits = self.queue.table[bucket as usize];
+        if self.remaining_bits.is_empty() {
+            let bucket = self.remaining_buckets.pop_min_bit()?;
+            self.solution_count = SOLUTION_COUNTS[bucket];
+            self.remaining_bits = self.queue.table[bucket];
         }
         let cell_id = self.remaining_bits.pop_min_bit().unwrap();
         Some(IndexedSolutionCount {
@@ -161,16 +165,21 @@ impl<'a, T: BitWord> Iterator for SolutionCountQueueIter<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::bitset::BitIndex;
+
+    fn idx(i: u8) -> UnsolvedIdx {
+        UnsolvedIdx::from_u8(i)
+    }
 
     #[test]
     fn test_solution_count_queue_pop_update_and_iter() {
-        let cells = [
+        let cells = IndexBox::from([
             UnsolvedCell::<u64>::with_solution_count(70),
             UnsolvedCell::<u64>::with_solution_count(6),
             UnsolvedCell::<u64>::with_solution_count(2),
             UnsolvedCell::<u64>::with_solution_count(6),
             UnsolvedCell::<u64>::with_solution_count(1),
-        ];
+        ]);
         let mut queue = SolutionCountQueue::new(&cells);
 
         // Iterating returns all entries ordered by (solution_count, id) without mutating queue
@@ -179,23 +188,23 @@ mod tests {
             initial,
             vec![
                 IndexedSolutionCount {
-                    id: 4,
+                    id: idx(4),
                     solution_count: 1
                 },
                 IndexedSolutionCount {
-                    id: 2,
+                    id: idx(2),
                     solution_count: 2
                 },
                 IndexedSolutionCount {
-                    id: 1,
+                    id: idx(1),
                     solution_count: 6
                 },
                 IndexedSolutionCount {
-                    id: 3,
+                    id: idx(3),
                     solution_count: 6
                 },
                 IndexedSolutionCount {
-                    id: 0,
+                    id: idx(0),
                     solution_count: 70
                 },
             ]
@@ -205,66 +214,66 @@ mod tests {
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 4,
+                id: idx(4),
                 solution_count: 1
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 2,
+                id: idx(2),
                 solution_count: 2
             })
         );
 
         // Update remaining items down (70 -> 3) and up (6 -> 28)
-        queue.update(0, 3);
-        queue.update(1, 28);
+        queue.update(idx(0), 3);
+        queue.update(idx(1), 28);
         assert_eq!(
             queue.iter().collect::<Vec<_>>(),
             vec![
                 IndexedSolutionCount {
-                    id: 0,
+                    id: idx(0),
                     solution_count: 3
                 },
                 IndexedSolutionCount {
-                    id: 3,
+                    id: idx(3),
                     solution_count: 6
                 },
                 IndexedSolutionCount {
-                    id: 1,
+                    id: idx(1),
                     solution_count: 28
                 },
             ]
         );
 
         // Updating a popped id (backtrack restore) re-inserts it into the queue
-        queue.update(2, 2);
+        queue.update(idx(2), 2);
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 2,
+                id: idx(2),
                 solution_count: 2
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 0,
+                id: idx(0),
                 solution_count: 3
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 3,
+                id: idx(3),
                 solution_count: 6
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 1,
+                id: idx(1),
                 solution_count: 28
             })
         );
@@ -273,58 +282,58 @@ mod tests {
 
     #[test]
     fn test_solution_count_queue_n2_over_64() {
-        let mut cells = vec![UnsolvedCell::<u128>::with_solution_count(56); 128];
-        cells[0] = UnsolvedCell::<u128>::with_solution_count(10);
-        cells[63] = UnsolvedCell::<u128>::with_solution_count(4);
-        cells[64] = UnsolvedCell::<u128>::with_solution_count(8);
-        cells[127] = UnsolvedCell::<u128>::with_solution_count(2);
+        let mut cells = IndexBox::filled(UnsolvedCell::<u128>::with_solution_count(56), 128);
+        cells[idx(0)] = UnsolvedCell::<u128>::with_solution_count(10);
+        cells[idx(63)] = UnsolvedCell::<u128>::with_solution_count(4);
+        cells[idx(64)] = UnsolvedCell::<u128>::with_solution_count(8);
+        cells[idx(127)] = UnsolvedCell::<u128>::with_solution_count(2);
 
         let mut queue = SolutionCountQueue::new(&cells);
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 127,
+                id: idx(127),
                 solution_count: 2
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 63,
+                id: idx(63),
                 solution_count: 4
             })
         );
 
         // Move id 64 down to priority 1 and id 120 down to priority 3
-        queue.update(64, 1);
-        queue.update(120, 3);
+        queue.update(idx(64), 1);
+        queue.update(idx(120), 3);
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 64,
+                id: idx(64),
                 solution_count: 1
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 120,
+                id: idx(120),
                 solution_count: 3
             })
         );
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 0,
+                id: idx(0),
                 solution_count: 10
             })
         );
         // Restore id 127 back at priority 2 and confirm it comes out next
-        queue.update(127, 2);
+        queue.update(idx(127), 2);
         assert_eq!(
             queue.pop_min(),
             Some(IndexedSolutionCount {
-                id: 127,
+                id: idx(127),
                 solution_count: 2
             })
         );
