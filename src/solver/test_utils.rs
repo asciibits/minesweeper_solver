@@ -977,7 +977,16 @@ mod tests {
                 // DetailMineField::eprintln(&builder.field);
                 ColoredMineField::eprintln(&builder.field);
             }
-            let inferred: Vec<_> = builder.field.recent_inferred_safe().collect();
+            let mut inferred: Vec<_> = builder.field.recent_inferred_safe().collect();
+            if inferred.is_empty() {
+                builder.field.solve_partitions();
+                inferred = builder.field.recent_inferred_safe().collect();
+                #[cfg(feature = "debug-playthrough")]
+                if !inferred.is_empty() {
+                    // DetailMineField::eprintln(&builder.field);
+                    ColoredMineField::eprintln(&builder.field);
+                }
+            }
             if inferred.is_empty() {
                 let partition = builder.field.partitions.values().choose(rng);
                 if let Some(partition) = partition {
@@ -1005,6 +1014,7 @@ mod tests {
                         panic!();
                     }
                     assert_eq!(builder.field.cells[idx].value, CellValue::UNKNOWN);
+                    builder.field.metrics.inc_hints();
                     builder.expand_points([builder.field.coordinates(idx)]);
                     assert_ne!(builder.field.cells[idx].value, CellValue::UNKNOWN);
                 } else {

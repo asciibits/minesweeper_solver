@@ -374,9 +374,18 @@ impl MineField {
     }
 
     pub fn solve_partitions(&mut self) {
-        for p in self.partitions.values_mut() {
-            p.solve(&self.cells, &self.neighbor_offsets, self.width_with_border);
+        let mut partitions = std::mem::take(&mut self.partitions);
+        for p in partitions.values_mut() {
+            self.metrics.mark_now();
+            let solve = p.solve(&self.cells, &self.neighbor_offsets, self.width_with_border);
+            self.metrics.inc_brute_force_duration();
+            solve.visit_forced_cells(|idx, value| {
+                self.change_cell_value(idx, value);
+                self.recent_inferred.push(idx);
+            });
         }
+        self.metrics.finish_brute_force();
+        self.partitions = partitions;
     }
 
     #[cfg(test)]
