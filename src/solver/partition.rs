@@ -1,338 +1,12 @@
-#![allow(dead_code)]
-
 use std::{
-    array,
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
     fmt::{self, Display, Formatter},
-    ops::{
-        Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Shl,
-        ShlAssign, Shr, ShrAssign, Sub, SubAssign,
-    },
 };
 
 use crate::solver::{
-    Cell, CellIdx, FastNumberHasherBuilder, cell::IndexedNeighbors, grid::BinaryIterator,
-    stats::choose,
+    Cell, CellIdx, FastNumberHasherBuilder, bitset::BitSet, cell::IndexedNeighbors, stats::choose,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct BitSet<const N: usize>([u64; N]);
-
-impl<const N: usize> BitSet<N> {
-    const SIZE: usize = N * 64;
-    const ZERO: Self = Self([0u64; N]);
-    const ONE: Self = const {
-        let mut val = Self::ZERO;
-        val.0[0] = 1;
-        val
-    };
-    const ONES: Self = Self([u64::MAX; N]);
-
-    fn from_u64(bits: u64) -> BitSet<N> {
-        let mut bitset = Self::ZERO;
-        bitset.0[0] = bits;
-        bitset
-    }
-
-    fn bit(&self, bit: usize) -> bool {
-        self.0[bit >> 6] & 1 << (bit & 0x3f) != 0
-    }
-
-    fn set_bit(&mut self, bit: usize) {
-        self.0[bit >> 6] |= 1 << (bit & 0x3f);
-    }
-
-    fn clear_bit(&mut self, bit: usize) {
-        self.0[bit >> 6] &= !(1 << (bit & 0x3f));
-    }
-
-    fn clear_trailing_one(&mut self) {
-        for el in self.0.iter_mut() {
-            if *el != 0 {
-                *el &= *el - 1;
-                return;
-            }
-        }
-    }
-
-    fn len(&self) -> u32 {
-        self.0.iter().fold(0, |acc, v| acc + v.count_ones())
-    }
-
-    fn iter(&self) -> impl Iterator<Item = u32> {
-        self.0
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &v)| BinaryIterator(v).map(move |vi| vi + i as u32 * 64))
-    }
-
-    fn bit_iter(&self) -> impl Iterator<Item = BitSet<N>> {
-        unimplemented!();
-
-        // the following works, but it would be faster to just return the set bits directly
-        #[allow(unreachable_code)]
-        self.iter().map(|i| {
-            let mut bitset = Self::ZERO;
-            bitset.set_bit(i as usize);
-            bitset
-        })
-    }
-
-    fn permutate(&self, element_count: u8) -> impl Iterator<Item = Self> {
-        BitSetPermutationIterator::<N>::new(*self, element_count)
-    }
-}
-
-impl<const N: usize> Default for BitSet<N> {
-    fn default() -> Self {
-        Self::ZERO
-    }
-}
-
-impl<const N: usize> BitXor for BitSet<N> {
-    type Output = BitSet<N>;
-
-    fn bitxor(self, rhs: Self) -> Self::Output {
-        Self(array::from_fn(|i| self.0[i] ^ rhs.0[i]))
-    }
-}
-
-impl<const N: usize> BitXorAssign for BitSet<N> {
-    fn bitxor_assign(&mut self, rhs: Self) {
-        for i in 0..N {
-            self.0[i] ^= rhs.0[i];
-        }
-    }
-}
-
-impl<const N: usize> BitOr for BitSet<N> {
-    type Output = BitSet<N>;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(array::from_fn(|i| self.0[i] | rhs.0[i]))
-    }
-}
-
-impl<const N: usize> BitOrAssign for BitSet<N> {
-    fn bitor_assign(&mut self, rhs: Self) {
-        for i in 0..N {
-            self.0[i] |= rhs.0[i];
-        }
-    }
-}
-
-impl<const N: usize> BitAnd for BitSet<N> {
-    type Output = BitSet<N>;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self(array::from_fn(|i| self.0[i] & rhs.0[i]))
-    }
-}
-
-impl<const N: usize> BitAndAssign for BitSet<N> {
-    fn bitand_assign(&mut self, rhs: Self) {
-        for i in 0..N {
-            self.0[i] &= rhs.0[i];
-        }
-    }
-}
-
-impl<const N: usize> Not for BitSet<N> {
-    type Output = BitSet<N>;
-
-    fn not(self) -> Self::Output {
-        Self(array::from_fn(|i| !self.0[i]))
-    }
-}
-
-impl<const N: usize> Add for BitSet<N> {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self::Output {
-        let mut result = [0u64; N];
-        let mut carry = false;
-        for i in 0..N {
-            (result[i], carry) = self.0[i].carrying_add(rhs.0[i], carry);
-        }
-        Self(result)
-    }
-}
-
-impl<const N: usize> AddAssign for BitSet<N> {
-    fn add_assign(&mut self, rhs: Self) {
-        let mut carry = false;
-        for i in 0..N {
-            (self.0[i], carry) = self.0[i].carrying_add(rhs.0[i], carry);
-        }
-    }
-}
-
-impl<const N: usize> Sub for BitSet<N> {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self::Output {
-        let mut result = [0u64; N];
-        let mut borrow = false;
-        for i in 0..N {
-            (result[i], borrow) = self.0[i].borrowing_sub(rhs.0[i], borrow);
-        }
-        Self(result)
-    }
-}
-
-impl<const N: usize> SubAssign for BitSet<N> {
-    fn sub_assign(&mut self, rhs: Self) {
-        let mut borrow = false;
-        for i in 0..N {
-            (self.0[i], borrow) = self.0[i].borrowing_sub(rhs.0[i], borrow);
-        }
-    }
-}
-
-impl<const N: usize> Shr<usize> for BitSet<N> {
-    type Output = Self;
-    fn shr(self, rhs: usize) -> Self::Output {
-        let skip = rhs >> 6;
-        let shift = rhs & 0x3f;
-
-        let mut result = [0u64; N];
-        for i in skip..N - 1 {
-            result[i - skip] = self.0[i + 1].funnel_shr(self.0[i], shift as u32);
-        }
-        result[N - skip - 1] = self.0[N - 1] >> shift;
-
-        Self(result)
-    }
-}
-
-impl<const N: usize> ShrAssign<usize> for BitSet<N> {
-    fn shr_assign(&mut self, rhs: usize) {
-        let skip = rhs >> 6;
-        let shift = rhs & 0x3f;
-
-        for i in skip..N - 1 {
-            self.0[i - skip] = self.0[i + 1].funnel_shr(self.0[i], shift as u32);
-        }
-        self.0[N - skip - 1] = self.0[N - 1] >> shift;
-        for v in self.0.iter_mut().skip(N - skip) {
-            *v = 0;
-        }
-    }
-}
-
-impl<const N: usize> Shl<usize> for BitSet<N> {
-    type Output = Self;
-    fn shl(self, rhs: usize) -> Self::Output {
-        let skip = rhs >> 6;
-        let shift = rhs & 0x3f;
-
-        let mut result = [0u64; N];
-        for i in (skip + 1..N).rev() {
-            result[i] = self.0[i - skip].funnel_shl(self.0[i - skip - 1], shift as u32);
-        }
-        result[skip] = self.0[0] << shift;
-
-        Self(result)
-    }
-}
-
-impl<const N: usize> ShlAssign<usize> for BitSet<N> {
-    fn shl_assign(&mut self, rhs: usize) {
-        let skip = rhs >> 6;
-        let shift = rhs & 0x3f;
-
-        for i in (skip + 1..N).rev() {
-            self.0[i] = self.0[i - skip].funnel_shl(self.0[i - skip - 1], shift as u32);
-        }
-        self.0[skip] = self.0[0] << shift;
-        for v in self.0.iter_mut().take(skip) {
-            *v = 0;
-        }
-    }
-}
-
-impl<const N: usize> Display for BitSet<N> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "[")?;
-        let mut first = true;
-        for id in self.iter() {
-            if !first {
-                write!(f, ",")?;
-            }
-            first = false;
-            write!(f, "{id}")?;
-        }
-        write!(f, "]")
-    }
-}
-
-#[derive(Debug, Copy, Clone)]
-struct BitSetPermutationIterator<const N: usize> {
-    mask: BitSet<N>,
-    bits: BitSet<N>,
-    done: bool,
-}
-
-impl<const N: usize> BitSetPermutationIterator<N> {
-    fn new(mask: BitSet<N>, element_count: u8) -> Self {
-        let bit_count = mask.len() as u8;
-        if element_count == 0 {
-            BitSetPermutationIterator {
-                mask,
-                bits: BitSet::<N>::ZERO,
-                done: false,
-            }
-        } else if bit_count == element_count {
-            BitSetPermutationIterator {
-                mask,
-                bits: mask,
-                done: false,
-            }
-        } else if bit_count < element_count {
-            BitSetPermutationIterator {
-                mask,
-                bits: mask,
-                done: true,
-            }
-        } else {
-            let mut bits = mask;
-            // clear the first bit_count - element_count bits
-            for _ in 0..bit_count - element_count {
-                bits.clear_trailing_one();
-            }
-            BitSetPermutationIterator {
-                mask,
-                bits,
-                done: false,
-            }
-        }
-    }
-}
-
-impl<const N: usize> Iterator for BitSetPermutationIterator<N> {
-    type Item = BitSet<N>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let result = self.bits;
-
-        // clear the leading 1-bits
-        let clear_leading_ones = ((!self.mask | self.bits) + BitSet::<N>::ONE) & self.bits;
-        if clear_leading_ones == BitSet::<N>::ZERO {
-            self.done = true;
-        } else {
-            let element_count = self.bits.len();
-            let fill_ones = clear_leading_ones - BitSet::<N>::ONE;
-            self.bits = fill_ones & self.mask;
-            for _ in 0..self.bits.len() - element_count {
-                self.bits.clear_trailing_one();
-            }
-        }
-
-        Some(result)
-    }
-}
 
 #[derive(Debug, Default, Copy, Clone)]
 struct UnsolvedCell<const N: usize> {
@@ -852,6 +526,7 @@ pub(super) struct PartitionStatsByMineCount {
 }
 
 impl PartitionStatsByMineCount {
+    #[cfg(test)]
     pub(super) fn get(&self, mine_count: u16) -> Option<&PartitionStats> {
         let idx = self
             .stats_by_mine_count
@@ -888,6 +563,7 @@ impl Partition {
             .chain(self.unknown_members.iter().copied())
     }
 
+    #[cfg(test)]
     pub(super) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
         self.opened_members.iter().copied()
     }
@@ -896,6 +572,7 @@ impl Partition {
         self.unknown_members.iter().copied()
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> u16 {
         let len = self.opened_members.len() + self.unknown_members.len();
         debug_assert!(len < u16::MAX as usize);
@@ -1186,33 +863,6 @@ mod tests {
         bs2.clear_bit(64);
         assert!(!bs2.bit(64));
         assert_eq!(bs2.iter().collect::<Vec<_>>(), vec![3, 63, 127]);
-
-        // Empty mask with k = 0 yields 1 empty set; k > 0 yields 0 sets
-        assert_eq!(
-            BitSet::<1>::ZERO.permutate(0).collect::<Vec<_>>(),
-            vec![BitSet::<1>::ZERO]
-        );
-        assert_eq!(BitSet::<1>::ZERO.permutate(1).count(), 0);
-
-        // k == popcount yields mask once; k > popcount yields 0 sets
-        let m1 = BitSet::<1>::from_u64(0b10110);
-        assert_eq!(m1.permutate(3).collect::<Vec<_>>(), vec![m1]);
-        assert_eq!(m1.permutate(4).count(), 0);
-
-        // Permutations crossing 64-bit word boundary (bits [62, 63, 64, 65] choose 2 => 6 unique
-        // sets)
-        let mut boundary = BitSet::<2>::ZERO;
-        for b in [62, 63, 64, 65] {
-            boundary.set_bit(b);
-        }
-        let perms: Vec<_> = boundary.permutate(2).collect();
-        assert_eq!(perms.len(), 6);
-        let unique: std::collections::BTreeSet<_> = perms.iter().copied().collect();
-        assert_eq!(unique.len(), 6);
-        for p in perms {
-            assert_eq!(p.len(), 2);
-            assert_eq!(p & boundary, p);
-        }
     }
 
     #[test]
@@ -1310,111 +960,6 @@ mod tests {
                 "unexpected tally at col {x}"
             );
         }
-    }
-
-    #[test]
-    fn test_bitset_shifts() {
-        // N = 1
-        let a = BitSet::<1>::from_u64(0x1234_5678_9abc_def0);
-        assert_eq!(a << 0, a);
-        assert_eq!(a >> 0, a);
-        assert_eq!(a << 4, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
-        assert_eq!(a >> 4, BitSet::<1>::from_u64(0x0123_4567_89ab_cdef));
-        assert!(std::panic::catch_unwind(|| a << 64).is_err());
-        assert!(std::panic::catch_unwind(|| a >> 64).is_err());
-
-        let mut ma = a;
-        ma <<= 4;
-        assert_eq!(ma, BitSet::<1>::from_u64(0x2345_6789_abcd_ef00));
-        ma >>= 4;
-        assert_eq!(ma, BitSet::<1>::from_u64(0x0234_5678_9abc_def0));
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut x = a;
-                x <<= 64;
-            })
-            .is_err()
-        );
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut x = a;
-                x >>= 64;
-            })
-            .is_err()
-        );
-
-        // N = 2 across 64-bit word boundary
-        let b = BitSet::<2>([0x8000_0000_0000_0001, 0x0000_0000_0000_0003]);
-        assert_eq!(b << 0, b);
-        assert_eq!(b >> 0, b);
-        assert_eq!(
-            b << 1,
-            BitSet::<2>([0x0000_0000_0000_0002, 0x0000_0000_0000_0007])
-        );
-        assert_eq!(
-            b >> 1,
-            BitSet::<2>([0xc000_0000_0000_0000, 0x0000_0000_0000_0001])
-        );
-        assert_eq!(b << 64, BitSet::<2>([0, 0x8000_0000_0000_0001]));
-        assert_eq!(b >> 64, BitSet::<2>([0x0000_0000_0000_0003, 0]));
-        assert_eq!(b << 65, BitSet::<2>([0, 0x0000_0000_0000_0002]));
-        assert_eq!(b >> 65, BitSet::<2>([0x0000_0000_0000_0001, 0]));
-        assert!(std::panic::catch_unwind(|| b << 128).is_err());
-        assert!(std::panic::catch_unwind(|| b >> 128).is_err());
-
-        let mut mb = b;
-        mb <<= 1;
-        assert_eq!(
-            mb,
-            BitSet::<2>([0x0000_0000_0000_0002, 0x0000_0000_0000_0007])
-        );
-        mb = b;
-        mb >>= 1;
-        assert_eq!(
-            mb,
-            BitSet::<2>([0xc000_0000_0000_0000, 0x0000_0000_0000_0001])
-        );
-        mb = b;
-        mb <<= 64;
-        assert_eq!(mb, BitSet::<2>([0, 0x8000_0000_0000_0001]));
-        mb = b;
-        mb >>= 64;
-        assert_eq!(mb, BitSet::<2>([0x0000_0000_0000_0003, 0]));
-
-        // N = 3 chained multi-word shift (must not overwrite adjacent source words)
-        let c = BitSet::<3>([
-            0x8000_0000_0000_0000,
-            0x8000_0000_0000_0001,
-            0x0000_0000_0000_0002,
-        ]);
-        assert_eq!(
-            c << 1,
-            BitSet::<3>([0, 0x0000_0000_0000_0003, 0x0000_0000_0000_0005])
-        );
-        assert_eq!(
-            c >> 1,
-            BitSet::<3>([
-                0xc000_0000_0000_0000,
-                0x4000_0000_0000_0000,
-                0x0000_0000_0000_0001
-            ])
-        );
-        let mut mc = c;
-        mc <<= 1;
-        assert_eq!(
-            mc,
-            BitSet::<3>([0, 0x0000_0000_0000_0003, 0x0000_0000_0000_0005])
-        );
-        mc = c;
-        mc >>= 1;
-        assert_eq!(
-            mc,
-            BitSet::<3>([
-                0xc000_0000_0000_0000,
-                0x4000_0000_0000_0000,
-                0x0000_0000_0000_0001
-            ])
-        );
     }
 
     #[test]
