@@ -23,6 +23,7 @@ use crate::{
     },
 };
 
+mod bitset;
 pub(crate) mod cell;
 #[cfg(any(test, feature = "debug"))]
 mod display;
@@ -370,6 +371,12 @@ impl MineField {
     /// Cleared at the start of every `process_solved` step.
     pub fn recent_inferred(&self) -> impl Iterator<Item = Point> {
         self.recent_inferred.iter().map(|&i| self.coordinates(i))
+    }
+
+    pub fn solve_partitions(&mut self) {
+        for p in self.partitions.values_mut() {
+            p.solve(&self.cells, &self.neighbor_offsets, self.width_with_border);
+        }
     }
 
     #[cfg(test)]
