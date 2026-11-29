@@ -8,7 +8,7 @@
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub fn choose(n: u8, k: u8) -> u8 {
+pub const fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 

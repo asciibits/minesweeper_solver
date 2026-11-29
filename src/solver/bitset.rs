@@ -43,6 +43,20 @@ impl<const N: usize> BitSet<N> {
         self.0.iter().fold(0, |acc, v| acc + v.count_ones())
     }
 
+    pub(super) fn pop_min_bit(&mut self) -> Option<u8> {
+        let mut skip = 0;
+        while skip < N && self.0[skip] == 0 {
+            skip += 1;
+        }
+        if skip == N {
+            None
+        } else {
+            let t = self.0[skip];
+            self.0[skip] &= t - 1;
+            Some(skip as u8 * 64 + t.trailing_zeros() as u8)
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = u32> {
         self.0
             .iter()
