@@ -5,9 +5,9 @@ use std::{
 
 use crate::solver::{
     Cell, CellIdx, FastNumberHasherBuilder,
-    bitset::BitSet,
+    bitset::{BitSet, BitWord},
     cell::IndexedNeighbors,
-    priority_queue::{SolutionCountQueue, IndexedSolutionCount},
+    priority_queue::{IndexedSolutionCount, SolutionCountQueue},
     utils::choose,
 };
 
@@ -62,7 +62,7 @@ impl Partition {
     ) -> &PartitionStatsByMineCount {
         self.stats.get_or_insert_with(|| {
             if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
-                BitSetPartitionSolver::<1>::new(
+                BitSetPartitionSolver::<u64>::new(
                     cells,
                     offsets,
                     width,
@@ -71,7 +71,7 @@ impl Partition {
                 )
                 .solve_partition()
             } else if self.opened_members.len() <= 128 && self.unknown_members.len() <= 128 {
-                BitSetPartitionSolver::<2>::new(
+                BitSetPartitionSolver::<u128>::new(
                     cells,
                     offsets,
                     width,
@@ -129,28 +129,33 @@ pub(super) struct PartitionStats {
 }
 
 #[derive(Debug, Clone)]
-struct BitSetPartitionSolver<const N: usize> {
-    unsolved: Box<[UnsolvedCell<N>]>,
+struct BitSetPartitionSolver<T> {
+    unsolved: Box<[UnsolvedCell<T>]>,
     unknown_members: Box<[CellIdx]>,
-    groups_locked: BitSet<N>,
-    opened_locked: BitSet<N>,
+    groups_locked: BitSet<T>,
+    opened_locked: BitSet<T>,
     unknown_groups: Box<[UnknownGroup]>,
-    ordered_by_solutions: SolutionCountQueue<N>,
+    ordered_by_solutions: SolutionCountQueue<T>,
     solution_tallies: Vec<(u16, PartitionStats)>,
 }
 
-impl<const N: usize> BitSetPartitionSolver<N> {
+impl<T: BitWord> BitSetPartitionSolver<T> {
     fn new(
         cells: &[Cell],
         offsets: &[i32; 8],
         width: u32,
         opened_members: &[CellIdx],
         unknown_members: &[CellIdx],
-    ) -> BitSetPartitionSolver<N> {
+    ) -> BitSetPartitionSolver<T> {
         // A reference from an opened CellIdx to its position in opened_members
         let mut opened_map =
             HashMap::with_capacity_and_hasher(opened_members.len(), FastNumberHasherBuilder);
-        opened_map.extend(opened_members.iter().enumerate().map(|(k, &v)| (v, k)));
+        opened_map.extend(
+            opened_members
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| (v, k as u8)),
+        );
 
         // sort unknown_members to keep the unknown cells that share the same set of opened
         // neighbors together. (They can be grouped during the solve phase to reduce the number of
@@ -180,14 +185,14 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         for (i, idx) in unknown_members.iter().enumerate() {
             let opened_id = opened_id_map[idx];
             if opened_id != last_opened_id {
-                unknown_to_group_map.insert(idx, unknown_groups.len());
+                unknown_to_group_map.insert(idx, unknown_groups.len() as u8);
                 unknown_groups.push(UnknownGroup {
                     start: i as u8,
                     len: 1,
                 });
                 last_opened_id = opened_id;
             } else {
-                unknown_to_group_map.insert(idx, unknown_groups.len() - 1);
+                unknown_to_group_map.insert(idx, unknown_groups.len() as u8 - 1);
                 let unknown_group = unknown_groups.last_mut().unwrap();
                 unknown_group.len += 1;
             };
@@ -204,8 +209,8 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             );
             let remaining_mines = remaining as u8;
 
-            let mut unknown_groups = BitSet::<N>::ZERO;
-            let mut opened_siblings = BitSet::<N>::ZERO;
+            let mut unknown_groups = BitSet::<T>::ZERO;
+            let mut opened_siblings = BitSet::<T>::ZERO;
             for unknown_idx in opened_idx.neighbor_iter(offsets, cell.neighbors.unknown()) {
                 // Note: this work is being duplicated for all members in an unknown_group
                 unknown_groups.set_bit(unknown_to_group_map[&unknown_idx]);
@@ -233,8 +238,8 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         let ordered_by_solutions = SolutionCountQueue::new(&unsolved);
 
         Self {
-            groups_locked: BitSet::<N>::default(),
-            opened_locked: BitSet::<N>::default(),
+            groups_locked: BitSet::<T>::default(),
+            opened_locked: BitSet::<T>::default(),
             unknown_members,
             unsolved: unsolved.into(),
             unknown_groups: unknown_groups.into(),
@@ -248,7 +253,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         {
             eprintln!("Solving partition:\n{self:#}");
         }
-        self.solve_helper(BitSet::<N>::ZERO, 1);
+        self.solve_helper(BitSet::<T>::ZERO, 1);
         #[cfg(feature = "debug")]
         {
             eprintln!("Solved partition:\n{self:#}");
@@ -286,7 +291,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         }
     }
 
-    fn solve_helper(&mut self, mines: BitSet<N>, multiplier: u64) {
+    fn solve_helper(&mut self, mines: BitSet<T>, multiplier: u64) {
         // local processing caches
         let mut groups = [UnknownGroup::default(); 9];
         let mut suffix_caps = [0u8; 9];
@@ -301,7 +306,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                     "Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}"
                 );
             }
-            self.opened_locked.set_bit(id as usize);
+            self.opened_locked.set_bit(id);
 
             let unsolved = &self.unsolved[id as usize];
 
@@ -310,14 +315,14 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             for (i, group_idx) in unknown_groups.iter().enumerate() {
                 group_len += 1;
                 groups[i] = self.unknown_groups[group_idx as usize];
-                self.groups_locked.set_bit(group_idx as usize);
+                self.groups_locked.set_bit(group_idx);
             }
 
             if group_len == 0 {
                 // nothing more to do on this path
                 self.solve_helper(mines, multiplier);
                 self.ordered_by_solutions.update(id, solution_count);
-                self.opened_locked.clear_bit(id as usize);
+                self.opened_locked.clear_bit(id);
                 return;
             }
 
@@ -330,7 +335,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             for sibling_idx in (unsolved.opened_siblings & !self.opened_locked).iter() {
                 let sibling = self.unsolved[sibling_idx as usize];
                 siblings[sibling_count] = (
-                    sibling_idx as u8,
+                    sibling_idx,
                     sibling.remaining_mines,
                     sibling.unknown_count,
                     sibling.solution_count,
@@ -353,7 +358,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                         sibling.unknown_count = unknown_count;
                         for unknown_group_idx in (sibling.unknown_groups & unknown_groups).iter() {
                             let unknown_group = self.unknown_groups[unknown_group_idx as usize];
-                            let group_mine_count = (unknown_group.as_mask() & mines).len() as u8;
+                            let group_mine_count = (unknown_group.as_mask() & mines).len();
                             if group_mine_count > sibling.remaining_mines {
                                 // too many mines - this is an invalid path
                                 return;
@@ -395,11 +400,11 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             }
 
             for i in unknown_groups.iter() {
-                self.groups_locked.clear_bit(i as usize);
+                self.groups_locked.clear_bit(i);
             }
 
             self.ordered_by_solutions.update(id, solution_count);
-            self.opened_locked.clear_bit(id as usize);
+            self.opened_locked.clear_bit(id);
         } else {
             self.record_tally(multiplier, mines);
         }
@@ -412,9 +417,9 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         suffix_cap: &[u8],       // remaining max capacity from j..g
         j: usize,
         rem_mines: u8,
-        cur_set: BitSet<N>,
+        cur_set: BitSet<T>,
         cur_mult: u64,
-        on_assignment: &mut impl FnMut(BitSet<N>, u64),
+        on_assignment: &mut impl FnMut(BitSet<T>, u64),
     ) {
         #[cfg(feature = "debug")]
         {
@@ -451,7 +456,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             let mut next_set = cur_set;
             // Set first `c` bits starting at `start` (for len <= 8; or read precomputed prefix[c])
             for offset in 0..c {
-                next_set.set_bit((start + offset) as usize);
+                next_set.set_bit(start + offset);
             }
             Self::visit_group_assignments(
                 groups,
@@ -465,7 +470,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         }
     }
 
-    fn record_tally(&mut self, count: u64, mines: BitSet<N>) {
+    fn record_tally(&mut self, count: u64, mines: BitSet<T>) {
         let mine_count = mines.len() as u16;
         #[cfg(feature = "debug")]
         {
@@ -500,7 +505,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
     }
 }
 
-impl<const N: usize> Display for BitSetPartitionSolver<N> {
+impl<T: BitWord> Display for BitSetPartitionSolver<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let spacer = if f.alternate() { "\n    " } else { " " };
         let spacer2 = if f.alternate() { "\n      " } else { " " };
@@ -557,16 +562,16 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
 }
 
 #[derive(Debug, Default, Copy, Clone)]
-pub(super) struct UnsolvedCell<const N: usize> {
+pub(super) struct UnsolvedCell<T> {
     idx: CellIdx,
     remaining_mines: u8,
-    unknown_groups: BitSet<N>,
-    opened_siblings: BitSet<N>,
+    unknown_groups: BitSet<T>,
+    opened_siblings: BitSet<T>,
     solution_count: u8,
     unknown_count: u8,
 }
 
-impl<const N: usize> UnsolvedCell<N> {
+impl<T: BitWord> UnsolvedCell<T> {
     pub(super) fn solution_count(&self) -> u8 {
         self.solution_count
     }
@@ -580,7 +585,7 @@ impl<const N: usize> UnsolvedCell<N> {
     }
 }
 
-impl<const N: usize> Display for UnsolvedCell<N> {
+impl<T: BitWord> Display for UnsolvedCell<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{{")?;
         write!(f, "idx: {}, ", self.idx)?;
@@ -600,8 +605,8 @@ struct UnknownGroup {
 }
 
 impl UnknownGroup {
-    fn as_mask<const N: usize>(&self) -> BitSet<N> {
-        ((BitSet::<N>::ONE << self.len as usize) - BitSet::<N>::ONE) << self.start as usize
+    fn as_mask<T: BitWord>(&self) -> BitSet<T> {
+        ((BitSet::<T>::ONE << self.len) - BitSet::<T>::ONE) << self.start
     }
 }
 
@@ -823,7 +828,7 @@ mod tests {
 
     #[test]
     fn test_bitset_and_permutation_iterator_edge_cases() {
-        let mut bs2 = BitSet::<2>::ZERO;
+        let mut bs2 = BitSet::<u128>::ZERO;
         assert!(!bs2.bit(0));
         assert!(!bs2.bit(63));
         assert!(!bs2.bit(64));
@@ -1000,7 +1005,7 @@ mod tests {
         assert_eq!(max_sibling_field.partitions.len(), 1);
         let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
         let partition = max_sibling_field.partitions.values().next().unwrap();
-        let solver = super::BitSetPartitionSolver::<1>::new(
+        let solver = super::BitSetPartitionSolver::<u64>::new(
             &max_sibling_field.cells,
             &max_sibling_field.neighbor_offsets,
             max_sibling_field.width_with_border,

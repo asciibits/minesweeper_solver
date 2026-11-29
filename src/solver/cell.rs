@@ -9,7 +9,8 @@ use std::{
 };
 
 use crate::solver::{
-    grid::{BinaryIterator, DirectionSet, Point},
+    bitset::BitSetIterator,
+    grid::{DirectionSet, Point},
     partition::PartitionId,
 };
 
@@ -125,7 +126,7 @@ impl CellIdx {
         directions: DirectionSet,
     ) -> impl Iterator<Item = CellIdx> + use<'a> {
         let idx = self.0 as i32;
-        BinaryIterator(directions.mask()).map(move |i| {
+        BitSetIterator(directions.mask()).map(move |i| {
             let index = idx + offsets[i as usize];
             debug_assert!(index >= 0);
             CellIdx(index as u32)
