@@ -708,7 +708,9 @@ mod test {
 
         assert_eq!(BitSet::<u64, ItemIdx>::range_mask(i1, 0), BitSet::ZERO);
         assert_eq!(
-            BitSet::<u64, ItemIdx>::range_mask(ItemIdx(3), 4).iter().collect::<Vec<_>>(),
+            BitSet::<u64, ItemIdx>::range_mask(ItemIdx(3), 4)
+                .iter()
+                .collect::<Vec<_>>(),
             vec![ItemIdx(3), ItemIdx(4), ItemIdx(5), ItemIdx(6)]
         );
         assert_eq!(BitSet::<u64>::range_mask(0, 64), BitSet::from_raw(u64::MAX));

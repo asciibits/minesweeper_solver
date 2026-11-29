@@ -44,7 +44,9 @@ impl<'a> ColoredMineField<'a> {
         write!(f, "{:4} ", row * width)?;
         for col in 1..width {
             let idx = (col + row * width) as usize;
-            if !self.field.cells[idx - 1].value.is_wall() || !self.field.cells[idx].value.is_wall()
+            if col == 1
+                || !self.field.cells[idx - 1].value.is_wall()
+                || !self.field.cells[idx].value.is_wall()
             {
                 write!(f, "{}", "│ ".bold())?;
             } else {
@@ -157,22 +159,29 @@ impl<'a> ColoredMineField<'a> {
 
         write!(f, "     ")?;
         let mut idx = row as usize * width as usize + 1;
-        if self.field.cells[idx - width as usize + 1].value.is_wall()
-            && self.field.cells[idx + 1].value.is_wall()
+        if self.field.cells[idx - width as usize].value.is_wall()
+            && self.field.cells[idx].value.is_wall()
         {
-            write!(f, "{}{} ", "│ ".bold(), " ".on_white())?;
+            let post_bold = if self.field.cells[idx - width as usize + 1].value.is_wall()
+                && self.field.cells[idx + 1].value.is_wall()
+            {
+                " ".on_white()
+            } else {
+                " ".bold()
+            };
+            write!(f, "{}{}{}", "│ ".bold(), " ".on_white(), post_bold)?;
         } else {
             write!(f, "{}", "├───".bold())?;
         }
-        for _ in 2..width as usize {
+        for col in 2..width as usize {
             idx += 1;
             let nw = self.field.cells[idx - width as usize - 1].value.is_wall();
             let ne = self.field.cells[idx - width as usize].value.is_wall();
             let sw = self.field.cells[idx - 1].value.is_wall();
             let se = self.field.cells[idx].value.is_wall();
-            let post_bold = if ne
+            let post_bold = if col < width as usize - 1
+                && ne
                 && se
-                && idx + 1 < self.field.cells.len()
                 && self.field.cells[idx - width as usize + 1].value.is_wall()
                 && self.field.cells[idx + 1].value.is_wall()
             {
@@ -205,7 +214,7 @@ impl<'a> ColoredMineField<'a> {
         if self.field.cells[idx - width as usize].value.is_wall()
             && self.field.cells[idx].value.is_wall()
         {
-            write!(f, "{}", "│".bold())?;
+            writeln!(f, "{}", "│".bold())?;
         } else {
             writeln!(f, "{}", "┤".bold())?;
         }
