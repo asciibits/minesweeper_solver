@@ -7,6 +7,8 @@ use std::{
     ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Sub, SubAssign},
 };
 
+use crate::solver::bitset::BitSetIterator;
+
 /// A 2D coordinate (`x`, `y`) on the Minesweeper grid, with `(0, 0)` at the top-left corner.
 #[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Point {
@@ -256,7 +258,7 @@ impl DirectionSet {
 
     /// Returns an iterator over all [`Direction`]s in `self`.
     pub fn iter(&self) -> DirectionSetIterator {
-        DirectionSetIterator(BinaryIterator(self.0))
+        DirectionSetIterator(BitSetIterator(self.0))
     }
 }
 
@@ -507,7 +509,7 @@ impl Sub<DirectionSet> for Direction {
 
 /// An iterator over the [`Direction`]s contained in a [`DirectionSet`].
 #[derive(Debug, Clone, Copy)]
-pub struct DirectionSetIterator(BinaryIterator<u8>);
+pub struct DirectionSetIterator(BitSetIterator<u8>);
 
 impl Iterator for DirectionSetIterator {
     type Item = Direction;
@@ -522,81 +524,9 @@ impl Iterator for DirectionSetIterator {
 }
 impl ExactSizeIterator for DirectionSetIterator {}
 
-/// An iterator that yields the 0-based bit indices of all `1` bits in a binary number,
-/// from least significant to most significant bit.
-///
-/// For example, `11` (`0b1011`) yields `0`, `1`, `3`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BinaryIterator<T>(pub(super) T);
-
-impl Iterator for BinaryIterator<u8> {
-    type Item = u8;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0 == 0 {
-            return None;
-        }
-        let t = self.0;
-        self.0 &= t - 1;
-        Some(t.trailing_zeros() as u8)
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.count_ones() as usize;
-        (len, Some(len))
-    }
-}
-impl ExactSizeIterator for BinaryIterator<u8> {}
-
-impl Iterator for BinaryIterator<u64> {
-    type Item = u32;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0 == 0 {
-            return None;
-        }
-        let t = self.0;
-        self.0 &= t - 1;
-        Some(t.trailing_zeros())
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.count_ones() as usize;
-        (len, Some(len))
-    }
-}
-impl ExactSizeIterator for BinaryIterator<u64> {}
-
-impl Iterator for BinaryIterator<usize> {
-    type Item = u32;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0 == 0 {
-            return None;
-        }
-        let t = self.0;
-        self.0 &= t - 1;
-        Some(t.trailing_zeros())
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.count_ones() as usize;
-        (len, Some(len))
-    }
-}
-impl ExactSizeIterator for BinaryIterator<usize> {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn binary_iterator_iterates() {
-        let iter = BinaryIterator(0b1011001u8);
-        assert_eq!(iter.len(), 4);
-        assert_eq!(iter.collect::<Vec<u8>>(), vec![0, 3, 4, 6]);
-        assert_eq!(BinaryIterator(0u8).collect::<Vec<u8>>(), vec![]);
-    }
 
     #[test]
     fn test_point_index_round_trip_and_display() {
@@ -779,15 +709,6 @@ mod tests {
         assert!(iter.next().is_some());
         assert_eq!(iter.len(), 2);
         assert_eq!(iter.size_hint(), (2, Some(2)));
-    }
-
-    #[test]
-    fn test_binary_iterator_usize() {
-        let iter = BinaryIterator(0b1010_0101usize);
-        assert_eq!(iter.len(), 4);
-        assert_eq!(iter.size_hint(), (4, Some(4)));
-        assert_eq!(iter.collect::<Vec<_>>(), vec![0, 2, 5, 7]);
-        assert_eq!(BinaryIterator(0usize).next(), None);
     }
 
     #[test]
