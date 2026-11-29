@@ -5,50 +5,124 @@ use std::{
 };
 
 use crate::solver::{
-    Cell, CellIdx, FastNumberHasherBuilder, bitset::BitSet, cell::IndexedNeighbors, stats::choose,
+    Cell, CellIdx, FastNumberHasherBuilder, bitset::BitSet, cell::IndexedNeighbors, utils::choose,
 };
 
-#[derive(Debug, Default, Copy, Clone)]
-struct UnsolvedCell<const N: usize> {
-    idx: CellIdx,
-    remaining_mines: u8,
-    unknown_groups: BitSet<N>,
-    opened_siblings: BitSet<N>,
-    solution_count: u8,
-    unknown_count: u8,
+#[derive(Debug, Default, Clone)]
+pub(super) struct Partition {
+    opened_members: Box<[CellIdx]>,
+    unknown_members: Box<[CellIdx]>,
+    stats: Option<PartitionStatsByMineCount>,
 }
 
-impl<const N: usize> Display for UnsolvedCell<N> {
+impl Partition {
+    pub(super) fn new(
+        opened_members: impl Into<Box<[CellIdx]>>,
+        unknown_members: impl Into<Box<[CellIdx]>>,
+    ) -> Partition {
+        Partition {
+            opened_members: opened_members.into(),
+            unknown_members: unknown_members.into(),
+            stats: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn members(&self) -> impl Iterator<Item = CellIdx> {
+        self.opened_members
+            .iter()
+            .copied()
+            .chain(self.unknown_members.iter().copied())
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
+        self.opened_members.iter().copied()
+    }
+
+    pub(super) fn unknown_members(&self) -> impl Iterator<Item = CellIdx> {
+        self.unknown_members.iter().copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> u16 {
+        let len = self.opened_members.len() + self.unknown_members.len();
+        debug_assert!(len < u16::MAX as usize);
+        len as u16
+    }
+
+    pub(super) fn solve(
+        &mut self,
+        cells: &[Cell],
+        offsets: &[i32; 8],
+        width: u32,
+    ) -> &PartitionStatsByMineCount {
+        self.stats.get_or_insert_with(|| {
+            if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
+                BitSetPartitionSolver::<1>::new(
+                    cells,
+                    offsets,
+                    width,
+                    &self.opened_members,
+                    &self.unknown_members,
+                )
+                .solve_partition()
+            } else if self.opened_members.len() <= 128 && self.unknown_members.len() <= 128 {
+                BitSetPartitionSolver::<2>::new(
+                    cells,
+                    offsets,
+                    width,
+                    &self.opened_members,
+                    &self.unknown_members,
+                )
+                .solve_partition()
+            } else {
+                unimplemented!()
+            }
+        })
+    }
+}
+
+impl Display for Partition {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{{")?;
-        write!(f, "idx: {}, ", self.idx)?;
-        write!(f, "remaining_mines: {}, ", self.remaining_mines)?;
-        write!(f, "unknown_count: {}, ", self.unknown_count)?;
-        write!(f, "unknown_groups: {}, ", self.unknown_groups)?;
-        write!(f, "opened_siblings: {}, ", self.opened_siblings)?;
-        write!(f, "solution_count: {}", self.solution_count)?;
-        write!(f, "}}")
+        write!(
+            f,
+            "Partition {{opened_members: [{}], unknown_members: [{}]}}",
+            self.opened_members
+                .iter()
+                .map(|&i| i.val().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            self.unknown_members
+                .iter()
+                .map(|&i| i.val().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct CellOrdering {
-    id: u16,
-    solution_count: u8,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PartitionStatsByMineCount {
+    pub(super) unknown_members: Box<[CellIdx]>,
+    pub(super) stats_by_mine_count: Vec<(u16, PartitionStats)>,
 }
 
-impl PartialOrd for CellOrdering {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl PartitionStatsByMineCount {
+    #[cfg(test)]
+    pub(super) fn get(&self, mine_count: u16) -> Option<&PartitionStats> {
+        let idx = self
+            .stats_by_mine_count
+            .binary_search_by_key(&mine_count, |(mc, _)| *mc)
+            .ok()?;
+        Some(&self.stats_by_mine_count[idx].1)
     }
 }
 
-impl Ord for CellOrdering {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.solution_count
-            .cmp(&other.solution_count)
-            .then(self.id.cmp(&other.id))
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PartitionStats {
+    pub(super) n: u64,
+    pub(super) cell_mine_tally: Box<[u64]>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,9 +131,6 @@ struct BitSetPartitionSolver<const N: usize> {
     unknown_members: Box<[CellIdx]>,
     groups_locked: BitSet<N>,
     opened_locked: BitSet<N>,
-    // A bitset identifying which unknown cells can be treated as a single group (i.e. cells that
-    // share the exact same set of opened neighbors). For each bit set, the corresponding entry in
-    // `unknown_members` belongs to the same group as the preceeding entry.
     unknown_groups: Box<[UnknownGroup]>,
     ordered_by_solutions: BTreeSet<CellOrdering>,
     solution_tallies: Vec<(u16, PartitionStats)>,
@@ -495,6 +566,29 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
     }
 }
 
+#[derive(Debug, Default, Copy, Clone)]
+struct UnsolvedCell<const N: usize> {
+    idx: CellIdx,
+    remaining_mines: u8,
+    unknown_groups: BitSet<N>,
+    opened_siblings: BitSet<N>,
+    solution_count: u8,
+    unknown_count: u8,
+}
+
+impl<const N: usize> Display for UnsolvedCell<N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{{")?;
+        write!(f, "idx: {}, ", self.idx)?;
+        write!(f, "remaining_mines: {}, ", self.remaining_mines)?;
+        write!(f, "unknown_count: {}, ", self.unknown_count)?;
+        write!(f, "unknown_groups: {}, ", self.unknown_groups)?;
+        write!(f, "opened_siblings: {}, ", self.opened_siblings)?;
+        write!(f, "solution_count: {}", self.solution_count)?;
+        write!(f, "}}")
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct UnknownGroup {
     start: u8,
@@ -513,120 +607,23 @@ impl Display for UnknownGroup {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PartitionStats {
-    pub(super) n: u64,
-    pub(super) cell_mine_tally: Box<[u64]>,
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct CellOrdering {
+    id: u16,
+    solution_count: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PartitionStatsByMineCount {
-    pub(super) unknown_members: Box<[CellIdx]>,
-    pub(super) stats_by_mine_count: Vec<(u16, PartitionStats)>,
-}
-
-impl PartitionStatsByMineCount {
-    #[cfg(test)]
-    pub(super) fn get(&self, mine_count: u16) -> Option<&PartitionStats> {
-        let idx = self
-            .stats_by_mine_count
-            .binary_search_by_key(&mine_count, |(mc, _)| *mc)
-            .ok()?;
-        Some(&self.stats_by_mine_count[idx].1)
+impl PartialOrd for CellOrdering {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
-#[derive(Debug, Default, Clone)]
-pub(super) struct Partition {
-    opened_members: Box<[CellIdx]>,
-    unknown_members: Box<[CellIdx]>,
-    stats: Option<PartitionStatsByMineCount>,
-}
-
-impl Partition {
-    pub(super) fn new(
-        opened_members: impl Into<Box<[CellIdx]>>,
-        unknown_members: impl Into<Box<[CellIdx]>>,
-    ) -> Partition {
-        Partition {
-            opened_members: opened_members.into(),
-            unknown_members: unknown_members.into(),
-            stats: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn members(&self) -> impl Iterator<Item = CellIdx> {
-        self.opened_members
-            .iter()
-            .copied()
-            .chain(self.unknown_members.iter().copied())
-    }
-
-    #[cfg(test)]
-    pub(super) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
-        self.opened_members.iter().copied()
-    }
-
-    pub(super) fn unknown_members(&self) -> impl Iterator<Item = CellIdx> {
-        self.unknown_members.iter().copied()
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> u16 {
-        let len = self.opened_members.len() + self.unknown_members.len();
-        debug_assert!(len < u16::MAX as usize);
-        len as u16
-    }
-
-    pub(super) fn solve(
-        &mut self,
-        cells: &[Cell],
-        offsets: &[i32; 8],
-        width: u32,
-    ) -> &PartitionStatsByMineCount {
-        self.stats.get_or_insert_with(|| {
-            if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
-                BitSetPartitionSolver::<1>::new(
-                    cells,
-                    offsets,
-                    width,
-                    &self.opened_members,
-                    &self.unknown_members,
-                )
-                .solve_partition()
-            } else if self.opened_members.len() <= 128 && self.unknown_members.len() <= 128 {
-                BitSetPartitionSolver::<2>::new(
-                    cells,
-                    offsets,
-                    width,
-                    &self.opened_members,
-                    &self.unknown_members,
-                )
-                .solve_partition()
-            } else {
-                unimplemented!()
-            }
-        })
-    }
-}
-
-impl Display for Partition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Partition {{opened_members: [{}], unknown_members: [{}]}}",
-            self.opened_members
-                .iter()
-                .map(|&i| i.val().to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-            self.unknown_members
-                .iter()
-                .map(|&i| i.val().to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
+impl Ord for CellOrdering {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.solution_count
+            .cmp(&other.solution_count)
+            .then(self.id.cmp(&other.id))
     }
 }
 

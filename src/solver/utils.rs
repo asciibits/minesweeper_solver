@@ -2,22 +2,19 @@
 
 /// Returns the binomial coefficient $\binom{n}{k}$ ("`n` choose `k`") for up to $n, k = 8$.
 ///
-/// Returns `0` if `k < 0` (or if `k > n` within bounds).
+/// Returns `0` if if `k > n` within bounds.
 ///
 /// # Panics
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub fn choose(n: u8, k: i8) -> u64 {
-    if k < 0 {
-        return 0;
-    }
+pub fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 
     /// Compile-time lookup table of binomial coefficients $\binom{n}{k}$ for $0 \le n, k \le 8$.
-    const PASCAL_TRIANGLE: [[u64; TRIANGLE_SIZE]; TRIANGLE_SIZE] = const {
-        let mut triangle = [[0u64; TRIANGLE_SIZE]; TRIANGLE_SIZE];
+    const PASCAL_TRIANGLE: [[u8; TRIANGLE_SIZE]; TRIANGLE_SIZE] = const {
+        let mut triangle = [[0u8; TRIANGLE_SIZE]; TRIANGLE_SIZE];
         let mut n = 0;
         while n < triangle.len() {
             triangle[n][0] = 1;
@@ -36,15 +33,6 @@ pub fn choose(n: u8, k: i8) -> u64 {
     PASCAL_TRIANGLE[n as usize][k as usize]
 }
 
-// pub(super) trait Also: Sized {
-//     fn also(mut self, f: impl FnOnce(&mut Self)) -> Self {
-//         f(&mut self);
-//         self
-//     }
-// }
-
-// impl<T> Also for T {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,7 +41,7 @@ mod tests {
     fn test_choose_known_values() {
         assert_eq!(choose(0, 0), 1);
         assert_eq!(choose(7, 3), 35);
-        let row_8: Vec<u64> = (0..=8).map(|k| choose(8, k)).collect();
+        let row_8: Vec<u8> = (0..=8).map(|k| choose(8, k)).collect();
         assert_eq!(row_8, vec![1, 8, 28, 56, 70, 56, 28, 8, 1]);
     }
 
@@ -61,9 +49,9 @@ mod tests {
     fn test_choose_symmetry_and_identities() {
         for n in 0..=8 {
             assert_eq!(choose(n, 0), 1);
-            assert_eq!(choose(n, n as i8), 1);
-            for k in 0..=n as i8 {
-                assert_eq!(choose(n, k), choose(n, n as i8 - k));
+            assert_eq!(choose(n, n), 1);
+            for k in 0..=n {
+                assert_eq!(choose(n, k), choose(n, n - k));
             }
         }
     }
@@ -71,8 +59,6 @@ mod tests {
     #[test]
     fn test_choose_negative_and_k_gt_n() {
         assert_eq!(choose(0, 2), 0);
-        assert_eq!(choose(4, -1), 0);
-        assert_eq!(choose(0, -5), 0);
         assert_eq!(choose(3, 5), 0);
         assert_eq!(choose(0, 8), 0);
     }
