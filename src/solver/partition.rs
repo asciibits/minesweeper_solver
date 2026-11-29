@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fmt::{self, Display, Formatter},
-    ops::Range,
+    ops::{Add, AddAssign, Mul, Range},
 };
 
 use crate::solver::{
@@ -112,27 +112,102 @@ impl Display for Partition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PartitionStatsByMineCount {
-    pub(super) unknown_members: IndexBox<UnknownIdx, CellIdx>,
-    pub(super) stats_by_mine_count: Vec<(u16, PartitionStats)>,
+pub(super) trait TallyCount:
+    Copy
+    + PartialEq
+    + fmt::Debug
+    + Display
+    + From<u8>
+    + Add<Output = Self>
+    + AddAssign
+    + Mul<Output = Self>
+{
+    fn div_assign_u8(&mut self, divisor: u8);
+    fn into_mine_count_tallies(tallies: Vec<(u16, PartitionStats<Self>)>) -> MineCountTallies;
 }
 
-impl PartitionStatsByMineCount {
+macro_rules! impl_tally_count {
+    ($(($ty:ty, $variant:ident)),+ $(,)?) => {
+        $(
+            impl TallyCount for $ty {
+                #[inline]
+                fn div_assign_u8(&mut self, divisor: u8) {
+                    *self /= divisor as $ty;
+                }
+
+                #[inline]
+                fn into_mine_count_tallies(
+                    tallies: Vec<(u16, PartitionStats<Self>)>,
+                ) -> MineCountTallies {
+                    MineCountTallies::$variant(tallies)
+                }
+            }
+        )+
+    };
+}
+
+impl_tally_count!((u64, U64), (u128, U128));
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PartitionStats<T> {
+    pub(super) n: T,
+    pub(super) cell_mine_tally: IndexBox<UnknownIdx, T>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum MineCountTallies {
+    U64(Vec<(u16, PartitionStats<u64>)>),
+    U128(Vec<(u16, PartitionStats<u128>)>),
+}
+
+impl MineCountTallies {
     #[cfg(test)]
-    pub(super) fn get(&self, mine_count: u16) -> Option<&PartitionStats> {
-        let idx = self
-            .stats_by_mine_count
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::U64(v) => v.is_empty(),
+            Self::U128(v) => v.is_empty(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_exact_u128(&self) -> Vec<(u16, PartitionStats<u128>)> {
+        match self {
+            Self::U64(v) => v
+                .iter()
+                .map(|(mc, stats)| {
+                    (
+                        *mc,
+                        PartitionStats {
+                            n: u128::from(stats.n),
+                            cell_mine_tally: IndexBox::from(
+                                stats
+                                    .cell_mine_tally
+                                    .iter()
+                                    .map(|&t| u128::from(t))
+                                    .collect::<Vec<_>>(),
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+            Self::U128(v) => v.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_u128(&self, mine_count: u16) -> Option<PartitionStats<u128>> {
+        let exact = self.as_exact_u128();
+        let idx = exact
             .binary_search_by_key(&mine_count, |(mc, _)| *mc)
             .ok()?;
-        Some(&self.stats_by_mine_count[idx].1)
+        Some(exact.into_iter().nth(idx).unwrap().1)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PartitionStats {
-    pub(super) n: u64,
-    pub(super) cell_mine_tally: IndexBox<UnknownIdx, u64>,
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PartitionStatsByMineCount {
+    pub(super) unknown_members: IndexBox<UnknownIdx, CellIdx>,
+    pub(super) stats_by_mine_count: MineCountTallies,
 }
 
 #[derive(Debug, Clone)]
@@ -143,10 +218,10 @@ struct BitSetPartitionSolver<T> {
     opened_locked: BitSet<T, UnsolvedIdx>,
     unknown_groups: IndexBox<GroupIdx, UnknownGroup>,
     ordered_by_solutions: SolutionCountQueue<T>,
-    solution_tallies: Vec<(u16, PartitionStats)>,
+    solution_tallies: Vec<(u16, PartitionStats<T>)>,
 }
 
-impl<T: BitWord> BitSetPartitionSolver<T> {
+impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
     fn new(
         cells: &[Cell],
         offsets: &[i32; 8],
@@ -261,7 +336,7 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
         {
             eprintln!("Solving partition:\n{self:#}");
         }
-        self.solve_helper(BitSet::ZERO, 1);
+        self.solve_helper(BitSet::ZERO, T::ONE);
         #[cfg(feature = "debug")]
         {
             eprintln!("Solved partition:\n{self:#}");
@@ -277,11 +352,11 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
                 },
             ) in self.solution_tallies.iter_mut()
             {
-                let mut tally = 0;
+                let mut tally = T::ZERO;
                 for &mine_tally in &cell_mine_tally[range.clone()] {
                     tally += mine_tally;
                 }
-                tally /= group.len as u64;
+                tally.div_assign_u8(group.len);
                 for mine_tally in &mut cell_mine_tally[range.clone()] {
                     *mine_tally = tally;
                 }
@@ -293,11 +368,11 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
 
         PartitionStatsByMineCount {
             unknown_members: self.unknown_members.clone(),
-            stats_by_mine_count,
+            stats_by_mine_count: T::into_mine_count_tallies(stats_by_mine_count),
         }
     }
 
-    fn solve_helper(&mut self, mines: BitSet<T, UnknownIdx>, multiplier: u64) {
+    fn solve_helper(&mut self, mines: BitSet<T, UnknownIdx>, multiplier: T) {
         // local processing caches
         let mut groups = [UnknownGroup::default(); 9];
         let mut suffix_caps = [0u8; 9];
@@ -357,7 +432,7 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
                 unsolved.remaining_mines,
                 mines,
                 multiplier,
-                &mut |mines, multiplier: u64| {
+                &mut |mines, multiplier: T| {
                     for &s in siblings.iter() {
                         let sibling = &mut self.unsolved[s.id];
                         sibling.remaining_mines = s.remaining_mines;
@@ -424,8 +499,8 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
         j: usize,
         rem_mines: u8,
         cur_set: BitSet<T, UnknownIdx>,
-        cur_mult: u64,
-        on_assignment: &mut impl FnMut(BitSet<T, UnknownIdx>, u64),
+        cur_mult: T,
+        on_assignment: &mut impl FnMut(BitSet<T, UnknownIdx>, T),
     ) {
         #[cfg(feature = "debug")]
         {
@@ -470,13 +545,13 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
                 j + 1,
                 rem_mines - c,
                 next_set,
-                cur_mult * choose(len, c) as u64,
+                cur_mult * T::from(choose(len, c)),
                 on_assignment,
             );
         }
     }
 
-    fn record_tally(&mut self, count: u64, mines: BitSet<T, UnknownIdx>) {
+    fn record_tally(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
         let mine_count = mines.len() as u16;
         #[cfg(feature = "debug")]
         {
@@ -497,8 +572,8 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
             self.solution_tallies.push((
                 mine_count,
                 PartitionStats {
-                    n: 0,
-                    cell_mine_tally: IndexBox::filled(0, self.unknown_members.len()),
+                    n: T::ZERO,
+                    cell_mine_tally: IndexBox::filled(T::ZERO, self.unknown_members.len()),
                 },
             ));
             &mut self.solution_tallies.last_mut().unwrap().1
@@ -511,7 +586,7 @@ impl<T: BitWord> BitSetPartitionSolver<T> {
     }
 }
 
-impl<T: BitWord> Display for BitSetPartitionSolver<T> {
+impl<T: BitWord + TallyCount> Display for BitSetPartitionSolver<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let spacer = if f.alternate() { "\n    " } else { " " };
         let spacer2 = if f.alternate() { "\n      " } else { " " };
@@ -673,8 +748,7 @@ impl Display for PartitionId {
 #[cfg(test)]
 mod tests {
     use crate::{
-        MineField, Point,
-        solver::partition::{BitSet, PartitionId},
+        MineField, Point, solver::{display::ColoredMineField, partition::{BitSet, PartitionId}},
     };
 
     #[test]
@@ -821,11 +895,11 @@ mod tests {
             let mut actual: BTreeMap<u16, (u128, std::collections::HashMap<_, u128>)> =
                 BTreeMap::new();
             let mut prev_mc = None;
-            for (mc, pstats) in &stats.stats_by_mine_count {
+            for (mc, pstats) in stats.stats_by_mine_count.as_exact_u128() {
                 if let Some(prev) = prev_mc {
-                    assert!(prev < *mc, "stats_by_mine_count must be strictly sorted");
+                    assert!(prev < mc, "stats_by_mine_count must be strictly sorted");
                 }
-                prev_mc = Some(*mc);
+                prev_mc = Some(mc);
                 assert!(
                     pstats.n > 0,
                     "zero-solution mine count bucket must not be recorded"
@@ -835,9 +909,9 @@ mod tests {
                     .unknown_members
                     .iter()
                     .copied()
-                    .zip(pstats.cell_mine_tally.iter().map(|&t| u128::from(t)))
+                    .zip(pstats.cell_mine_tally.iter().copied())
                     .collect();
-                actual.insert(*mc, (u128::from(pstats.n), tallies));
+                actual.insert(mc, (pstats.n, tallies));
             }
 
             assert_eq!(actual, expected, "mismatch on board:\n{field}");
@@ -930,14 +1004,14 @@ mod tests {
             field.width_with_border,
         );
         assert!(stats.stats_by_mine_count.is_empty());
-        assert!(stats.get(0).is_none());
+        assert!(stats.stats_by_mine_count.get_u128(0).is_none());
     }
 
     #[test]
     fn test_bitset_partition_solver_n2_over_64_members() {
         // 71x2 board with row 0 all '1's and row 1 all unknown:
         // 71 % 3 == 2 gives 71 opened clues (>64) and 71 unknown cells (>64), forcing
-        // BitSetPartitionSolver<2>, with two valid 24-mine solutions: {i % 3 == 0} and {i % 3 ==
+        // BitSetPartitionSolver<u128>, with two valid 24-mine solutions: {i % 3 == 0} and {i % 3 ==
         // 1}.
         let width = 71usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
@@ -953,8 +1027,12 @@ mod tests {
             &field.neighbor_offsets,
             field.width_with_border,
         );
-        assert_eq!(stats.stats_by_mine_count.len(), 1);
-        let pstats = stats.get(24).expect("expected 24-mine bucket");
+        let super::MineCountTallies::U128(tallies) = &stats.stats_by_mine_count else {
+            panic!("expected U128 tallies for >64 member partition");
+        };
+        assert_eq!(tallies.len(), 1);
+        assert_eq!(tallies[0].0, 24);
+        let pstats = &tallies[0].1;
         assert_eq!(pstats.n, 2);
         assert_eq!(pstats.cell_mine_tally.len(), width);
 
@@ -1039,5 +1117,67 @@ mod tests {
             .expect("center clue must be in partition");
         assert_eq!(center_unsolved.opened_siblings.len(), 20);
         assert_partition_matches_oracle(&mut max_sibling_field);
+    }
+
+    #[test]
+    fn test_bitset_partition_solver_u128_exceeds_u64_max() {
+        // 20 alternating 3-pockets (10 top, 10 bottom) connected by 19 '1' bridge clues:
+        // 120 unknown cells and 39 opened cells (uses BitSetPartitionSolver<u128>),
+        // with only 2 bridge states yielding 2 * 10^20 total solutions (> u64::MAX).
+        let width = 41usize;
+        let mut rows = vec![vec!['@'; width]; 7];
+        for k in 0..20 {
+            let c = 2 * k + 1;
+            if k % 2 == 0 {
+                for dx in [0isize, 1, 2] {
+                    rows[0][(c as isize + dx - 1) as usize] = '.';
+                }
+                rows[1][c - 1] = '.';
+                rows[1][c] = '3';
+                rows[1][c + 1] = '.';
+                rows[2][c] = '.';
+            } else {
+                rows[4][c] = '.';
+                rows[5][c - 1] = '.';
+                rows[5][c] = '3';
+                rows[5][c + 1] = '.';
+                for dx in [0isize, 1, 2] {
+                    rows[6][(c as isize + dx - 1) as usize] = '.';
+                }
+            }
+            if k < 19 {
+                rows[3][c + 1] = '1';
+            }
+        }
+        let spec: String = rows
+            .into_iter()
+            .map(|r| r.into_iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut field = MineField::create(&spec);
+        ColoredMineField::eprintln(&field);
+        assert_eq!(field.partitions.len(), 1);
+        let partition = field.partitions.values_mut().next().unwrap();
+        assert_eq!(partition.opened_members.len(), 39);
+        assert_eq!(partition.unknown_members.len(), 120);
+
+        let stats = partition.solve(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+        );
+        let super::MineCountTallies::U128(tallies) = &stats.stats_by_mine_count else {
+            panic!("expected U128 tallies for 120-unknown partition");
+        };
+        assert_eq!(tallies.len(), 1);
+        assert_eq!(tallies[0].0, 60);
+
+        let expected_n: u128 = 2 * 10u128.pow(20);
+        assert!(expected_n > u128::from(u64::MAX));
+        assert_eq!(tallies[0].1.n, expected_n);
+        for &tally in tallies[0].1.cell_mine_tally.iter() {
+            assert_eq!(tally, expected_n / 2);
+        }
     }
 }
