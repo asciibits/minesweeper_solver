@@ -1,11 +1,14 @@
 use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fmt::{self, Display, Formatter},
 };
 
 use crate::solver::{
-    Cell, CellIdx, FastNumberHasherBuilder, bitset::BitSet, cell::IndexedNeighbors, utils::choose,
+    Cell, CellIdx, FastNumberHasherBuilder,
+    bitset::BitSet,
+    cell::IndexedNeighbors,
+    priority_queue::{SolutionCountQueue, IndexedSolutionCount},
+    utils::choose,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -132,7 +135,7 @@ struct BitSetPartitionSolver<const N: usize> {
     groups_locked: BitSet<N>,
     opened_locked: BitSet<N>,
     unknown_groups: Box<[UnknownGroup]>,
-    ordered_by_solutions: BTreeSet<CellOrdering>,
+    ordered_by_solutions: SolutionCountQueue<N>,
     solution_tallies: Vec<(u16, PartitionStats)>,
 }
 
@@ -190,13 +193,16 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             };
         }
 
-        let mut ordered_by_solutions = BTreeSet::new();
-
         let mut unsolved = Vec::with_capacity(opened_members.len());
-        for (id, &opened_idx) in opened_members.iter().enumerate() {
+        for &opened_idx in opened_members.iter() {
             let cell = cells[opened_idx];
-            let remaining_mines = cell.value.remaining_mines(cell.neighbors) as u8;
+            let remaining = cell.value.remaining_mines(cell.neighbors);
             let unknown_count = cell.neighbors.unknown().len();
+            debug_assert!(
+                remaining > 0 && (remaining as u8) < unknown_count,
+                "partition opened cell must be unreduced and locally valid: remaining={remaining}, unknown_count={unknown_count}"
+            );
+            let remaining_mines = remaining as u8;
 
             let mut unknown_groups = BitSet::<N>::ZERO;
             let mut opened_siblings = BitSet::<N>::ZERO;
@@ -223,12 +229,8 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                 solution_count,
                 unknown_count,
             });
-
-            ordered_by_solutions.insert(CellOrdering {
-                id: id as u16,
-                solution_count,
-            });
         }
+        let ordered_by_solutions = SolutionCountQueue::new(&unsolved);
 
         Self {
             groups_locked: BitSet::<N>::default(),
@@ -288,9 +290,11 @@ impl<const N: usize> BitSetPartitionSolver<N> {
         // local processing caches
         let mut groups = [UnknownGroup::default(); 9];
         let mut suffix_caps = [0u8; 9];
-        let mut siblings = [(0u16, 0u8, 0u8, 0u8); 20];
+        let mut siblings = [(0u8, 0u8, 0u8, 0u8); 20];
 
-        if let Some(CellOrdering { id, solution_count }) = self.ordered_by_solutions.pop_first() {
+        if let Some(IndexedSolutionCount { id, solution_count }) =
+            self.ordered_by_solutions.pop_min()
+        {
             #[cfg(feature = "debug")]
             {
                 eprintln!(
@@ -312,8 +316,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             if group_len == 0 {
                 // nothing more to do on this path
                 self.solve_helper(mines, multiplier);
-                self.ordered_by_solutions
-                    .insert(CellOrdering { id, solution_count });
+                self.ordered_by_solutions.update(id, solution_count);
                 self.opened_locked.clear_bit(id as usize);
                 return;
             }
@@ -327,7 +330,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
             for sibling_idx in (unsolved.opened_siblings & !self.opened_locked).iter() {
                 let sibling = self.unsolved[sibling_idx as usize];
                 siblings[sibling_count] = (
-                    sibling_idx as u16,
+                    sibling_idx as u8,
                     sibling.remaining_mines,
                     sibling.unknown_count,
                     sibling.solution_count,
@@ -370,14 +373,8 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                         sibling.solution_count =
                             choose(sibling.unknown_count, sibling.remaining_mines);
                         if old_solution_count != sibling.solution_count {
-                            self.ordered_by_solutions.remove(&CellOrdering {
-                                id: sibling_idx,
-                                solution_count: old_solution_count,
-                            });
-                            self.ordered_by_solutions.insert(CellOrdering {
-                                id: sibling_idx,
-                                solution_count: sibling.solution_count,
-                            });
+                            self.ordered_by_solutions
+                                .update(sibling_idx, sibling.solution_count);
                         }
                     }
                     self.solve_helper(mines, multiplier);
@@ -392,14 +389,8 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                 sibling.unknown_count = unknown_count;
                 sibling.solution_count = solution_count;
                 if sibling.solution_count != old_solution_count {
-                    self.ordered_by_solutions.remove(&CellOrdering {
-                        id: sibling_idx,
-                        solution_count: old_solution_count,
-                    });
-                    self.ordered_by_solutions.insert(CellOrdering {
-                        id: sibling_idx,
-                        solution_count: sibling.solution_count,
-                    });
+                    self.ordered_by_solutions
+                        .update(sibling_idx, sibling.solution_count);
                 }
             }
 
@@ -407,8 +398,7 @@ impl<const N: usize> BitSetPartitionSolver<N> {
                 self.groups_locked.clear_bit(i as usize);
             }
 
-            self.ordered_by_solutions
-                .insert(CellOrdering { id, solution_count });
+            self.ordered_by_solutions.update(id, solution_count);
             self.opened_locked.clear_bit(id as usize);
         } else {
             self.record_tally(multiplier, mines);
@@ -537,7 +527,7 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
                 .join(",")
         )?;
         write!(f, "{spacer}ordered_by_solutions: [")?;
-        for CellOrdering { id, solution_count } in self.ordered_by_solutions.iter() {
+        for IndexedSolutionCount { id, solution_count } in self.ordered_by_solutions.iter() {
             write!(f, "{spacer2}{id}: {solution_count},")?;
         }
         write!(f, "{spacer}],")?;
@@ -567,13 +557,27 @@ impl<const N: usize> Display for BitSetPartitionSolver<N> {
 }
 
 #[derive(Debug, Default, Copy, Clone)]
-struct UnsolvedCell<const N: usize> {
+pub(super) struct UnsolvedCell<const N: usize> {
     idx: CellIdx,
     remaining_mines: u8,
     unknown_groups: BitSet<N>,
     opened_siblings: BitSet<N>,
     solution_count: u8,
     unknown_count: u8,
+}
+
+impl<const N: usize> UnsolvedCell<N> {
+    pub(super) fn solution_count(&self) -> u8 {
+        self.solution_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_solution_count(solution_count: u8) -> Self {
+        Self {
+            solution_count,
+            ..Self::default()
+        }
+    }
 }
 
 impl<const N: usize> Display for UnsolvedCell<N> {
@@ -604,26 +608,6 @@ impl UnknownGroup {
 impl Display for UnknownGroup {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{{start: {}, len: {}}}", self.start, self.len)
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct CellOrdering {
-    id: u16,
-    solution_count: u8,
-}
-
-impl PartialOrd for CellOrdering {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for CellOrdering {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.solution_count
-            .cmp(&other.solution_count)
-            .then(self.id.cmp(&other.id))
     }
 }
 

@@ -30,6 +30,7 @@ mod display;
 pub(crate) mod grid;
 mod metrics;
 mod partition;
+mod priority_queue;
 pub(crate) mod test_utils;
 mod utils;
 
