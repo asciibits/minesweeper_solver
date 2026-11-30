@@ -227,7 +227,7 @@ impl Display for Metrics {
             self.basic_solve_duration(),
         )?;
         write_duration_field(f, "Time spent on partition", self.partition_duration())?;
-        write_duration_field(f, "Total basic solve time", self.total_duration())?;
+        write_duration_field(f, "Total time on basic solve", self.total_duration())?;
         write_duration_field(f, "Time spent on brute force", self.brute_force_duration())?;
         write_duration_field(
             f,
@@ -544,7 +544,7 @@ mod tests {
         assert!(disp.contains("solves: 1"));
         assert!(disp.contains("\n    Partitions created 1 (1.000 per solve)"));
         assert!(disp.contains("\n    Neighbor visits 0 (0.000 per solve)"));
-        assert!(disp.contains("Total time:"));
+        assert!(disp.contains("Total time on basic solve"));
     }
 
     #[test]
