@@ -468,6 +468,12 @@ impl Metrics {
     pub(super) fn inc_partition_duration(&mut self) {}
 
     #[inline(always)]
+    pub(super) fn inc_brute_force_duration(&mut self) {}
+
+    #[inline(always)]
+    pub(super) fn finish_brute_force(&mut self) {}
+
+    #[inline(always)]
     pub(super) fn mark_now(&mut self) {}
 }
 
