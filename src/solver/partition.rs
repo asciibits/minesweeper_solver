@@ -281,8 +281,8 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         );
 
         // sort unknown_members to keep the unknown cells that share the same set of opened
-        // neighbors together. (They can be grouped during the solve phase to reduce the number of
-        // combinations counted)
+        // neighbors together. (They are grouped during the solve phase to reduce the work of
+        // tallying combinations)
         let opened_id_map = unknown_members
             .iter()
             .map(|&idx| {
@@ -413,7 +413,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         }
     }
 
-    fn solve_helper(&mut self, mines: BitSet<T, UnknownIdx>, multiplier: T) {
+    fn solve_helper(&mut self, mut mines: BitSet<T, UnknownIdx>, multiplier: T) {
         // local processing caches
         let mut groups = [UnknownGroup::default(); 9];
         let mut suffix_caps = [0u8; 9];
@@ -431,16 +431,10 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             self.opened_locked.set_bit(id);
 
             let unsolved = &self.unsolved[id];
-
-            let mut group_len = 0;
             let unknown_groups = unsolved.unknown_groups & !self.groups_locked;
-            for (i, group_idx) in unknown_groups.iter().enumerate() {
-                group_len += 1;
-                groups[i] = self.unknown_groups[group_idx];
-                self.groups_locked.set_bit(group_idx);
-            }
+            self.groups_locked |= unknown_groups;
 
-            if group_len == 0 {
+            if unknown_groups.is_empty() {
                 // nothing more to do on this path
                 self.solve_helper(mines, multiplier);
                 self.ordered_by_solutions.update(id, solution_count);
@@ -448,11 +442,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 return;
             }
 
-            suffix_caps[group_len - 1] = 0;
-            for i in (0..group_len - 1).rev() {
-                suffix_caps[i] = suffix_caps[i + 1] + groups[i + 1].len;
-            }
-
+            // record the current sibling state for fast restoration after processing
             let mut sibling_count = 0;
             for sibling_idx in (unsolved.opened_siblings & !self.opened_locked).iter() {
                 let sibling = self.unsolved[sibling_idx];
@@ -466,47 +456,42 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             }
             let siblings = &siblings[..sibling_count];
 
-            Self::visit_group_assignments(
-                &groups[..group_len],
-                &suffix_caps[..group_len],
-                0,
-                unsolved.remaining_mines,
-                mines,
-                multiplier,
-                &mut |mines, multiplier: T| {
-                    for &s in siblings.iter() {
-                        let sibling = &mut self.unsolved[s.id];
-                        sibling.remaining_mines = s.remaining_mines;
-                        sibling.unknown_count = s.unknown_count;
-                        for unknown_group_idx in (sibling.unknown_groups & unknown_groups).iter() {
-                            let unknown_group = self.unknown_groups[unknown_group_idx];
-                            let group_mine_count = (unknown_group.as_bitset() & mines).len();
-                            if group_mine_count > sibling.remaining_mines {
-                                // too many mines - this is an invalid path
-                                return;
-                            }
-                            sibling.remaining_mines -= group_mine_count;
-                            sibling.unknown_count -= unknown_group.len;
-                        }
-                        if sibling.unknown_count < sibling.remaining_mines {
-                            // not enough spaces for remaining mines - invalid path
-                            return;
-                        }
+            if solution_count > 1 {
+                let mut group_len = 0;
+                for (i, group_idx) in unknown_groups.iter().enumerate() {
+                    group_len += 1;
+                    groups[i] = self.unknown_groups[group_idx];
+                }
 
-                        // TODO: optimize path for remaining_mines == 0 || remaining_mines ==
-                        // unknown_count
+                // pre-calculate the set of "suffix_caps" - i.e. how much room is left for mines
+                // after locking in the earlier groups
+                suffix_caps[group_len - 1] = 0;
+                for i in (0..group_len - 1).rev() {
+                    suffix_caps[i] = suffix_caps[i + 1] + groups[i + 1].len;
+                }
 
-                        let old_solution_count = sibling.solution_count;
-                        sibling.solution_count =
-                            choose(sibling.unknown_count, sibling.remaining_mines);
-                        if old_solution_count != sibling.solution_count {
-                            self.ordered_by_solutions
-                                .update(s.id, sibling.solution_count);
-                        }
+                Self::visit_group_assignments(
+                    &groups[..group_len],
+                    &suffix_caps[..group_len],
+                    0,
+                    unsolved.remaining_mines,
+                    mines,
+                    multiplier,
+                    &mut |mines, multiplier: T| {
+                        self.process_cell_solution(siblings, unknown_groups, mines, multiplier);
+                    },
+                );
+            } else {
+                // fast path for solved cells
+                // set the mines for all remaining unknown_groups
+
+                if unsolved.remaining_mines != 0 {
+                    for group_idx in unknown_groups.iter() {
+                        mines |= self.unknown_groups[group_idx].as_bitset();
                     }
-                    self.solve_helper(mines, multiplier);
-                },
-            );
+                }
+                self.process_cell_solution(siblings, unknown_groups, mines, multiplier);
+            }
 
             // restore siblings
             for &s in siblings.iter() {
@@ -521,9 +506,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 }
             }
 
-            for group_idx in unknown_groups.iter() {
-                self.groups_locked.clear_bit(group_idx);
-            }
+            self.groups_locked &= !unknown_groups;
 
             self.ordered_by_solutions.update(id, solution_count);
             self.opened_locked.clear_bit(id);
@@ -575,11 +558,8 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         let min_c = rem_mines.saturating_sub(suffix_cap[j]);
         let max_c = rem_mines.min(len);
         for c in min_c..=max_c {
-            let mut next_set = cur_set;
             // Set first `c` bits starting at `start` (for len <= 8; or read precomputed prefix[c])
-            for offset in 0..c {
-                next_set.set_bit(start.offset(offset));
-            }
+            let next_set = cur_set | BitSet::range_mask(start, c);
             Self::visit_group_assignments(
                 groups,
                 suffix_cap,
@@ -590,6 +570,42 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 on_assignment,
             );
         }
+    }
+
+    fn process_cell_solution(
+        &mut self,
+        siblings: &[SiblingState],
+        modified_groups: BitSet<T, GroupIdx>,
+        mines: BitSet<T, UnknownIdx>,
+        multiplier: T,
+    ) {
+        for &s in siblings.iter() {
+            let sibling = &mut self.unsolved[s.id];
+            sibling.remaining_mines = s.remaining_mines;
+            sibling.unknown_count = s.unknown_count;
+            for unknown_group_idx in (sibling.unknown_groups & modified_groups).iter() {
+                let unknown_group = self.unknown_groups[unknown_group_idx];
+                let group_mine_count = (unknown_group.as_bitset() & mines).len();
+                if group_mine_count > sibling.remaining_mines {
+                    // too many mines - this is an invalid path
+                    return;
+                }
+                sibling.remaining_mines -= group_mine_count;
+                sibling.unknown_count -= unknown_group.len;
+            }
+            if sibling.unknown_count < sibling.remaining_mines {
+                // not enough spaces for remaining mines - invalid path
+                return;
+            }
+
+            let old_solution_count = sibling.solution_count;
+            sibling.solution_count = choose(sibling.unknown_count, sibling.remaining_mines);
+            if old_solution_count != sibling.solution_count {
+                self.ordered_by_solutions
+                    .update(s.id, sibling.solution_count);
+            }
+        }
+        self.solve_helper(mines, multiplier);
     }
 
     fn record_tally(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
