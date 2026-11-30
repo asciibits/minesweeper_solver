@@ -1,12 +1,11 @@
 use std::{
-    collections::HashMap,
     fmt::{self, Display, Formatter},
     ops::{Add, AddAssign, Mul, Range},
 };
 
 use crate::solver::{
-    Cell, CellIdx, CellValue, FastNumberHasherBuilder,
-    bitset::{BitSet, BitWord, IndexBox, IndexVec, define_u8_idx},
+    Cell, CellIdx, CellValue,
+    bitset::{BitIndex, BitSet, BitWord, IndexBox, define_u8_idx},
     cell::IndexedNeighbors,
     partition::MineCountTallies::{U64, U128},
     priority_queue::{IndexedSolutionCount, SolutionCountQueue},
@@ -74,7 +73,7 @@ impl Partition {
                     cells,
                     offsets,
                     width,
-                    &self.opened_members,
+                    &mut self.opened_members,
                     &self.unknown_members,
                 )
                 .solve_partition()
@@ -83,7 +82,7 @@ impl Partition {
                     cells,
                     offsets,
                     width,
-                    &self.opened_members,
+                    &mut self.opened_members,
                     &self.unknown_members,
                 )
                 .solve_partition()
@@ -262,66 +261,83 @@ struct BitSetPartitionSolver<T> {
     solution_tallies: Vec<(u16, PartitionStats<T>)>,
 }
 
-impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
+trait FixedStackBuf {
+    type Buf<V: Copy>: AsRef<[V]> + AsMut<[V]>;
+    fn buf<V: Copy>(init: V) -> Self::Buf<V>;
+}
+
+macro_rules! impl_stack_buf {
+    ($(($ty:ty, $len:expr)),+ $(,)?) => {
+        $(
+            impl FixedStackBuf for $ty {
+                type Buf<V: Copy> = [V; $len];
+
+                #[inline]
+                fn buf<V: Copy>(init: V) -> Self::Buf<V> {
+                    [init; $len]
+                }
+            }
+        )+
+    };
+}
+
+impl_stack_buf!((u64, 64), (u128, 128));
+
+impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
     fn new(
         cells: &[Cell],
         offsets: &[i32; 8],
         width: u32,
-        opened_members: &[CellIdx],
+        opened_members: &mut [CellIdx],
         unknown_members: &[CellIdx],
     ) -> BitSetPartitionSolver<T> {
-        // A reference from an opened CellIdx to its position in opened_members
-        let mut opened_map =
-            HashMap::with_capacity_and_hasher(opened_members.len(), FastNumberHasherBuilder);
-        opened_map.extend(
-            opened_members
-                .iter()
-                .enumerate()
-                .map(|(k, &v)| (v, UnsolvedIdx(k as u8))),
+        debug_assert!(
+            opened_members.len() <= T::BITS as usize && unknown_members.len() <= T::BITS as usize
         );
 
-        // sort unknown_members to keep the unknown cells that share the same set of opened
-        // neighbors together. (They are grouped during the solve phase to reduce the work of
-        // tallying combinations)
-        let opened_id_map = unknown_members
-            .iter()
-            .map(|&idx| {
-                (
-                    idx,
-                    IndexedNeighbors {
-                        idx,
-                        neighbors: cells[idx].neighbors.opened(),
-                    }
-                    .normalized(width)
-                    .id(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let mut sorted_unknown: Vec<CellIdx> = unknown_members.into();
-        sorted_unknown.sort_unstable_by_key(|i| opened_id_map[i]);
-        let unknown_members = IndexBox::<UnknownIdx, CellIdx>::from(sorted_unknown);
+        // Sort opened_members in place so CellIdx -> UnsolvedIdx uses L1 binary search
+        // without allocating a HashMap or copying to a stack buffer.
+        opened_members.sort_unstable();
 
-        let mut unknown_to_group_map =
-            HashMap::with_capacity_and_hasher(unknown_members.len(), FastNumberHasherBuilder);
-        let mut unknown_groups =
-            IndexVec::<GroupIdx, UnknownGroup>::with_capacity(unknown_members.len());
+        // Sort unknown_members by normalized opened-neighbor signature on the stack so members
+        // sharing the same opened neighbors become contiguous UnknownGroups with zero HashMaps.
+        let mut unknown_with_id_buf = T::buf((0u32, CellIdx::default()));
+        let unknown_with_id = &mut unknown_with_id_buf.as_mut()[..unknown_members.len()];
+        for (slot, &idx) in unknown_with_id.iter_mut().zip(unknown_members.iter()) {
+            let opened_id = IndexedNeighbors {
+                idx,
+                neighbors: cells[idx].neighbors.opened(),
+            }
+            .normalized(width)
+            .id();
+            *slot = (opened_id, idx);
+        }
+        unknown_with_id.sort_unstable_by_key(|&(opened_id, _)| opened_id);
 
+        let mut sorted_unknown_buf = T::buf(CellIdx::default());
+        let sorted_unknown = sorted_unknown_buf.as_mut();
+        let mut groups_buf = T::buf(UnknownGroup::default());
+        let groups_buf = groups_buf.as_mut();
+        let mut group_count = 0usize;
         let mut last_opened_id = 0u32;
-        for (i, idx) in unknown_members.enumerate_idx() {
-            let opened_id = opened_id_map[idx];
+        for (i, &(opened_id, idx)) in unknown_with_id.iter().enumerate() {
+            sorted_unknown[i] = idx;
             if opened_id != last_opened_id {
-                let group_idx = unknown_groups.push(UnknownGroup { start: i, len: 1 });
-                unknown_to_group_map.insert(idx, group_idx);
+                groups_buf[group_count] = UnknownGroup {
+                    start: UnknownIdx::from_u8(i as u8),
+                    len: 1,
+                };
+                group_count += 1;
                 last_opened_id = opened_id;
             } else {
-                let group_idx = unknown_groups.last_idx().unwrap();
-                unknown_to_group_map.insert(idx, group_idx);
-                unknown_groups[group_idx].len += 1;
-            };
+                groups_buf[group_count - 1].len += 1;
+            }
         }
+        let unknown_members =
+            IndexBox::<UnknownIdx, CellIdx>::from(&sorted_unknown[..unknown_with_id.len()]);
+        let unknown_groups = IndexBox::<GroupIdx, UnknownGroup>::from(&groups_buf[..group_count]);
 
-        let mut unsolved =
-            IndexVec::<UnsolvedIdx, UnsolvedCell<T>>::with_capacity(opened_members.len());
+        let mut unsolved_vec = Vec::with_capacity(opened_members.len());
         for &opened_idx in opened_members.iter() {
             let cell = cells[opened_idx];
             let remaining = cell.value.remaining_mines(cell.neighbors);
@@ -331,34 +347,48 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 "partition opened cell must be unreduced and locally valid: remaining={remaining}, unknown_count={unknown_count}"
             );
             let remaining_mines = remaining as u8;
+            let solution_count = choose(unknown_count, remaining_mines);
 
-            let mut unknown_groups = BitSet::<T, GroupIdx>::ZERO;
-            let mut opened_siblings = BitSet::<T, UnsolvedIdx>::ZERO;
-            for unknown_idx in opened_idx.neighbor_iter(offsets, cell.neighbors.unknown()) {
-                // Note: this work is being duplicated for all members in an unknown_group
-                unknown_groups.set_bit(unknown_to_group_map[&unknown_idx]);
-                let unknown_cell = cells[unknown_idx];
-                for sibling_opened_idx in
-                    unknown_idx.neighbor_iter(offsets, unknown_cell.neighbors.opened())
-                {
-                    if sibling_opened_idx != opened_idx {
-                        opened_siblings.set_bit(opened_map[&sibling_opened_idx]);
-                    }
-                }
-            }
-
-            let solution_count = choose(cell.neighbors.unknown().len(), remaining_mines);
-
-            unsolved.push(UnsolvedCell {
+            unsolved_vec.push(UnsolvedCell {
                 idx: opened_idx,
-                unknown_groups,
-                opened_siblings,
+                unknown_groups: BitSet::ZERO,
+                opened_siblings: BitSet::ZERO,
                 remaining_mines,
                 solution_count,
                 unknown_count,
             });
         }
-        let unsolved = unsolved.into_boxed_slice();
+        let mut unsolved = IndexBox::<UnsolvedIdx, UnsolvedCell<T>>::from(unsolved_vec);
+
+        // Populate unknown_groups and opened_siblings once per UnknownGroup representative instead
+        // of repeating neighbor lookups for every unknown cell in the group.
+        for (group_idx, group) in unknown_groups.enumerate_idx() {
+            let rep_idx = unknown_members[group.start];
+            let mut group_opened = [UnsolvedIdx::default(); 8];
+            let mut group_opened_len = 0usize;
+            let mut group_opened_mask = BitSet::<T, UnsolvedIdx>::ZERO;
+
+            for opened_idx in rep_idx.neighbor_iter(offsets, cells[rep_idx].neighbors.opened()) {
+                let id = UnsolvedIdx(
+                    opened_members
+                        .binary_search(&opened_idx)
+                        .expect("partition opened neighbor must be in opened_members")
+                        as u8,
+                );
+                group_opened[group_opened_len] = id;
+                group_opened_len += 1;
+                group_opened_mask.set_bit(id);
+            }
+
+            for &id in &group_opened[..group_opened_len] {
+                unsolved[id].unknown_groups.set_bit(group_idx);
+                unsolved[id].opened_siblings |= group_opened_mask;
+            }
+        }
+        for (id, cell) in unsolved.enumerate_idx_mut() {
+            cell.opened_siblings.clear_bit(id);
+        }
+
         let ordered_by_solutions = SolutionCountQueue::new(&unsolved);
 
         Self {
@@ -366,13 +396,13 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             opened_locked: BitSet::default(),
             unknown_members,
             unsolved,
-            unknown_groups: unknown_groups.into_boxed_slice(),
+            unknown_groups,
             solution_tallies: Vec::with_capacity(5),
             ordered_by_solutions,
         }
     }
 
-    fn solve_partition(&mut self) -> PartitionStatsByMineCount {
+    fn solve_partition(mut self) -> PartitionStatsByMineCount {
         #[cfg(feature = "debug")]
         {
             eprintln!("Solving partition:\n{self:#}");
@@ -404,12 +434,12 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             }
         }
 
-        let mut stats_by_mine_count = self.solution_tallies.clone();
-        stats_by_mine_count.sort_unstable_by_key(|(mine_count, _)| *mine_count);
+        self.solution_tallies
+            .sort_unstable_by_key(|(mine_count, _)| *mine_count);
 
         PartitionStatsByMineCount {
-            unknown_members: self.unknown_members.clone(),
-            stats_by_mine_count: T::into_mine_count_tallies(stats_by_mine_count),
+            unknown_members: self.unknown_members,
+            stats_by_mine_count: T::into_mine_count_tallies(self.solution_tallies),
         }
     }
 
@@ -1163,12 +1193,12 @@ mod tests {
         );
         assert_eq!(max_sibling_field.partitions.len(), 1);
         let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
-        let partition = max_sibling_field.partitions.values().next().unwrap();
+        let partition = max_sibling_field.partitions.values_mut().next().unwrap();
         let solver = super::BitSetPartitionSolver::<u64>::new(
             &max_sibling_field.cells,
             &max_sibling_field.neighbor_offsets,
             max_sibling_field.width_with_border,
-            &partition.opened_members,
+            &mut partition.opened_members,
             &partition.unknown_members,
         );
         let center_unsolved = solver

@@ -355,48 +355,6 @@ impl<T: BitWord, I: BitIndex> ExactSizeIterator for BitSetIndexIterator<T, I> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct IndexVec<I, T>(Vec<T>, PhantomData<fn() -> I>);
-
-impl<I, T> Default for IndexVec<I, T> {
-    #[inline]
-    fn default() -> Self {
-        Self(Vec::new(), PhantomData)
-    }
-}
-
-impl<I: BitIndex, T> IndexVec<I, T> {
-    #[inline]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity), PhantomData)
-    }
-
-    #[inline]
-    pub(super) fn push(&mut self, value: T) -> I {
-        let idx = self.0.len();
-        debug_assert!(idx <= u8::MAX as usize);
-        self.0.push(value);
-        I::from_u8(idx as u8)
-    }
-
-    #[inline]
-    pub(super) fn last_idx(&self) -> Option<I> {
-        let len = self.0.len();
-        if len == 0 {
-            None
-        } else {
-            debug_assert!(len - 1 <= u8::MAX as usize);
-            Some(I::from_u8((len - 1) as u8))
-        }
-    }
-
-    #[inline]
-    pub(super) fn into_boxed_slice(self) -> IndexBox<I, T> {
-        IndexBox(self.0.into_boxed_slice(), PhantomData)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(transparent)]
 pub(super) struct IndexBox<I, T>(Box<[T]>, PhantomData<fn() -> I>);
 
 impl<I, T> Default for IndexBox<I, T> {
@@ -427,6 +385,13 @@ impl<I, T, const N: usize> From<[T; N]> for IndexBox<I, T> {
     #[inline]
     fn from(arr: [T; N]) -> Self {
         Self(Box::from(arr), PhantomData)
+    }
+}
+
+impl<I, T: Clone> From<&[T]> for IndexBox<I, T> {
+    #[inline]
+    fn from(slice: &[T]) -> Self {
+        Self(Box::from(slice), PhantomData)
     }
 }
 
@@ -508,6 +473,16 @@ macro_rules! impl_indexed_container {
                     .enumerate()
                     .map(|(i, v)| (I::from_u8(i as u8), v))
             }
+
+            #[inline]
+            #[allow(dead_code)]
+            pub(super) fn enumerate_idx_mut(&mut self) -> impl Iterator<Item = (I, &mut T)> {
+                debug_assert!(self.0.len() <= u8::MAX as usize + 1);
+                self.0
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, v)| (I::from_u8(i as u8), v))
+            }
         }
 
         impl<I: BitIndex, T $(, const $len: usize)?> Index<I> for $name<I, T $(, $len)?> {
@@ -528,7 +503,6 @@ macro_rules! impl_indexed_container {
     };
 }
 
-impl_indexed_container!(IndexVec);
 impl_indexed_container!(IndexBox);
 impl_indexed_container!(IndexArray, const N: usize);
 
@@ -652,21 +626,14 @@ mod test {
 
     #[test]
     fn test_typed_indices_and_containers() {
-        use super::{IndexArray, IndexVec};
+        use super::{IndexArray, IndexBox};
 
         define_u8_idx! {
             struct ItemIdx;
         }
 
-        let mut vec = IndexVec::<ItemIdx, &str>::with_capacity(3);
-        assert_eq!(vec.last_idx(), None);
-        let i0 = vec.push("a");
-        let i1 = vec.push("b");
-        let i2 = vec.push("c");
-        assert_eq!((i0, i1, i2), (ItemIdx(0), ItemIdx(1), ItemIdx(2)));
-        assert_eq!(vec.last_idx(), Some(i2));
-
-        let mut boxed = vec.into_boxed_slice();
+        let (i0, i1, i2) = (ItemIdx(0), ItemIdx(1), ItemIdx(2));
+        let mut boxed = IndexBox::<ItemIdx, &str>::from(["a", "b", "c"]);
         assert_eq!(boxed[i1], "b");
         assert_eq!(&boxed[i0..i2], &["a", "b"]);
         boxed[i1] = "bb";
