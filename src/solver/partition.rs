@@ -837,6 +837,7 @@ mod tests {
     use crate::{
         MineField, Point,
         solver::{
+            Cell, CellIdx,
             display::ColoredMineField,
             partition::{BitSet, PartitionId},
         },
@@ -1270,5 +1271,258 @@ mod tests {
         for &tally in tallies[0].1.cell_mine_tally.iter() {
             assert_eq!(tally, expected_n / 2);
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_perf_breakdown() {
+        use super::{BitSetPartitionSolver, MineCountTallies};
+        use crate::{FieldBuilder, InferredValue, MineField};
+        use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn make_boards(count: usize, w: u32, h: u32, m: u32) -> Vec<MineField> {
+            let mut boards = Vec::with_capacity(count);
+            let mut seed = 0u64;
+            while boards.len() < count {
+                let mut rng = StdRng::seed_from_u64(seed);
+                seed += 1;
+                let start_pt = Point {
+                    x: rng.random_range(0..w),
+                    y: rng.random_range(0..h),
+                };
+                let mut builder =
+                    FieldBuilder::random_with_zero_region(w, h, m, start_pt, |cells| {
+                        cells.shuffle(&mut rng)
+                    });
+                builder.expand_points([start_pt]);
+                if builder.safe_frontier_hint(|_| 0).is_some() {
+                    boards.push(builder.into_mine_field());
+                }
+            }
+            boards
+        }
+
+        for (label, boards, iters) in [
+            ("30x24_1000", make_boards(1000, 30, 24, 130), 20usize),
+            ("100x100_100", make_boards(100, 100, 100, 1806), 50usize),
+        ] {
+            // 1. clone + solve_partitions
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for b in &boards {
+                    let mut f = b.clone();
+                    f.solve_partitions();
+                    black_box(f);
+                }
+            }
+            let total_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            // 2. clone only
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for b in &boards {
+                    let f = b.clone();
+                    black_box(f);
+                }
+            }
+            let clone_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            // 3. BitSetPartitionSolver::new only (across all partitions in boards)
+            let mut parts: Vec<(&[Cell], &[i32; 8], u32, Vec<CellIdx>, Vec<CellIdx>)> = Vec::new();
+            for b in &boards {
+                for p in b.partitions.values() {
+                    parts.push((
+                        &b.cells,
+                        &b.neighbor_offsets,
+                        b.width_with_border,
+                        p.opened_members.to_vec(),
+                        p.unknown_members.to_vec(),
+                    ));
+                }
+            }
+            let mut u64_cnt = 0usize;
+            let mut u128_cnt = 0usize;
+            let mut tally_vecs = 0usize;
+            for b in &boards {
+                let mut f = b.clone();
+                f.solve_partitions();
+                for p in f.partitions.values() {
+                    if p.opened_members.len() <= 64 && p.unknown_members.len() <= 64 {
+                        u64_cnt += 1;
+                    } else {
+                        u128_cnt += 1;
+                    }
+                    if let Some(st) = &p.stats {
+                        match &st.stats_by_mine_count {
+                            MineCountTallies::U64(v) => tally_vecs += v.len(),
+                            MineCountTallies::U128(v) => tally_vecs += v.len(),
+                        }
+                    }
+                }
+            }
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for (cells, offsets, w, opened, unknown) in &parts {
+                    let mut om = opened.clone();
+                    if om.len() <= 64 && unknown.len() <= 64 {
+                        let s =
+                            BitSetPartitionSolver::<u64>::new(cells, offsets, *w, &mut om, unknown);
+                        black_box(s);
+                    } else {
+                        let s = BitSetPartitionSolver::<u128>::new(
+                            cells, offsets, *w, &mut om, unknown,
+                        );
+                        black_box(s);
+                    }
+                }
+            }
+            let new_with_om_clone_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            // 4. Full solve_partition without clone
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for (cells, offsets, w, opened, unknown) in &parts {
+                    let mut om = opened.clone();
+                    if om.len() <= 64 && unknown.len() <= 64 {
+                        let s =
+                            BitSetPartitionSolver::<u64>::new(cells, offsets, *w, &mut om, unknown)
+                                .solve_partition();
+                        black_box(s);
+                    } else {
+                        let s = BitSetPartitionSolver::<u128>::new(
+                            cells, offsets, *w, &mut om, unknown,
+                        )
+                        .solve_partition();
+                        black_box(s);
+                    }
+                }
+            }
+            let new_plus_solve_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            eprintln!(
+                "[{label}] total={:.0}ns, clone={:.0}ns ({:.1}%), solve_partitions~={:.0}ns | new(+vec_clone)={:.0}ns, new+solve_partition={:.0}ns (solve_partition~={:.0}ns) | parts={} (u64={}, u128={}), tally_entries={}",
+                total_ns,
+                clone_ns,
+                100.0 * clone_ns / total_ns,
+                total_ns - clone_ns,
+                new_with_om_clone_ns,
+                new_plus_solve_ns,
+                new_plus_solve_ns - new_with_om_clone_ns,
+                parts.len(),
+                u64_cnt,
+                u128_cnt,
+                tally_vecs
+            );
+        }
+
+        // Also check midgame 150m 30x24 partitions
+        let mut mid_boards = Vec::new();
+        for seed in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let start_pt = Point {
+                x: rng.random_range(0..30),
+                y: rng.random_range(0..24),
+            };
+            let mut builder =
+                FieldBuilder::random_with_zero_region(30, 24, 150, start_pt, |cells| {
+                    cells.shuffle(&mut rng)
+                });
+            builder.expand_points([start_pt]);
+            loop {
+                let inferred: Vec<Point> = {
+                    let field = builder.mine_field();
+                    field
+                        .recent_inferred()
+                        .filter(|&pt| field.cell(pt).inferred == InferredValue::Safe)
+                        .collect()
+                };
+                if !inferred.is_empty() {
+                    builder.expand_points(inferred);
+                } else {
+                    if !builder.mine_field().partitions.is_empty() {
+                        mid_boards.push(builder.mine_field().clone());
+                    }
+                    let mut f = builder.mine_field().clone();
+                    f.solve_partitions();
+                    let p_inferred: Vec<Point> = f
+                        .recent_inferred()
+                        .filter(|&pt| f.cell(pt).inferred == InferredValue::Safe)
+                        .collect();
+                    if !p_inferred.is_empty() {
+                        builder.expand_points(p_inferred);
+                    } else if let Some(pt) =
+                        builder.safe_frontier_hint(|max| rng.random_range(0..max))
+                    {
+                        builder.expand_points([pt]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut parts: Vec<(&[Cell], &[i32; 8], u32, Vec<CellIdx>, Vec<CellIdx>)> = Vec::new();
+        let mut u64_cnt = 0usize;
+        let mut u128_cnt = 0usize;
+        for b in &mid_boards {
+            for p in b.partitions.values() {
+                if p.opened_members.len() <= 64 && p.unknown_members.len() <= 64 {
+                    u64_cnt += 1;
+                } else {
+                    u128_cnt += 1;
+                }
+                parts.push((
+                    &b.cells,
+                    &b.neighbor_offsets,
+                    b.width_with_border,
+                    p.opened_members.to_vec(),
+                    p.unknown_members.to_vec(),
+                ));
+            }
+        }
+        let iters = 10usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (cells, offsets, w, opened, unknown) in &parts {
+                let mut om = opened.clone();
+                if om.len() <= 64 && unknown.len() <= 64 {
+                    let s = BitSetPartitionSolver::<u64>::new(cells, offsets, *w, &mut om, unknown);
+                    black_box(s);
+                } else {
+                    let s =
+                        BitSetPartitionSolver::<u128>::new(cells, offsets, *w, &mut om, unknown);
+                    black_box(s);
+                }
+            }
+        }
+        let new_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (cells, offsets, w, opened, unknown) in &parts {
+                let mut om = opened.clone();
+                if om.len() <= 64 && unknown.len() <= 64 {
+                    let s = BitSetPartitionSolver::<u64>::new(cells, offsets, *w, &mut om, unknown)
+                        .solve_partition();
+                    black_box(s);
+                } else {
+                    let s =
+                        BitSetPartitionSolver::<u128>::new(cells, offsets, *w, &mut om, unknown)
+                            .solve_partition();
+                    black_box(s);
+                }
+            }
+        }
+        let both_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "[midgame_150m_200_games] parts={} (u64={}, u128={}), new={:.2}ms, solve_partition={:.2}ms (total={:.2}ms)",
+            parts.len(),
+            u64_cnt,
+            u128_cnt,
+            new_ns / 1e6,
+            (both_ns - new_ns) / 1e6,
+            both_ns / 1e6
+        );
     }
 }
