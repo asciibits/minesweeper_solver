@@ -338,11 +338,14 @@ impl<'a> Display for DetailMineField<'a> {
             write!(f, "{i}")
         })?;
         write!(f, "],")?;
-        write!(f, "{spacer}recent inferences: [")?;
-        write_comma_separated(f, &self.0.recent_inferred, |f, i| write!(f, "{i}"))?;
+        write!(f, "{spacer}cleared: [")?;
+        write_comma_separated(f, &self.0.cleared_cells, |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
-        write!(f, "{spacer}recent invalid cells: [")?;
-        write_comma_separated(f, &self.0.recent_invalid, |f, i| write!(f, "{i}"))?;
+        write!(f, "{spacer}flagged: [")?;
+        write_comma_separated(f, &self.0.flagged_cells, |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}invalid cells: [")?;
+        write_comma_separated(f, &self.0.invalid_cells, |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
         write!(
             f,

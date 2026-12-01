@@ -475,58 +475,16 @@ impl FieldBuilder {
         self.expose_points(all_pts)
     }
 
-    /// Selects a random unknown, non-mine cell belonging to an active solver partition.
+    /// Returns the safest unknown, non-mine cell on the active frontier (lowest calculated mine
+    /// probability first when [`MineField::solve`] has been run, or row-major order otherwise).
     ///
-    /// Returns `None` if no active partitions remain.
-    pub fn safe_frontier_hint(
-        &mut self,
-        mut idx_selector: impl FnMut(usize) -> usize,
-    ) -> Option<Point> {
-        let n_partitions = self.field.partitions.len();
-        if n_partitions == 0 {
-            return None;
-        }
-        let partition = self
-            .field
-            .partitions
-            .values()
-            .nth(idx_selector(n_partitions))?;
-
+    /// Returns `None` if no active frontier cells remain.
+    pub fn safe_frontier_hint(&self) -> Option<Point> {
         let width = self.field.width();
-        let mut candidates: Vec<CellIdx> = partition
-            .unknown_members()
-            .filter(|&i| {
-                if !self.field.cells[i].value.is_unknown() {
-                    return false;
-                }
-                let pt = self.field.coordinates(i);
-                self.mines[(pt.x + pt.y * width) as usize] != MineOrCount::MINE
-            })
-            .collect();
-        candidates.sort_unstable();
-        (!candidates.is_empty()).then(|| {
-            self.field
-                .coordinates(candidates[idx_selector(candidates.len())])
-        })
-    }
-
-    // Selects a random member of a live partition to expose.
-    #[cfg(test)]
-    pub(super) fn hint(
-        &self,
-        members: &[CellIdx],
-        mut idx_selector: impl FnMut(usize) -> usize,
-    ) -> Option<CellIdx> {
-        let width = self.field.width();
-        let members: Vec<_> = members
-            .iter()
-            .filter(|&&i| {
-                let pt = self.field.coordinates(i);
-                self.mines[(pt.x + pt.y * width) as usize] != MineOrCount::MINE
-            })
-            .filter_map(|&i| self.field.cells[i].value.is_unknown().then_some(i))
-            .collect();
-        (!members.is_empty()).then_some(members[idx_selector(members.len())])
+        self.field
+            .frontier_cells()
+            .find(|fc| self.mines[(fc.point.x + fc.point.y * width) as usize] != MineOrCount::MINE)
+            .map(|fc| fc.point)
     }
 }
 
@@ -559,18 +517,10 @@ mod tests {
     #[cfg(any(debug_assertions, feature = "debug-playthrough"))]
     use crate::solver::display::ColoredMineField;
     use crate::solver::metrics::AggregatedMetrics;
-    use rand::{
-        Rng, RngExt, SeedableRng, rng,
-        rngs::StdRng,
-        seq::{IteratorRandom, SliceRandom},
-    };
+    use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng, seq::SliceRandom};
 
     fn shuffle(rng: &mut impl Rng) -> impl FnMut(&mut [i8]) {
         |cells| cells.shuffle(rng)
-    }
-
-    fn selector(rng: &mut impl Rng) -> impl FnMut(usize) -> usize {
-        |max| rng.random_range(0..max)
     }
 
     #[test]
@@ -697,10 +647,7 @@ mod tests {
                 let pt = Point { x, y };
                 if pt == (Point { x: 3, y: 2 }) {
                     assert_eq!(field.cell(pt).value, UserCellValue::Unknown);
-                    assert_eq!(
-                        field.recent_inferred_mines().collect::<Vec<Point>>(),
-                        vec![pt]
-                    );
+                    assert_eq!(field.flagged_cells().collect::<Vec<Point>>(), vec![pt]);
                 } else {
                     assert!(matches!(field.cell(pt).value, UserCellValue::Opened(_)));
                 }
@@ -880,25 +827,28 @@ mod tests {
         inc_field: &MineField,
         validation_metrics: &mut AggregatedMetrics,
     ) {
-        let fresh_field = inc_field.rebuild_from_scratch();
+        let mut inc_partitioned = inc_field.clone();
+        inc_partitioned.partition();
+        let mut fresh_field = inc_field.rebuild_from_scratch();
+        fresh_field.partition();
         validation_metrics.apply_metrics(&fresh_field.metrics);
 
-        if inc_field.partitions.len() != fresh_field.partitions.len() {
+        if inc_partitioned.partitions.len() != fresh_field.partitions.len() {
             #[cfg(debug_assertions)]
             {
                 eprintln!("Incremental:");
-                ColoredMineField::eprintln(inc_field);
+                ColoredMineField::eprintln(&inc_partitioned);
                 eprintln!("Fresh:");
                 ColoredMineField::eprintln(&fresh_field);
             }
             panic!(
                 "Partition counts don't match: \n{:?}\nvs\n{:?}",
-                inc_field.partitions, fresh_field.partitions
+                inc_partitioned.partitions, fresh_field.partitions
             );
         }
 
         // validate cells are identical, aside from a partition_id remapping
-        for (idx, (&inc_cell, &fresh_cell)) in inc_field
+        for (idx, (&inc_cell, &fresh_cell)) in inc_partitioned
             .cells
             .iter()
             .zip(fresh_field.cells.iter())
@@ -911,7 +861,7 @@ mod tests {
                 #[cfg(debug_assertions)]
                 {
                     eprintln!("Incremental:");
-                    ColoredMineField::eprintln(inc_field);
+                    ColoredMineField::eprintln(&inc_partitioned);
                     eprintln!("Fresh:");
                     ColoredMineField::eprintln(&fresh_field);
                 }
@@ -981,10 +931,14 @@ mod tests {
                 // DetailMineField::eprintln(&builder.field);
                 ColoredMineField::eprintln(&builder.field);
             }
-            let mut inferred: Vec<_> = builder.field.recent_inferred_safe().collect();
+            let mut inferred: Vec<_> = builder.field.cleared_cells().collect();
             if inferred.is_empty() {
-                builder.field.solve_partitions();
-                inferred = builder.field.recent_inferred_safe().collect();
+                if builder.field.solve_until_cleared() {
+                    inferred = builder.field.cleared_cells().collect();
+                } else {
+                    builder.field.solve();
+                    inferred = builder.field.cleared_cells().collect();
+                }
                 #[cfg(feature = "debug-playthrough")]
                 if !inferred.is_empty() {
                     // DetailMineField::eprintln(&builder.field);
@@ -992,34 +946,11 @@ mod tests {
                 }
             }
             if inferred.is_empty() {
-                let partition = builder.field.partitions.values().choose(rng);
-                if let Some(partition) = partition {
-                    let members = partition.unknown_members().collect::<Vec<_>>();
-                    let idx = builder.hint(&members, selector(rng)).unwrap_or_else(|| {
-                        panic!(
-                            "Didn't get a hint from members: {:?}",
-                            members
-                                .iter()
-                                .map(|i| i.0.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    });
-                    if builder.field.cells[idx].value != CellValue::UNKNOWN {
-                        eprintln!(
-                            "Members: [{:?}]",
-                            members
-                                .iter()
-                                .map(|i| i.0.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        );
-                        eprintln!("Hinted member is not UNKNOWN: {idx}");
-                        panic!();
-                    }
+                if let Some(pt) = builder.safe_frontier_hint() {
+                    let idx = builder.field.cell_idx(pt);
                     assert_eq!(builder.field.cells[idx].value, CellValue::UNKNOWN);
                     builder.field.metrics.inc_hints();
-                    builder.expand_points([builder.field.coordinates(idx)]);
+                    builder.expand_points([pt]);
                     assert_ne!(builder.field.cells[idx].value, CellValue::UNKNOWN);
                 } else {
                     break;
@@ -1085,16 +1016,11 @@ mod tests {
             // Step through incremental playthrough, validating against rebuild_from_scratch at each
             // step
             for _ in 0..40 {
-                let inferred: Vec<_> = builder.field.recent_inferred_safe().collect();
+                let inferred: Vec<_> = builder.field.cleared_cells().collect();
                 if !inferred.is_empty() {
                     builder.expand_points(inferred);
-                } else if let Some(partition) = builder.field.partitions.values().choose(&mut rng) {
-                    let members = partition.unknown_members().collect::<Vec<_>>();
-                    if let Some(idx) = builder.hint(&members, selector(&mut rng)) {
-                        builder.expand_points([builder.field.coordinates(idx)]);
-                    } else {
-                        break;
-                    }
+                } else if let Some(pt) = builder.safe_frontier_hint() {
+                    builder.expand_points([pt]);
                 } else {
                     break;
                 }
@@ -1140,17 +1066,17 @@ mod tests {
              ..*",
         );
         builder.expose_points([Point { x: 0, y: 0 }, Point { x: 1, y: 0 }]);
-        assert!(!builder.field.partitions.is_empty());
+        assert!(builder.field.frontier_cells().next().is_some());
 
         let hint = builder
-            .safe_frontier_hint(|_| 0)
-            .expect("partition frontier has safe unknown cells");
+            .safe_frontier_hint()
+            .expect("frontier has safe unknown cells");
         assert_ne!(hint, Point { x: 2, y: 1 });
         assert_eq!(builder.field.cell(hint).value, UserCellValue::Unknown);
 
         // Once no partitions remain, safe_frontier_hint returns None
         let mut solved_builder = FieldBuilder::from_spec("...");
         solved_builder.expose_points([Point { x: 0, y: 0 }]);
-        assert_eq!(solved_builder.safe_frontier_hint(|_| 0), None);
+        assert_eq!(solved_builder.safe_frontier_hint(), None);
     }
 }

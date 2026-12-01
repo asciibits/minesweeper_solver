@@ -239,7 +239,6 @@ impl Display for CellIdx {
 pub(super) struct CellValue(u8);
 
 impl CellValue {
-    #[cfg(any(test, feature = "debug"))]
     const INFERRED_MASK: u8 = 0b1001;
 
     /// The solver deduced the cell is safe.
@@ -276,7 +275,6 @@ impl CellValue {
     }
 
     #[inline]
-    #[cfg(any(test, feature = "debug"))]
     pub(super) fn is_inferred(&self) -> bool {
         self.0 & Self::INFERRED_MASK == Self::INFERRED_MASK
     }
@@ -782,12 +780,12 @@ impl CellFlags {
     }
 
     #[inline]
-    fn is_marked_mask(&self, mask: u8) -> bool {
+    pub(super) fn is_marked_mask(&self, mask: u8) -> bool {
         self.0 & mask != 0
     }
 
     #[inline]
-    fn mark_mask(&mut self, mask: u8) -> bool {
+    pub(super) fn mark_mask(&mut self, mask: u8) -> bool {
         if !self.is_marked_mask(mask) {
             self.0 |= mask;
             true
@@ -797,7 +795,7 @@ impl CellFlags {
     }
 
     #[inline]
-    fn clear_mask(&mut self, mask: u8) {
+    pub(super) fn clear_mask(&mut self, mask: u8) {
         self.0 &= !mask;
     }
 }
@@ -814,6 +812,18 @@ impl Display for CellFlags {
         if self.is_marked_mask(FlagMask::DESOLVE_FLAG.0) {
             write!(f, "DESOLVED,")?;
         }
+        if self.is_marked_mask(FlagMask::IN_CLEARED.0) {
+            write!(f, "IN_CLEARED,")?;
+        }
+        if self.is_marked_mask(FlagMask::IN_FLAGGED.0) {
+            write!(f, "IN_FLAGGED,")?;
+        }
+        if self.is_marked_mask(FlagMask::GLOBAL_INFERRED.0) {
+            write!(f, "GLOBAL_INFERRED,")?;
+        }
+        if self.is_marked_mask(FlagMask::IN_INVALID.0) {
+            write!(f, "IN_INVALID,")?;
+        }
         write!(f, "]")
     }
 }
@@ -825,6 +835,10 @@ impl FlagMask {
     pub(super) const PENDING_PARTITION: FlagMask = FlagMask(0b1);
     pub(super) const SOLVED_QUEUE: FlagMask = FlagMask(0b10);
     pub(super) const DESOLVE_FLAG: FlagMask = FlagMask(0b100);
+    pub(super) const IN_CLEARED: FlagMask = FlagMask(0b1000);
+    pub(super) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
+    pub(super) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
+    pub(super) const IN_INVALID: FlagMask = FlagMask(0b1000000);
 
     pub(super) const fn mask(&self) -> u8 {
         self.0

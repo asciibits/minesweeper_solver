@@ -19,9 +19,8 @@ use crate::{
             create_grid_with_border,
         },
         metrics::Metrics,
-        partition::{
-            Partition, PartitionId, PartitionSolveOutcome, visit_exact_mine_probabilities,
-        },
+        partition::{Partition, PartitionId, PartitionSolveOutcome},
+        probability::populate_exact_probabilities,
     },
 };
 
@@ -33,8 +32,11 @@ pub(crate) mod grid;
 mod metrics;
 mod partition;
 mod priority_queue;
+mod probability;
 pub(crate) mod test_utils;
 mod utils;
+
+pub use probability::{CellProbability, FrontierCell};
 
 /// Represents the state of a Minesweeper board and its active solving partitions.
 #[derive(Debug, Clone)]
@@ -77,14 +79,80 @@ pub struct MineField {
     pending_partition_queue: GuardedQueue<{ FlagMask::PENDING_PARTITION.mask() }>,
     /// Performance and step counters recorded during solving.
     metrics: Metrics,
-    /// Cell indices whose inference changed during the most recent solve cycle.
-    recent_inferred: Vec<CellIdx>,
-    /// Contradictory open cells discovered during the most recent solve cycle.
-    recent_invalid: Vec<CellIdx>,
+    /// Deduced safe (`CLEARED`) cell indices kept up to date across solve passes.
+    cleared_cells: Vec<CellIdx>,
+    /// Deduced mine (`FLAGGED`) cell indices kept up to date across solve passes.
+    flagged_cells: Vec<CellIdx>,
+    /// Subset of inferred cells deduced via global `mine_count` rather than local/partition rules.
+    global_inferred: Vec<CellIdx>,
+    /// Memoized calculated probabilities and frontier ordering for the current board state.
+    ///
+    /// Acts as the authoritative validity gate for per-partition [`Partition::probabilities`]
+    /// caches: when `None`, queries return `NotCalculated` even if surviving partitions still hold
+    /// older boxed slices from a prior solve.
+    probabilities: Option<ProbabilityCache>,
+    /// Contradictory opened clue cells currently present on the board.
+    invalid_cells: Vec<CellIdx>,
+}
+
+#[derive(Debug, Clone)]
+struct ProbabilityCache {
+    summary: PartitionSolveSummary,
+    fallback_density_bits: Option<u64>,
+    exterior_probability: CellProbability,
+    frontier: Vec<FrontierCell>,
 }
 
 const MAX_SIZE: u32 = u32::MAX >> 9;
 const DEFAULT_MINE_DENSITY: f64 = 0.20;
+
+fn normalize_fallback_density(density: f64) -> f64 {
+    if density.is_nan() {
+        DEFAULT_MINE_DENSITY
+    } else {
+        density.clamp(0.0, 1.0)
+    }
+}
+
+enum FrontierIter<'a> {
+    Cached(std::slice::Iter<'a, FrontierCell>),
+    Unresolved {
+        field: &'a MineField,
+        offset: usize,
+        end: usize,
+    },
+}
+
+impl Iterator for FrontierIter<'_> {
+    type Item = FrontierCell;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Cached(iter) => iter.next().copied(),
+            Self::Unresolved { field, offset, end } => {
+                while *offset < *end {
+                    let idx_raw = *offset;
+                    *offset += 1;
+                    let cell = field.cells[idx_raw];
+                    if cell.value.is_unknown() && !cell.neighbors.opened().is_empty() {
+                        return Some(FrontierCell {
+                            point: field.coordinates(CellIdx(idx_raw as u32)),
+                            probability: CellProbability::NotCalculated,
+                        });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Cached(iter) => iter.size_hint(),
+            Self::Unresolved { offset, end, .. } => (0, Some(end.saturating_sub(*offset))),
+        }
+    }
+}
 
 impl MineField {
     /// Creates a new [`MineField`] with the given dimensions and no total mine count constraint.
@@ -163,8 +231,11 @@ impl MineField {
             solved_queue: GuardedQueue::with_capacity(perimeter),
             pending_partition_queue: GuardedQueue::with_capacity(area / 4),
             metrics: Metrics::default(),
-            recent_inferred: Vec::with_capacity(perimeter / 2),
-            recent_invalid: Vec::new(),
+            cleared_cells: Vec::with_capacity(perimeter / 2),
+            flagged_cells: Vec::new(),
+            global_inferred: Vec::new(),
+            probabilities: None,
+            invalid_cells: Vec::new(),
         };
 
         Ok(field)
@@ -218,7 +289,7 @@ impl MineField {
                 value: cell.value.into(),
             });
         }
-        field.solve();
+        field.basic_solve();
 
         field
     }
@@ -305,7 +376,7 @@ impl MineField {
                 value: cell.value.into(),
             });
         }
-        self.solve();
+        self.basic_solve();
     }
 
     /// Updates the board with the given [`crate::Cell`] and triggers a solver pass.
@@ -344,13 +415,13 @@ impl MineField {
             });
         }
 
-        self.solve();
+        self.basic_solve();
         Ok(())
     }
 
-    /// Provide a user view into the cell array. Note: There is no direct, fast access to all
-    /// "inferred" cells. This is intentional; For fast access, refer to `recent_inferred` after
-    /// each solve pass.
+    /// Provide a user view into the cell array. For fast access to deduced or contradictory
+    /// cells, refer to [`MineField::cleared_cells`], [`MineField::flagged_cells`], and
+    /// [`MineField::invalid_cells`].
     pub fn cells(&self) -> impl Iterator<Item = UserCellWithInference> + use<'_> {
         (0..self.height()).flat_map(move |y| {
             (0..self.width()).map(move |x| {
@@ -368,25 +439,262 @@ impl MineField {
         })
     }
 
-    /// Returns an iterator over [`Point`] coordinates whose inferred value was deduced
-    /// during the most recent solve pass.
-    ///
-    /// Cleared at the start of every `process_solved` step.
-    pub fn recent_inferred(&self) -> impl Iterator<Item = Point> {
-        self.recent_inferred.iter().map(|&i| self.coordinates(i))
+    /// Returns an iterator over [`Point`] coordinates currently inferred as safe (`CLEARED`).
+    pub fn cleared_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
+        self.cleared_cells
+            .iter()
+            .filter(|&&idx| self.cells[idx].value == CellValue::CLEARED)
+            .map(|&idx| self.coordinates(idx))
     }
 
-    pub fn solve_partitions(&mut self) {
-        self.solve_partitions_with_step_limit(u64::MAX);
+    /// Returns an iterator over [`Point`] coordinates currently inferred as mines (`FLAGGED`).
+    pub fn flagged_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
+        self.flagged_cells
+            .iter()
+            .filter(|&&idx| self.cells[idx].value == CellValue::FLAGGED)
+            .map(|&idx| self.coordinates(idx))
     }
 
-    /// Solves active partitions up to a total `max_steps` search budget.
+    /// Returns an iterator over contradictory opened clue [`Point`] coordinates currently on the
+    /// board.
+    pub fn invalid_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
+        self.invalid_cells
+            .iter()
+            .filter(|&&idx| {
+                let cell = self.cells[idx];
+                cell.value.is_opened() && cell.value.is_invalid(cell.neighbors)
+            })
+            .map(|&idx| self.coordinates(idx))
+    }
+
+    /// Returns the calculated or trivial mine probability for the cell at `p`.
     ///
-    /// When the budget is reached mid-partition, forced inferences are skipped for that partition,
-    /// while any partial tallies sampled before interruption remain available via
-    /// [`MineField::partition_mine_probabilities`]. Smallest partitions run first when a finite
-    /// limit is set so tractable components finish before a runaway partition exhausts the budget.
-    pub fn solve_partitions_with_step_limit(&mut self, max_steps: u64) -> PartitionSolveSummary {
+    /// - Known or inferred mines (`Mine` / `FLAGGED`) always return `Exact(1.0)`.
+    /// - Opened clues, `CLEARED` cells, and `Wall`s always return `Exact(0.0)`.
+    /// - Un-inferred `Unknown` cells return `NotCalculated` until [`MineField::solve`] (or
+    ///   [`MineField::solve_with_step_limit`]) is called, and return to `NotCalculated` after any
+    ///   board-modifying update.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p` is outside `0..self.width()` or `0..self.height()`.
+    #[track_caller]
+    pub fn cell_probability(&self, p: Point) -> CellProbability {
+        assert!(p.x < self.width());
+        assert!(p.y < self.height());
+        let idx = self.cell_idx(p);
+        let cell = self.cells[idx];
+        if cell.value.is_mine() {
+            return CellProbability::Exact(1.0);
+        }
+        if !cell.value.is_unknown() {
+            return CellProbability::Exact(0.0);
+        }
+        let Some(prob_cache) = &self.probabilities else {
+            return CellProbability::NotCalculated;
+        };
+        if cell.partition_id == PartitionId::ZERO {
+            return prob_cache.exterior_probability;
+        }
+        self.partitions
+            .get(&cell.partition_id)
+            .and_then(|partition| partition.probability_for(idx))
+            .unwrap_or(prob_cache.exterior_probability)
+    }
+
+    /// Returns an iterator over all currently `Unknown` frontier cells (cells adjacent to at least
+    /// one opened clue).
+    ///
+    /// When probabilities have been calculated via [`MineField::solve`] (or
+    /// [`MineField::solve_with_step_limit`]), entries are yielded in ascending mine probability
+    /// order (safest first, with ties broken deterministically by grid position). Before solving or
+    /// after a board update, entries are yielded in row-major order carrying
+    /// [`CellProbability::NotCalculated`].
+    pub fn frontier_cells(&self) -> impl Iterator<Item = FrontierCell> + use<'_> {
+        if let Some(prob_cache) = &self.probabilities {
+            FrontierIter::Cached(prob_cache.frontier.iter())
+        } else {
+            let border_pad = self.width_with_border as usize + 1;
+            FrontierIter::Unresolved {
+                field: self,
+                offset: border_pad,
+                end: self.cells.len() - border_pad,
+            }
+        }
+    }
+
+    fn build_cached_frontier(&self, exterior_probability: CellProbability) -> Vec<FrontierCell> {
+        let mut ranked: Vec<(CellIdx, CellProbability)> = Vec::new();
+        for partition in self.partitions.values() {
+            if let Some(cached) = partition.cached_probabilities() {
+                ranked.extend(
+                    cached
+                        .iter()
+                        .copied()
+                        .filter(|&(idx, _)| self.cells[idx].value.is_unknown()),
+                );
+            } else {
+                for idx in partition.unknown_members() {
+                    if self.cells[idx].value.is_unknown() {
+                        ranked.push((idx, exterior_probability));
+                    }
+                }
+            }
+        }
+        ranked.sort_unstable_by(|&(idx_a, prob_a), &(idx_b, prob_b)| {
+            let key_a = prob_a.value().unwrap_or(f64::INFINITY);
+            let key_b = prob_b.value().unwrap_or(f64::INFINITY);
+            key_a.total_cmp(&key_b).then_with(|| idx_a.cmp(&idx_b))
+        });
+        let mut frontier = Vec::with_capacity(ranked.len());
+        for (idx, probability) in ranked {
+            frontier.push(FrontierCell {
+                point: self.coordinates(idx),
+                probability,
+            });
+        }
+        frontier
+    }
+
+    /// Solves un-solved frontier partitions in ascending size order until at least one `CLEARED`
+    /// cell is available, without computing cell probabilities.
+    ///
+    /// If [`MineField::cleared_cells`] is already non-empty (e.g. from [`MineField::update`] /
+    /// [`MineField::set_cells`]), this returns `true` immediately without solving any partitions.
+    /// When all partitions finish without yielding a `CLEARED` cell and [`MineField::mine_count`]
+    /// is set, exact global mine-count deductions are also checked.
+    ///
+    /// Returns `true` if at least one `CLEARED` cell is available after solving, or `false` if none
+    /// could be proved. Does not populate cell probabilities; call [`MineField::solve`] (or
+    /// [`MineField::solve_with_step_limit`]) when probabilities are needed.
+    pub fn solve_until_cleared(&mut self) -> bool {
+        if self.cleared_cells().next().is_some() {
+            return true;
+        }
+        if let Some(cache) = &self.probabilities
+            && self.pending_partition_queue.is_empty()
+            && cache.summary.interrupted == 0
+        {
+            return false;
+        }
+
+        self.invalidate_probabilities();
+        self.prepare_partition_solve();
+
+        let mut partitions = std::mem::take(&mut self.partitions);
+        let mut ordered: Vec<(PartitionId, &mut Partition)> = partitions
+            .iter_mut()
+            .filter(|(_, p)| !p.stats().is_some_and(|s| s.is_complete()))
+            .map(|(&pid, p)| (pid, p))
+            .collect();
+        ordered.sort_unstable_by_key(|&(pid, ref p)| (p.len(), pid));
+
+        let mut remaining_steps = u64::MAX;
+        let mut summary = PartitionSolveSummary::default();
+        let mut found_cleared = false;
+
+        for (_, p) in ordered {
+            found_cleared |= self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
+            if found_cleared {
+                break;
+            }
+        }
+
+        self.metrics.finish_brute_force();
+        self.partitions = partitions;
+
+        if !found_cleared && self.mine_count.is_some() {
+            found_cleared = self.populate_global_outcome(DEFAULT_MINE_DENSITY, None);
+        }
+
+        self.finish_partition_solve();
+        found_cleared || self.cleared_cells().next().is_some()
+    }
+
+    /// Exhaustively solves all remaining unknown frontier cells, marks newly inferred `CLEARED`
+    /// and `FLAGGED` cells, and calculates probabilities for all cells.
+    ///
+    /// Returns `true` when every region completed exhaustively, or `false` if any region exceeded
+    /// the solver size limit.
+    pub fn solve(&mut self) -> bool {
+        self.solve_with_step_limit_and_density(u64::MAX, DEFAULT_MINE_DENSITY)
+    }
+
+    /// Like [`MineField::solve`], but bounds search work to a total `max_steps` budget, using the
+    /// default 20% density prior if density fallback is needed without a known
+    /// [`MineField::mine_count`].
+    ///
+    /// Returns `true` when every region completed exhaustively, or `false` if the step limit or
+    /// size limit prevented an exhaustive solve.
+    pub fn solve_with_step_limit(&mut self, max_steps: u64) -> bool {
+        self.solve_with_step_limit_and_density(max_steps, DEFAULT_MINE_DENSITY)
+    }
+
+    /// Like [`MineField::solve_with_step_limit`], using `fallback_density` (clamped to
+    /// `0.0..=1.0`, defaulting to `0.20` if `NaN`) when [`MineField::mine_count`] is `None`.
+    pub fn solve_with_step_limit_and_density(
+        &mut self,
+        max_steps: u64,
+        fallback_density: f64,
+    ) -> bool {
+        self.solve_with_step_limit_and_density_summary(max_steps, fallback_density)
+            .is_complete()
+    }
+
+    #[cfg(test)]
+    fn solve_with_step_limit_summary(&mut self, max_steps: u64) -> PartitionSolveSummary {
+        self.solve_with_step_limit_and_density_summary(max_steps, DEFAULT_MINE_DENSITY)
+    }
+
+    fn invalidate_probabilities(&mut self) {
+        self.probabilities = None;
+    }
+
+    fn prepare_partition_solve(&mut self) {
+        if !self.global_inferred.is_empty() {
+            self.clear_global_inferred();
+            self.process_desolved();
+            self.process_solved();
+        }
+        self.metrics.mark_now();
+        self.partition();
+        self.metrics.inc_partition_duration();
+    }
+
+    fn finish_partition_solve(&mut self) {
+        // Brute-force and global deductions have already settled all frontier/global inferences;
+        // clear any opened cells pushed onto `solved_queue` during deductions.
+        while let Some(idx) = self.solved_queue.pop_keep_mask() {
+            self.solved_queue.clear_mask(&mut self.cells, idx);
+        }
+        self.compact_inferred_lists();
+    }
+
+    fn solve_with_step_limit_and_density_summary(
+        &mut self,
+        max_steps: u64,
+        fallback_density: f64,
+    ) -> PartitionSolveSummary {
+        let normalized_density = normalize_fallback_density(fallback_density);
+        if let Some(cache) = &self.probabilities
+            && self.pending_partition_queue.is_empty()
+            && cache.summary.interrupted == 0
+            && cache
+                .fallback_density_bits
+                .is_none_or(|bits| bits == normalized_density.to_bits())
+        {
+            return PartitionSolveSummary {
+                #[cfg(test)]
+                solved: cache.summary.solved,
+                interrupted: cache.summary.interrupted,
+                skipped_too_large: cache.summary.skipped_too_large,
+                #[cfg(test)]
+                steps_used: 0,
+            };
+        }
+
+        self.prepare_partition_solve();
+
         let mut partitions = std::mem::take(&mut self.partitions);
         let mut remaining_steps = max_steps;
         let mut summary = PartitionSolveSummary::default();
@@ -405,6 +713,9 @@ impl MineField {
 
         self.metrics.finish_brute_force();
         self.partitions = partitions;
+
+        self.populate_global_outcome(normalized_density, Some(summary));
+        self.finish_partition_solve();
         summary
     }
 
@@ -413,7 +724,7 @@ impl MineField {
         p: &mut Partition,
         remaining_steps: &mut u64,
         summary: &mut PartitionSolveSummary,
-    ) {
+    ) -> bool {
         self.metrics.mark_now();
         let (outcome, steps_used) = p.solve_with_step_limit(
             &self.cells,
@@ -424,49 +735,47 @@ impl MineField {
         self.metrics.inc_brute_force_duration();
 
         *remaining_steps = remaining_steps.saturating_sub(steps_used);
-        summary.steps_used += steps_used;
+        #[cfg(test)]
+        {
+            summary.steps_used += steps_used;
+        }
 
         match outcome {
             PartitionSolveOutcome::Solved(solve) => {
-                summary.solved += 1;
+                #[cfg(test)]
+                {
+                    summary.solved += 1;
+                }
+                let mut found_cleared = false;
                 solve.visit_forced_cells(|idx, value| {
-                    self.change_cell_value(idx, value);
-                    self.recent_inferred.push(idx);
+                    if self.change_cell_value(idx, value) && value == CellValue::CLEARED {
+                        found_cleared = true;
+                    }
                 });
+                found_cleared
             }
             PartitionSolveOutcome::Interrupted => {
                 summary.interrupted += 1;
+                false
             }
             PartitionSolveOutcome::TooLarge => {
                 summary.skipped_too_large += 1;
+                false
             }
         }
     }
 
-    /// Returns per-cell mine probability estimates for still-unknown cells in solved or partially
-    /// solved partitions.
-    ///
-    /// Uses exact global weighting over all partitions and [`MineField::mine_count`] when the
-    /// total mine count is known and every active partition completed an exhaustive solve.
-    /// Otherwise falls back to density weighting per partition using the board's remaining mine
-    /// density (if [`MineField::mine_count`] is set) or a default 20% density prior (matching
-    /// Expert boards).
-    pub fn partition_mine_probabilities(&self) -> Vec<CellMineProbability> {
-        self.partition_mine_probabilities_with_density(DEFAULT_MINE_DENSITY)
-    }
-
-    /// Like [`MineField::partition_mine_probabilities`], but uses `fallback_density` (clamped to
-    /// `0.0..=1.0`, defaulting to `0.20` if `NaN`) when [`MineField::mine_count`] is `None`.
-    pub fn partition_mine_probabilities_with_density(
-        &self,
+    fn populate_global_outcome(
+        &mut self,
         fallback_density: f64,
-    ) -> Vec<CellMineProbability> {
-        if self.partitions.is_empty() {
-            return Vec::new();
-        }
+        cache_summary: Option<PartitionSolveSummary>,
+    ) -> bool {
+        let calculate_probabilities = cache_summary.is_some();
+        let mut found_cleared = false;
+        let normalized_fallback = normalize_fallback_density(fallback_density);
 
-        let mut estimates = Vec::new();
-        let density = if let Some(total_mines) = self.mine_count {
+        let (estimated_density, fallback_density_bits) = if let Some(total_mines) = self.mine_count
+        {
             let border_pad = self.width_with_border as usize + 1;
             let mut total_unknowns = 0usize;
             let mut total_known_mines = 0usize;
@@ -491,82 +800,122 @@ impl MineField {
                     .sum();
                 let exterior_unknowns = total_unknowns.saturating_sub(partition_unknowns);
                 let remaining_mines = total_mines as i64 - total_known_mines as i64;
-                visit_exact_mine_probabilities(
-                    self.partitions.values().filter_map(|p| p.stats()),
-                    &self.cells,
-                    remaining_mines,
-                    exterior_unknowns,
-                    |idx, probability, is_exact| {
-                        estimates.push(CellMineProbability {
-                            point: self.coordinates(idx),
-                            probability,
-                            is_exact,
+
+                let outcome = if self.partitions.is_empty() {
+                    if remaining_mines >= 0 && remaining_mines <= exterior_unknowns as i64 {
+                        let forced_exterior_value = if exterior_unknowns > 0 {
+                            if remaining_mines == 0 {
+                                Some(CellValue::CLEARED)
+                            } else if remaining_mines as usize == exterior_unknowns {
+                                Some(CellValue::FLAGGED)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let p = if calculate_probabilities && exterior_unknowns > 0 {
+                            (remaining_mines as f64 / exterior_unknowns as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        Some(crate::solver::probability::ExactGlobalOutcome {
+                            exterior_probability: if calculate_probabilities {
+                                CellProbability::Exact(p)
+                            } else {
+                                CellProbability::NotCalculated
+                            },
+                            forced_partition_cells: Vec::new(),
+                            forced_exterior_value,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    populate_exact_probabilities(
+                        self.partitions.values_mut(),
+                        &self.cells,
+                        remaining_mines,
+                        exterior_unknowns,
+                        calculate_probabilities,
+                    )
+                };
+
+                if let Some(exact) = outcome {
+                    for (idx, value) in exact.forced_partition_cells {
+                        found_cleared |= value == CellValue::CLEARED;
+                        self.apply_global_deduction(idx, value);
+                    }
+                    if let Some(ext_val) = exact.forced_exterior_value {
+                        found_cleared |= ext_val == CellValue::CLEARED;
+                        for idx_raw in border_pad..self.cells.len() - border_pad {
+                            let cell = self.cells[idx_raw];
+                            if cell.value.is_unknown() && cell.partition_id == PartitionId::ZERO {
+                                self.apply_global_deduction(CellIdx(idx_raw as u32), ext_val);
+                            }
+                        }
+                    }
+                    if let Some(summary) = cache_summary {
+                        let frontier = self.build_cached_frontier(exact.exterior_probability);
+                        self.probabilities = Some(ProbabilityCache {
+                            summary,
+                            fallback_density_bits: None,
+                            exterior_probability: exact.exterior_probability,
+                            frontier,
                         });
-                    },
-                );
-                return estimates;
+                    }
+                } else if calculate_probabilities {
+                    for partition in self.partitions.values_mut() {
+                        partition.clear_probabilities();
+                    }
+                    self.invalidate_probabilities();
+                }
+                return found_cleared;
             }
 
+            if !calculate_probabilities {
+                return false;
+            }
             if total_unknowns > 0 {
-                ((total_mines as f64 - total_known_mines as f64) / total_unknowns as f64)
-                    .clamp(0.0, 1.0)
+                let est = ((total_mines as f64 - total_known_mines as f64) / total_unknowns as f64)
+                    .clamp(0.0, 1.0);
+                (normalize_fallback_density(est), None)
             } else {
-                fallback_density
+                (normalized_fallback, Some(normalized_fallback.to_bits()))
             }
         } else {
-            fallback_density
+            if !calculate_probabilities {
+                return false;
+            }
+            (normalized_fallback, Some(normalized_fallback.to_bits()))
         };
 
-        for partition in self.partitions.values() {
-            let Some(stats) = partition.stats() else {
-                continue;
-            };
-            stats.visit_density_weighted_probabilities(
-                &self.cells,
-                density,
-                true,
-                |idx, probability, is_exact| {
-                    estimates.push(CellMineProbability {
-                        point: self.coordinates(idx),
-                        probability,
-                        is_exact,
-                    });
-                },
-            );
+        let Some(summary) = cache_summary else {
+            return found_cleared;
+        };
+        for partition in self.partitions.values_mut() {
+            partition.cache_density_probabilities(&self.cells, estimated_density);
         }
-        estimates
-    }
-
-    #[cfg(test)]
-    pub(self) fn recent_invalid(&self) -> impl Iterator<Item = Point> {
-        self.recent_invalid.iter().map(|&i| self.coordinates(i))
-    }
-
-    #[cfg(test)]
-    pub(self) fn recent_inferred_mines(&self) -> impl Iterator<Item = Point> {
-        self.recent_inferred
-            .iter()
-            .filter(|&&i| self.cells[i].value.is_mine())
-            .map(|&i| self.coordinates(i))
-    }
-
-    #[cfg(test)]
-    pub(self) fn recent_inferred_safe(&self) -> impl Iterator<Item = Point> {
-        self.recent_inferred
-            .iter()
-            .filter(|&&i| self.cells[i].value.is_safe())
-            .map(|&i| self.coordinates(i))
+        let exterior_probability = CellProbability::Estimated(estimated_density);
+        let frontier = self.build_cached_frontier(exterior_probability);
+        self.probabilities = Some(ProbabilityCache {
+            summary,
+            fallback_density_bits,
+            exterior_probability,
+            frontier,
+        });
+        found_cleared
     }
 
     /// Updates `self.cells[idx].value` to `new_value`, synchronizes neighbor direction bitmasks,
     /// and queues affected cells onto `desolved_queue` and `solved_queue`.
-    fn change_cell_value(&mut self, idx: CellIdx, new_value: CellValue) {
+    fn change_cell_value(&mut self, idx: CellIdx, new_value: CellValue) -> bool {
         #[cfg(feature = "debug")]
         let pre_change = self.clone();
 
         let prev_value = self.cells[idx].value;
         if prev_value == new_value {
-            return;
+            return false;
         }
         #[cfg(feature = "debug")]
         {
@@ -575,6 +924,24 @@ impl MineField {
 
         // Update the new value and all neighbor back references
         self.cells[idx].value = new_value;
+        let prev_global_inferred = self.cells[idx]
+            .flags
+            .is_marked_mask(FlagMask::GLOBAL_INFERRED.mask());
+        if !new_value.is_inferred() {
+            self.cells[idx]
+                .flags
+                .clear_mask(FlagMask::GLOBAL_INFERRED.mask());
+        }
+        if new_value == CellValue::CLEARED {
+            if self.cells[idx].flags.mark_mask(FlagMask::IN_CLEARED.mask()) {
+                self.cleared_cells.push(idx);
+            }
+        } else if new_value == CellValue::FLAGGED
+            && self.cells[idx].flags.mark_mask(FlagMask::IN_FLAGGED.mask())
+        {
+            self.flagged_cells.push(idx);
+        }
+
         idx.update_neighbors(
             &mut self.cells,
             self.width_with_border,
@@ -599,11 +966,16 @@ impl MineField {
 
         let neighbors = self.cells[idx].neighbors;
         let mine_changed = prev_value.is_mine() != new_value.is_mine();
-        // Queue neighbor desolves if we changed our neighbors' known mine count or cleared an
-        // opened/mine cell; whenever `desolve_neighbors` holds, `mine_changed` also requires a
-        // neighbor re-solve, so both queues can share a single `neighbors.opened` pass.
-        let desolve_neighbors = !prev_value.is_unknown() && mine_changed;
-        if (prev_value.is_unknown() || new_value.is_unknown() || mine_changed)
+        // Queue neighbor desolves if we changed our neighbors' known mine count, cleared an
+        // opened/mine cell, or explicitly overwrote a globally-inferred cell; whenever
+        // `desolve_neighbors` holds (or when unknown/mine visibility changed), queue neighbors onto
+        // `solved_queue` in the same pass.
+        let desolve_neighbors = (!prev_value.is_unknown() && mine_changed)
+            || (prev_global_inferred && !new_value.is_unknown() && !new_value.is_opened());
+        if (prev_value.is_unknown()
+            || new_value.is_unknown()
+            || mine_changed
+            || (prev_global_inferred && !new_value.is_unknown()))
             && !neighbors.opened().is_empty()
         {
             let offsets = self.neighbor_offsets;
@@ -614,6 +986,73 @@ impl MineField {
                 self.solved_queue.push(&mut self.cells, n_idx);
             }
         }
+        true
+    }
+
+    fn apply_global_deduction(&mut self, idx: CellIdx, value: CellValue) {
+        if self.cells[idx].value.is_unknown() {
+            self.change_cell_value(idx, value);
+            if self.cells[idx]
+                .flags
+                .mark_mask(FlagMask::GLOBAL_INFERRED.mask())
+            {
+                self.global_inferred.push(idx);
+            }
+        }
+    }
+
+    fn clear_global_inferred(&mut self) {
+        // Reverts global-only deductions directly to `UNKNOWN` via `update_neighbors` (instead of
+        // `change_cell_value`) so untouched partitions retain their cached `stats` tallies under
+        // the exact pre-global board state; `compact_inferred_lists` prunes `cleared_cells` /
+        // `flagged_cells` and clears `IN_CLEARED` / `IN_FLAGGED` at the end of the solve pass.
+        let global = std::mem::take(&mut self.global_inferred);
+        for idx in global {
+            self.cells[idx]
+                .flags
+                .clear_mask(FlagMask::GLOBAL_INFERRED.mask());
+            let prev_value = self.cells[idx].value;
+            if prev_value.is_inferred() {
+                self.cells[idx].value = CellValue::UNKNOWN;
+                idx.update_neighbors(
+                    &mut self.cells,
+                    self.width_with_border,
+                    prev_value,
+                    CellValue::UNKNOWN,
+                );
+            }
+        }
+    }
+
+    fn compact_inferred_lists(&mut self) {
+        self.cleared_cells.retain(|&idx| {
+            let keep = self.cells[idx].value == CellValue::CLEARED;
+            if !keep {
+                self.cells[idx]
+                    .flags
+                    .clear_mask(FlagMask::IN_CLEARED.mask());
+            }
+            keep
+        });
+        self.flagged_cells.retain(|&idx| {
+            let keep = self.cells[idx].value == CellValue::FLAGGED;
+            if !keep {
+                self.cells[idx]
+                    .flags
+                    .clear_mask(FlagMask::IN_FLAGGED.mask());
+            }
+            keep
+        });
+        self.invalid_cells.retain(|&idx| {
+            let cell = self.cells[idx];
+            let keep = cell.value.is_opened() && cell.value.is_invalid(cell.neighbors);
+            if !keep {
+                self.cells[idx]
+                    .flags
+                    .clear_mask(FlagMask::IN_INVALID.mask());
+            }
+            keep
+        });
     }
 
     #[cfg(feature = "debug")]
@@ -700,7 +1139,7 @@ impl MineField {
         self.next_partition_id = new_pid;
     }
 
-    fn solve(&mut self) {
+    fn basic_solve(&mut self) {
         #[cfg(feature = "debug")]
         use crate::solver::display::{ColoredMineField, DetailMineField};
 
@@ -723,7 +1162,10 @@ impl MineField {
             DetailMineField::eprintln(self);
             ColoredMineField::eprintln(self);
         }
-        self.index_pending();
+        if self.index_pending() {
+            self.invalidate_probabilities();
+            self.clear_global_inferred();
+        }
         self.metrics.inc_indexing_duration();
 
         // process the "desolved" queue - i.e. reset all inferences attached to the provided cells
@@ -744,32 +1186,25 @@ impl MineField {
             ColoredMineField::eprintln(self);
         }
         self.process_solved();
+        self.compact_inferred_lists();
         self.metrics.inc_basic_solve_duration();
 
-        // Create final partitions
         #[cfg(feature = "debug")]
         if debug {
-            eprintln!("Post solved, Pre partition:");
-            DetailMineField::eprintln(self);
-            ColoredMineField::eprintln(self);
-        }
-        self.partition();
-        self.metrics.inc_partition_duration();
-
-        #[cfg(feature = "debug")]
-        if debug {
-            eprintln!("Post partition:");
+            eprintln!("Post solved:");
             DetailMineField::eprintln(self);
             ColoredMineField::eprintln(self);
         }
     }
 
-    fn index_pending(&mut self) {
+    fn index_pending(&mut self) -> bool {
+        let mut changed = false;
         for i in 0..self.pending.len() {
             let IndexedCellValue { idx, value } = self.pending[i];
-            self.change_cell_value(idx, value);
+            changed |= self.change_cell_value(idx, value);
         }
         self.pending.clear();
+        changed
     }
 
     fn process_desolved(&mut self) {
@@ -853,7 +1288,6 @@ impl MineField {
     }
 
     fn process_solved(&mut self) {
-        self.recent_inferred.clear();
         let offsets = self.neighbor_offsets;
         while let Some(idx) = self.solved_queue.pop_keep_mask() {
             let cell = self.cells[idx];
@@ -866,8 +1300,13 @@ impl MineField {
                     self.metrics.inc_neighbor_visits(unknown_neighbors);
                     for n_idx in idx.neighbor_iter(&offsets, unknown_neighbors) {
                         self.change_cell_value(n_idx, value);
-                        self.recent_inferred.push(n_idx);
                     }
+                }
+                let updated = self.cells[idx];
+                if updated.value.is_invalid(updated.neighbors)
+                    && self.cells[idx].flags.mark_mask(FlagMask::IN_INVALID.mask())
+                {
+                    self.invalid_cells.push(idx);
                 }
             }
             self.solved_queue.clear_mask(&mut self.cells, idx);
@@ -876,7 +1315,6 @@ impl MineField {
 
     fn partition(&mut self) {
         let start_partition_id = self.next_partition_id;
-        self.recent_invalid.clear();
         if self.pending_partition_queue.is_empty() {
             return;
         }
@@ -895,9 +1333,6 @@ impl MineField {
             self.pending_partition_queue.pop(&mut self.cells)
         {
             let is_opened = if cell.value.is_opened() {
-                if cell.value.is_invalid(cell.neighbors) {
-                    self.recent_invalid.push(idx);
-                }
                 if cell.neighbors.unknown().is_empty() {
                     if cell.partition_id != PartitionId::ZERO {
                         self.partitions.remove(&cell.partition_id);
@@ -1149,52 +1584,36 @@ impl MineField {
             solved_queue: self.solved_queue.clone(),
             pending_partition_queue: self.pending_partition_queue.clone(),
             metrics: Metrics::default(),
-            recent_inferred: self.recent_inferred.clone(),
-            recent_invalid: self.recent_invalid.clone(),
+            cleared_cells: Vec::new(),
+            flagged_cells: Vec::new(),
+            global_inferred: Vec::new(),
+            probabilities: None,
+            invalid_cells: Vec::new(),
         };
         // clear the cloned collections for the new solve
         field.partitions.clear();
         field.desolved_queue.clear();
         field.solved_queue.clear();
         field.pending_partition_queue.clear();
-        field.recent_inferred.clear();
-        field.recent_invalid.clear();
-        field.solve();
+        field.basic_solve();
         field
     }
 }
 
-/// Summary returned by [`MineField::solve_partitions_with_step_limit`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PartitionSolveSummary {
-    /// Number of partitions solved exhaustively.
-    pub solved: usize,
-    /// Number of partitions interrupted after reaching the step limit.
-    pub interrupted: usize,
-    /// Number of partitions skipped because they exceeded the 128-member solver limit.
-    pub skipped_too_large: usize,
-    /// Total search steps executed across partitions in this call.
-    pub steps_used: u64,
+struct PartitionSolveSummary {
+    #[cfg(test)]
+    solved: usize,
+    interrupted: usize,
+    skipped_too_large: usize,
+    #[cfg(test)]
+    steps_used: u64,
 }
 
 impl PartitionSolveSummary {
-    /// Returns `true` when every active partition was solved completely.
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.interrupted == 0 && self.skipped_too_large == 0
     }
-}
-
-/// Estimated mine probability for an unknown cell inside an active partition.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CellMineProbability {
-    /// Board coordinates of the unknown cell.
-    pub point: Point,
-    /// Estimated probability (`0.0..=1.0`) that the cell contains a mine.
-    pub probability: f64,
-    /// `true` when computed without approximation (exact global weighting under
-    /// [`MineField::mine_count`], or an exhaustively solved partition with a single valid mine
-    /// count); `false` when estimated via density fallback or an interrupted search.
-    pub is_exact: bool,
 }
 
 /// Errors that can occur when constructing or updating a [`MineField`].
@@ -1416,7 +1835,7 @@ mod tests {
         // (0,0) is count 1. Neighbor (1,0) is Wall. (2,0) is Unknown but not adjacent to (0,0).
         // (0,0) needs 1 mine but has 0 available unknown neighbors -> invalid!
         let field = MineField::create("1@_");
-        assert_eq!(field.recent_invalid().next(), Some(Point { x: 0, y: 0 }));
+        assert_eq!(field.invalid_cells().next(), Some(Point { x: 0, y: 0 }));
     }
 
     #[test]
@@ -1857,6 +2276,7 @@ mod tests {
             "1...1
              .....",
         );
+        field.partition();
         let c00 = field.cell_idx(Point::new(0, 0));
         let c40 = field.cell_idx(Point::new(4, 0));
         let c20 = field.cell_idx(Point::new(2, 0));
@@ -1882,6 +2302,7 @@ mod tests {
         // Reveal the middle top cell (2, 0) as Opened(2): now both components are bridged
         // into a single 10-cell partition!
         field.update("..2");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
         let merged_pid = field.cells[c20].partition_id;
         assert_ne!(merged_pid, PartitionId::ZERO);
@@ -1899,6 +2320,7 @@ mod tests {
             ".1.1.
              .....",
         );
+        field.partition();
         let c00 = field.cell_idx(Point::new(0, 0));
         let c10 = field.cell_idx(Point::new(1, 0));
         let c20 = field.cell_idx(Point::new(2, 0));
@@ -1921,10 +2343,11 @@ mod tests {
 
         // Now reveal the bridge cell (2, 0) as Opened(0).
         // `process_solved` infers (1, 1), (2, 1), and (3, 1) as InferredValue::Safe,
-        // and the post-`process_solved` partition pass splits the board into two 3-cell
+        // and the subsequent partition pass splits the board into two 3-cell
         // partitions: {(0,0), (0,1), (1,0)} and {(3,0), (4,0), (4,1)}, while (2,0)
         // and its inferred-safe neighbors get partition_id == 0.
         field.update("..0");
+        field.partition();
 
         assert_eq!(field.partitions.len(), 2);
         assert!(field.cells[c20].neighbors.unknown().is_empty());
@@ -1950,6 +2373,7 @@ mod tests {
         // 3x1 board: [(0,0) = Unknown, (1,0) = Opened(1), (2,0) = Unknown]
         // (1,0) has 2 unknown neighbors (choose(2, 1) = 2 > 1), so 1 partition of 3 cells remains.
         let mut field = MineField::create(".1.");
+        field.partition();
         let c0 = field.cell_idx(Point::new(0, 0));
         let c1 = field.cell_idx(Point::new(1, 0));
         let c2 = field.cell_idx(Point::new(2, 0));
@@ -1959,9 +2383,10 @@ mod tests {
         assert_eq!(field.cells[c0].neighbors.opened(), !!E);
         assert_eq!(field.cells[c2].neighbors.opened(), !!W);
 
-        // Flag (0, 0) as a Mine: basic_solve infers (2, 0) is Safe, and the post-basic_solve
-        // repartition pass dissolves the partition completely.
+        // Flag (0, 0) as a Mine: basic_solve infers (2, 0) is Safe, and the repartition pass
+        // dissolves the partition completely.
         field.update("*");
+        field.partition();
 
         assert!(field.partitions.is_empty());
         assert!(field.cells[c2].value.is_safe());
@@ -2122,7 +2547,7 @@ mod tests {
             field.cells[c0].value.is_invalid(field.cells[c0].neighbors),
             field.cells[c2].value.is_invalid(field.cells[c2].neighbors)
         );
-        let invalid: Vec<_> = field.recent_invalid().collect();
+        let invalid: Vec<_> = field.invalid_cells().collect();
         assert_eq!(invalid.len(), 1);
         assert_all_invariants(&field);
     }
@@ -2234,10 +2659,10 @@ mod tests {
     #[test]
     fn test_invalid_resolved_by_editing_other_cell_or_invalid_cell_itself() {
         // 3x1 strip: [(0,0)=Opened(0), (1,0)=Unknown, (2,0)=Opened(1)]
-        // One of (0,0) or (2,0) infers (1,0) first, leaving the other in `recent_invalid`.
+        // One of (0,0) or (2,0) infers (1,0) first, leaving the other in `invalid_cells`.
         let mut field = MineField::create("0.1");
         let c1 = field.cell_idx(Point::new(1, 0));
-        let invalid: Vec<_> = field.recent_invalid().collect();
+        let invalid: Vec<_> = field.invalid_cells().collect();
         // Solver is free to infer the center cell from either clue first.
         if field.cells[c1].value.is_mine() {
             assert_eq!(invalid, vec![(0, 0).into()]);
@@ -2246,16 +2671,16 @@ mod tests {
         }
 
         // Case A: Resolve the inconsistency by editing (0,0) (NOT (2,0))
-        // from Opened(0) to Opened(1). `recent_invalid` is now empty and (1,0) is Mine.
+        // from Opened(0) to Opened(1). `invalid_cells` is now empty and (1,0) is Mine.
         field.update("1");
-        assert!(field.recent_invalid().next().is_none());
+        assert!(field.invalid_cells().next().is_none());
         assert!(field.cells[c1].value.is_mine());
         assert_all_invariants(&field);
 
         // Re-introduce the inconsistency sequentially: set (0,0) back to Opened(0).
-        // One of the conflicting clues is again recorded in `recent_invalid`.
+        // One of the conflicting clues is again recorded in `invalid_cells`.
         field.update("0");
-        let invalid: Vec<_> = field.recent_invalid().collect();
+        let invalid: Vec<_> = field.invalid_cells().collect();
         if field.cells[c1].value.is_mine() {
             assert_eq!(invalid, vec![(0, 0).into()]);
         } else {
@@ -2265,7 +2690,7 @@ mod tests {
 
         // Case B: Resolve the inconsistency by editing (2,0) itself from Opened(1) to Opened(0).
         field.update("..0");
-        assert!(field.recent_invalid().next().is_none());
+        assert!(field.invalid_cells().next().is_none());
         assert!(field.cells[c1].value.is_safe());
         assert_all_invariants(&field);
     }
@@ -2286,24 +2711,26 @@ mod tests {
             field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
             field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
         );
-        assert_eq!(field.recent_invalid().count(), 1);
+        assert_eq!(field.invalid_cells().count(), 1);
 
         // Step 2: Reveal (0,0) = Opened(0) on the left side.
-        // Its Opened(0) conflicts with (2,0)=Opened(1), so the left solve pass produces an invalid
-        // cell while the untouched right side keeps its contradiction.
+        // Its Opened(0) conflicts with (2,0)=Opened(1), so `invalid_cells` now tracks both the
+        // new left-side invalid clue and the untouched right-side contradiction.
         field.update("0");
-        assert_eq!(field.recent_invalid().count(), 1);
+        assert_eq!(field.invalid_cells().count(), 2);
         assert_ne!(
             field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
             field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
         );
 
         // Step 3: Resolve ONLY the left side by setting (0,0) = Opened(1) and (1,0) = Mine.
-        // Because `recent_invalid` only tracks the latest solve pass (which touched only the left
-        // side), `recent_invalid` is empty while the untouched right side's contradiction remains
-        // intact.
+        // Because `invalid_cells` is persistent across updates, resolving the left side drops the
+        // left clue from `invalid_cells` while continuing to report the untouched right-side
+        // contradiction.
         field.update("1*");
-        assert!(field.recent_invalid().next().is_none());
+        let invalid: Vec<_> = field.invalid_cells().collect();
+        assert_eq!(invalid.len(), 1);
+        assert!(invalid[0].x == 4 || invalid[0].x == 6);
         assert_ne!(
             field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
             field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
@@ -2321,10 +2748,11 @@ mod tests {
         //   {(0,0), (0,1)}!
         // - (3,0)=Opened(3) now has 2 inferred mines at (2,1) and (3,1), leaving 1 mine among
         //   {(4,0), (4,1)}!
-        let field = MineField::create(
+        let mut field = MineField::create(
             ".333.
              .....",
         );
+        field.partition();
 
         // (1,1), (2,1), (3,1) are inferred as Mine and removed from partitions (partition_id == 0).
         // (2,0) has no remaining unknown neighbors and gets partition_id == 0.
@@ -2383,8 +2811,10 @@ mod tests {
             "1...1
              .....",
         );
+        field.partition();
         assert_all_invariants(&field);
         field.update("..2");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_all_invariants(&field);
         // pending/desolved queues are fully drained after a solve pass
@@ -2398,10 +2828,12 @@ mod tests {
     fn test_partition_split_leaves_no_stale_partition_ids() {
         // Initially one partition {0..=4} bridged through cell 2.
         let mut field = MineField::create(".1.1.");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         // Reverting cell 1 to Unknown leaves only {2, 3, 4} connected.
         field.update("._");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
         let c1 = field.cell_idx(Point::new(1, 0));
         assert_eq!(field.cells[c1].partition_id, PartitionId::ZERO);
@@ -2411,9 +2843,11 @@ mod tests {
     #[test]
     fn test_partition_dissolution_leaves_no_stale_partition_ids() {
         let mut field = MineField::create(".1.");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         field.update("._");
+        field.partition();
         assert!(field.partitions.is_empty());
         for cell in field.cells.iter() {
             assert_eq!(cell.partition_id, PartitionId::ZERO);
@@ -2441,7 +2875,7 @@ mod tests {
             "2.13
              2.1.",
         );
-        assert!(field.recent_invalid().next().is_some());
+        assert!(field.invalid_cells().next().is_some());
         assert_all_invariants(&field);
     }
 
@@ -2501,6 +2935,7 @@ mod tests {
     #[test]
     fn test_queue_draining_and_solved_queue_flag_lifecycle() {
         let mut field = MineField::create("1.1\n...\n1.1");
+        field.partition();
         assert!(field.pending.is_empty());
         assert!(field.desolved_queue.is_empty());
         assert!(field.solved_queue.is_empty());
@@ -2537,6 +2972,7 @@ mod tests {
     fn test_process_desolved_multiple_partitions_avoids_redundant_walks() {
         // Two independent partitions: left (0,0) and right (4,0)
         let mut field = MineField::create("1...1\n.....");
+        field.partition();
         assert_eq!(field.partitions.len(), 2);
         let pid_before = field.next_partition_id;
 
@@ -2555,6 +2991,7 @@ mod tests {
         // and cell #2 into `solved_queue`; resetting the second leaves a non-opened cell in
         // `solved_queue`.
         field.update(".__");
+        field.partition();
         assert!(field.partitions.is_empty());
         for cell in field.cells() {
             assert_eq!(cell.cell.value, UserCellValue::Unknown);
@@ -2564,6 +3001,7 @@ mod tests {
 
         let mut field = MineField::create(".111.\n.....");
         field.update(".__");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_eq!(
             field.cell(Point { x: 1, y: 0 }).value,
@@ -2681,20 +3119,32 @@ mod tests {
     }
 
     #[test]
-    fn test_recent_inferred_and_cells_public_iterators() {
+    fn test_cleared_and_flagged_lists_and_cells_public_iterators() {
         let mut field = MineField::create("1...");
-        let recent_1: Vec<_> = field.recent_inferred().collect();
-        assert_eq!(recent_1, vec![Point::new(1, 0)]);
+        let flagged_1: Vec<_> = field.flagged_cells().collect();
+        assert_eq!(flagged_1, vec![Point::new(1, 0)]);
+        assert!(field.cleared_cells().next().is_none());
 
-        // Confirming the inferred mine directly keeps inferences unchanged and clears
-        // recent_inferred
+        // Confirming the inferred mine directly updates `flagged_cells` to no longer include it.
         field.update(".*..");
-        assert!(field.recent_inferred().next().is_none());
+        assert!(field.flagged_cells().next().is_none());
 
-        // Revealing (2, 0)=1 uses confirmed mine at (1, 0) and newly infers (3, 0) as Safe
+        // Revealing (2, 0)=1 uses confirmed mine at (1, 0) and newly infers (3, 0) as CLEARED.
         field.update("..1.");
-        let recent_3: Vec<_> = field.recent_inferred().collect();
-        assert_eq!(recent_3, vec![Point::new(3, 0)]);
+        let cleared_3: Vec<_> = field.cleared_cells().collect();
+        assert_eq!(cleared_3, vec![Point::new(3, 0)]);
+
+        // Unrelated updates preserve previously discovered `flagged_cells` across basic solves.
+        let mut field2 = MineField::create("1..@...");
+        assert_eq!(
+            field2.flagged_cells().collect::<Vec<_>>(),
+            vec![(1, 0).into()]
+        );
+        field2.update("......0");
+        assert_eq!(
+            field2.flagged_cells().collect::<Vec<_>>(),
+            vec![(1, 0).into()]
+        );
 
         let all_cells: Vec<_> = field.cells().collect();
         assert_eq!(all_cells.len(), 4);
@@ -2718,7 +3168,7 @@ mod tests {
         // Because (3,0)=1 now has 1 unknown neighbor (4,0) and 0 mines, (4,0) is inferred as Mine.
         change_cell_value(&mut field, c1, CellValue::MINE);
         change_cell_value(&mut field, c3, CellValue::for_mine_count(1));
-        field.solve();
+        field.basic_solve();
         assert_eq!(field.cell(Point::new(4, 0)).inferred, InferredValue::Mine);
     }
 
@@ -2730,10 +3180,12 @@ mod tests {
              .....",
         );
         field.update("..2");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         // Replacing the bridge (2,0) with an interior wall splits into two 4-cell partitions
         field.update("..@");
+        field.partition();
         assert_eq!(field.partitions.len(), 2);
         let c00 = field.cell_idx(Point::new(0, 0));
         let c40 = field.cell_idx(Point::new(4, 0));
@@ -2741,6 +3193,7 @@ mod tests {
 
         // Restoring (2,0) as Opened(2) bridges the two partitions back into one
         field.update("..2");
+        field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_eq!(field.cells[c00].partition_id, field.cells[c40].partition_id);
         assert_all_invariants(&field);
@@ -2810,6 +3263,7 @@ mod tests {
     fn test_singleton_partition_cleanup_resets_nonzero_partition_id() {
         // (0,0)=1 and (1,0)=1 share 2 unknown cells {(0,1), (1,1)} in a 4-cell partition
         let mut field = MineField::create("11.\n...");
+        field.partition();
         let c10 = field.cell_idx(Point::new(1, 0));
         let pid = field.cells[c10].partition_id;
         assert_ne!(pid, PartitionId::ZERO);
@@ -2817,13 +3271,14 @@ mod tests {
         // Reveal (2,0)=0 -> infers (1,1) Safe. Now (1,0)=1 has only 1 unknown neighbor (0,1),
         // which infers (0,1) Mine, dissolving the entire partition and resetting partition_ids.
         field.update("..0");
+        field.partition();
         assert!(field.partitions.is_empty());
         assert_eq!(field.cells[c10].partition_id, PartitionId::ZERO);
         assert_all_invariants(&field);
     }
 
     #[test]
-    fn test_solve_partitions_with_step_limit_interrupts_runaway_and_estimates_probabilities() {
+    fn test_solve_with_step_limit_interrupts_runaway_and_estimates_probabilities() {
         // Degenerate lattice of '4' clues surrounded by unknowns has huge branching with little
         // pruning; also include a small tractable 1-2-1 partition separated by a wall column.
         let mut field = MineField::create(
@@ -2834,7 +3289,7 @@ mod tests {
              .......@@@@",
         );
 
-        let summary = field.solve_partitions_with_step_limit(500);
+        let summary = field.solve_with_step_limit_summary(500);
         assert!(!summary.is_complete());
         // The small 1-2-1 partition runs first and finishes completely, forcing its safe/mine
         // cells.
@@ -2843,63 +3298,66 @@ mod tests {
         assert_eq!(summary.skipped_too_large, 0);
         assert_eq!(summary.steps_used, 500);
 
-        // Forced cells from the solved 1-2-1 partition were inferred; the interrupted 4-4-4
-        // partition emitted NO forced inferences even if some cells happened to stay 0 or 1 across
-        // sampled leaves.
-        let inferred: Vec<_> = field.recent_inferred().collect();
+        // Forced cells from the solved 1-2-1 partition were marked CLEARED / FLAGGED; the
+        // interrupted 4-4-4 partition emitted NO forced inferences even if some cells happened to
+        // stay 0 or 1 across sampled leaves.
+        let inferred: Vec<_> = field.cleared_cells().chain(field.flagged_cells()).collect();
         assert_eq!(inferred.len(), 3);
         for pt in inferred {
             assert!(pt.x >= 8 && pt.y == 0);
         }
 
         // Partial tallies from the interrupted 4-4-4 partition still produce bounded best-guess
-        // probabilities marked `is_exact = false`.
-        let probs = field.partition_mine_probabilities();
-        assert!(!probs.is_empty());
-        assert!(
-            probs
-                .iter()
-                .all(|p| !p.is_exact && (0.0..=1.0).contains(&p.probability))
-        );
-        assert!(probs.iter().all(|p| p.point.x < 7));
+        // probabilities marked `Estimated`.
+        let frontier: Vec<_> = field.frontier_cells().collect();
+        assert!(!frontier.is_empty());
+        assert!(frontier.iter().all(|f| {
+            matches!(f.probability, CellProbability::Estimated(p) if (0.0..=1.0).contains(&p))
+                && f.point.x < 7
+        }));
     }
 
     #[test]
-    fn test_solve_partitions_with_step_limit_completes_when_re_run_with_unlimited_budget() {
+    fn test_solve_with_step_limit_completes_when_re_run_with_unlimited_budget() {
         let mut field = MineField::create(
             "1.1
              ...
              1.1",
         );
         // Step limit of 1 interrupts before finishing, leaving no forced cells
-        let interrupted = field.solve_partitions_with_step_limit(1);
+        let interrupted = field.solve_with_step_limit_summary(1);
         assert_eq!(interrupted.solved, 0);
         assert_eq!(interrupted.interrupted, 1);
-        assert!(field.recent_inferred().next().is_none());
+        assert!(field.cleared_cells().next().is_none());
+        assert!(field.flagged_cells().next().is_none());
 
         // Re-running with a full budget overwrites the incomplete cache and finishes cleanly.
-        let completed = field.solve_partitions_with_step_limit(u64::MAX);
-        assert!(completed.is_complete());
-        assert_eq!(completed.solved, 1);
-        assert_eq!(completed.interrupted, 0);
+        assert!(field.solve());
     }
 
     #[test]
-    fn test_solve_partitions_with_step_limit_skips_oversized_partitions() {
+    fn test_solve_with_step_limit_skips_oversized_partitions() {
         let width = 130usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
 
-        let summary = field.solve_partitions_with_step_limit(10_000);
+        let summary = field.solve_with_step_limit_summary(10_000);
         assert!(!summary.is_complete());
         assert_eq!(summary.solved, 0);
         assert_eq!(summary.interrupted, 0);
         assert_eq!(summary.skipped_too_large, 1);
         assert_eq!(summary.steps_used, 0);
+
+        // Unsolved oversized frontier cells fall back to Estimated density so all cells have
+        // probabilities after solve().
+        assert!(matches!(
+            field.cell_probability(Point::new(0, 1)),
+            CellProbability::Estimated(p) if (p - 0.20).abs() < 1e-12
+        ));
     }
 
     #[test]
-    fn test_excess_mines_marks_recent_invalid_and_recovers() {
+    fn test_excess_mines_marks_invalid_cells_and_recovers() {
         // Opened(1) at (1,0) already touches two Mines -> remaining_mines == -1
         let mut field = MineField::create("*1*");
         let c1 = field.cell_idx(Point::new(1, 0));
@@ -2910,13 +3368,13 @@ mod tests {
             -1
         );
         assert_eq!(
-            field.recent_invalid().collect::<Vec<_>>(),
+            field.invalid_cells().collect::<Vec<_>>(),
             vec![Point { x: 1, y: 0 }]
         );
 
         // Removing one mine brings (1,0) back to valid and satisfies it cleanly
         field.update("_");
-        assert!(field.recent_invalid().next().is_none());
+        assert!(field.invalid_cells().next().is_none());
         assert_eq!(
             field.cells[c1]
                 .value
@@ -2935,93 +3393,243 @@ mod tests {
                 value: cell.value.into(),
             });
         }
-        field.solve();
+        field.basic_solve();
         field
     }
 
-    fn prob_at(probs: &[CellMineProbability], x: u32, y: u32) -> CellMineProbability {
-        *probs
-            .iter()
-            .find(|p| p.point == Point::new(x, y))
-            .unwrap_or_else(|| panic!("missing probability for ({x}, {y})"))
+    #[test]
+    fn test_deferred_partitioning_and_probability_lifecycle() {
+        // 1-2-1 is brute-force solvable (not basic-solvable), `.1.` stays 50/50, and `*` / `.`
+        // at the far right are separated by walls.
+        let mut field = MineField::create(
+            "121@.1.@.*.
+             ...@@@@@@@@",
+        );
+        // After basic solve only: no partitions built, brute-force unknown stays Unknown, and
+        // non-UNKNOWN cells already report Exact(0.0)/Exact(1.0) while UNKNOWNs report
+        // NotCalculated.
+        assert!(field.partitions.is_empty());
+        assert_eq!(field.cell(Point::new(0, 1)).value, UserCellValue::Unknown);
+        assert_eq!(field.cell(Point::new(0, 1)).inferred, InferredValue::None);
+        assert_eq!(
+            field.cell_probability(Point::new(0, 1)),
+            CellProbability::NotCalculated
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(4, 0)),
+            CellProbability::NotCalculated
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(10, 0)),
+            CellProbability::NotCalculated
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(0, 0)),
+            CellProbability::Exact(0.0)
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(9, 0)),
+            CellProbability::Exact(1.0)
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(3, 0)),
+            CellProbability::Exact(0.0)
+        );
+
+        // Frontier cells are identifiable before solve() with NotCalculated probability.
+        let pre_frontier: Vec<_> = field.frontier_cells().collect();
+        assert!(
+            pre_frontier
+                .iter()
+                .all(|f| f.probability == CellProbability::NotCalculated)
+        );
+        assert_eq!(pre_frontier.len(), 5);
+
+        // Explicit solve() builds partitions, marks CLEARED/FLAGGED, and populates probabilities.
+        assert!(field.solve());
+        assert!(!field.partitions.is_empty());
+        assert_eq!(
+            field.cleared_cells().collect::<Vec<_>>(),
+            vec![Point::new(1, 1)]
+        );
+        assert_eq!(
+            field.flagged_cells().collect::<Vec<_>>(),
+            vec![Point::new(0, 1), Point::new(2, 1)]
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(0, 1)),
+            CellProbability::Exact(1.0)
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(1, 1)),
+            CellProbability::Exact(0.0)
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(2, 1)),
+            CellProbability::Exact(1.0)
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(4, 0)),
+            CellProbability::Exact(0.5)
+        );
+        // Exterior unknown (10,0) also has a probability after solve() (`Estimated(0.20)`).
+        assert_eq!(
+            field.cell_probability(Point::new(10, 0)),
+            CellProbability::Estimated(0.20)
+        );
+
+        // A no-op update preserves calculated probabilities; a real change invalidates them.
+        field.update("1");
+        assert!(field.cell_probability(Point::new(4, 0)).is_calculated());
+        field.update("........0");
+        assert_eq!(
+            field.cell_probability(Point::new(4, 0)),
+            CellProbability::NotCalculated
+        );
+        assert_eq!(
+            field.cell_probability(Point::new(10, 0)),
+            CellProbability::NotCalculated
+        );
+    }
+
+    #[test]
+    fn test_frontier_cells_ordered_by_lowest_probability() {
+        // `.1.1.` has center (2,0) prob 0.8 and ends (0,0),(4,0) prob 0.2 under default 20%
+        // density.
+        let mut field = MineField::create(".1.1.");
+        field.solve();
+
+        let frontier: Vec<_> = field.frontier_cells().collect();
+        let pts: Vec<Point> = frontier.iter().map(|f| f.point).collect();
+        assert_eq!(
+            pts,
+            vec![Point::new(0, 0), Point::new(4, 0), Point::new(2, 0)]
+        );
+        assert!(
+            matches!(frontier[0].probability, CellProbability::Estimated(p) if (p - 0.2).abs() < 1e-12)
+        );
+        assert!(
+            matches!(frontier[2].probability, CellProbability::Estimated(p) if (p - 0.8).abs() < 1e-12)
+        );
     }
 
     #[test]
     fn test_partition_mine_probabilities_density_fallback() {
         // Partition solutions: (m=1: center=1) and (m=2: ends=1).
         let mut field = MineField::create(".1.1.");
-        field.solve_partitions();
+        field.solve();
 
         // Default density p=0.20 weights m=2 relative to m=1 by p/(1-p) = 0.25 => 4/5 vs 1/5.
-        let default_probs = field.partition_mine_probabilities();
-        assert_eq!(default_probs.len(), 3);
-        assert!((prob_at(&default_probs, 2, 0).probability - 0.8).abs() < 1e-12);
-        assert!((prob_at(&default_probs, 0, 0).probability - 0.2).abs() < 1e-12);
-        assert!((prob_at(&default_probs, 4, 0).probability - 0.2).abs() < 1e-12);
-        assert!(default_probs.iter().all(|p| !p.is_exact));
-
-        let half_probs = field.partition_mine_probabilities_with_density(0.5);
-        assert!((prob_at(&half_probs, 2, 0).probability - 0.5).abs() < 1e-12);
-        assert!((prob_at(&half_probs, 0, 0).probability - 0.5).abs() < 1e-12);
-
-        let zero_probs = field.partition_mine_probabilities_with_density(0.0);
-        assert!((prob_at(&zero_probs, 2, 0).probability - 1.0).abs() < 1e-12);
-        assert!((prob_at(&zero_probs, 0, 0).probability - 0.0).abs() < 1e-12);
-
-        let one_probs = field.partition_mine_probabilities_with_density(1.0);
-        assert!((prob_at(&one_probs, 2, 0).probability - 0.0).abs() < 1e-12);
-        assert!((prob_at(&one_probs, 0, 0).probability - 1.0).abs() < 1e-12);
-
-        // Single mine-count partition doesn't depend on density, so `is_exact` stays true.
-        let mut exact_single = MineField::create(".1.");
-        exact_single.solve_partitions();
-        let exact_probs = exact_single.partition_mine_probabilities();
-        assert_eq!(exact_probs.len(), 2);
+        assert_eq!(
+            field.cell_probability(Point::new(2, 0)),
+            CellProbability::Estimated(0.8)
+        );
         assert!(
-            exact_probs
-                .iter()
-                .all(|p| p.is_exact && (p.probability - 0.5).abs() < 1e-12)
+            matches!(field.cell_probability(Point::new(0, 0)), CellProbability::Estimated(p) if (p - 0.2).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(4, 0)), CellProbability::Estimated(p) if (p - 0.2).abs() < 1e-12)
+        );
+
+        field.solve_with_step_limit_and_density(u64::MAX, 0.5);
+        assert!(
+            matches!(field.cell_probability(Point::new(2, 0)), CellProbability::Estimated(p) if (p - 0.5).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(0, 0)), CellProbability::Estimated(p) if (p - 0.5).abs() < 1e-12)
+        );
+
+        field.solve_with_step_limit_and_density(u64::MAX, 0.0);
+        assert!(
+            matches!(field.cell_probability(Point::new(2, 0)), CellProbability::Estimated(p) if (p - 1.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(0, 0)), CellProbability::Estimated(p) if p.abs() < 1e-12)
+        );
+
+        field.solve_with_step_limit_and_density(u64::MAX, 1.0);
+        assert!(
+            matches!(field.cell_probability(Point::new(2, 0)), CellProbability::Estimated(p) if p.abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(0, 0)), CellProbability::Estimated(p) if (p - 1.0).abs() < 1e-12)
+        );
+
+        // Single mine-count partition doesn't depend on density, so probabilities are Exact.
+        let mut exact_single = MineField::create(".1.");
+        exact_single.solve();
+        assert_eq!(
+            exact_single.cell_probability(Point::new(0, 0)),
+            CellProbability::Exact(0.5)
+        );
+        assert_eq!(
+            exact_single.cell_probability(Point::new(2, 0)),
+            CellProbability::Exact(0.5)
         );
     }
 
     #[test]
     fn test_partition_mine_probabilities_exact_global_dp_single_and_multi_partition() {
         let mut field_m1 = create_with_mine_count(".1.1.", 1);
-        field_m1.solve_partitions();
-        let probs_m1 = field_m1.partition_mine_probabilities();
-        assert!((prob_at(&probs_m1, 2, 0).probability - 1.0).abs() < 1e-12);
-        assert!((prob_at(&probs_m1, 0, 0).probability - 0.0).abs() < 1e-12);
-        assert!((prob_at(&probs_m1, 4, 0).probability - 0.0).abs() < 1e-12);
-        assert!(probs_m1.iter().all(|p| p.is_exact));
+        field_m1.solve();
+        assert!(
+            matches!(field_m1.cell_probability(Point::new(2, 0)), CellProbability::Exact(p) if (p - 1.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field_m1.cell_probability(Point::new(0, 0)), CellProbability::Exact(p) if p.abs() < 1e-12)
+        );
+        assert!(
+            matches!(field_m1.cell_probability(Point::new(4, 0)), CellProbability::Exact(p) if p.abs() < 1e-12)
+        );
 
         let mut field_m2 = create_with_mine_count(".1.1.", 2);
-        field_m2.solve_partitions();
-        let probs_m2 = field_m2.partition_mine_probabilities();
-        assert!((prob_at(&probs_m2, 2, 0).probability - 0.0).abs() < 1e-12);
-        assert!((prob_at(&probs_m2, 0, 0).probability - 1.0).abs() < 1e-12);
-        assert!((prob_at(&probs_m2, 4, 0).probability - 1.0).abs() < 1e-12);
-        assert!(probs_m2.iter().all(|p| p.is_exact));
+        field_m2.solve();
+        assert!(
+            matches!(field_m2.cell_probability(Point::new(2, 0)), CellProbability::Exact(p) if p.abs() < 1e-12)
+        );
+        assert!(
+            matches!(field_m2.cell_probability(Point::new(0, 0)), CellProbability::Exact(p) if (p - 1.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field_m2.cell_probability(Point::new(4, 0)), CellProbability::Exact(p) if (p - 1.0).abs() < 1e-12)
+        );
 
         // Two `.1.1.` partitions separated by walls plus 10 isolated exterior unknowns:
         // Total mines = 3 allows:
         //   (1, 1, ext=1): C(10, 1) = 10 ways
         //   (1, 2, ext=0): C(10, 0) = 1 way
         //   (2, 1, ext=0): C(10, 0) = 1 way
-        // So each partition gets m=1 with prob 11/12 and m=2 with prob 1/12.
+        // Each partition gets m=1 with prob 11/12, m=2 with prob 1/12, and each exterior cell gets
+        // (10/12)/10 = 1/12.
         let mut multi = create_with_mine_count(
             ".1.1.@.1.1.@
              @@@@@@@@@@@@
              ..........@@",
             3,
         );
-        multi.solve_partitions();
-        let probs_multi = multi.partition_mine_probabilities();
-        assert_eq!(probs_multi.len(), 6);
-        assert!((prob_at(&probs_multi, 2, 0).probability - 11.0 / 12.0).abs() < 1e-12);
-        assert!((prob_at(&probs_multi, 0, 0).probability - 1.0 / 12.0).abs() < 1e-12);
-        assert!((prob_at(&probs_multi, 8, 0).probability - 11.0 / 12.0).abs() < 1e-12);
-        assert!((prob_at(&probs_multi, 6, 0).probability - 1.0 / 12.0).abs() < 1e-12);
-        assert!(probs_multi.iter().all(|p| p.is_exact));
+        multi.solve();
+        assert!(
+            matches!(multi.cell_probability(Point::new(2, 0)), CellProbability::Exact(p) if (p - 11.0 / 12.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(multi.cell_probability(Point::new(0, 0)), CellProbability::Exact(p) if (p - 1.0 / 12.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(multi.cell_probability(Point::new(8, 0)), CellProbability::Exact(p) if (p - 11.0 / 12.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(multi.cell_probability(Point::new(6, 0)), CellProbability::Exact(p) if (p - 1.0 / 12.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(multi.cell_probability(Point::new(0, 2)), CellProbability::Exact(p) if (p - 1.0 / 12.0).abs() < 1e-12)
+        );
+
+        // Total expected mines across all cells on the board must equal `mine_count`.
+        let sum: f64 = multi
+            .cells()
+            .map(|c| multi.cell_probability(c.cell.point).value().unwrap())
+            .sum();
+        assert!((sum - 3.0).abs() < 1e-12);
     }
 
     #[test]
@@ -3033,18 +3641,21 @@ mod tests {
              ...@@@@@@",
             3,
         );
-        field.solve_partitions();
-        let probs = field.partition_mine_probabilities();
-        assert_eq!(probs.len(), 3);
-        assert!((prob_at(&probs, 6, 0).probability - 1.0).abs() < 1e-12);
-        assert!((prob_at(&probs, 4, 0).probability - 0.0).abs() < 1e-12);
-        assert!((prob_at(&probs, 8, 0).probability - 0.0).abs() < 1e-12);
-        assert!(probs.iter().all(|p| p.is_exact));
+        field.solve();
+        assert!(
+            matches!(field.cell_probability(Point::new(6, 0)), CellProbability::Exact(p) if (p - 1.0).abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(4, 0)), CellProbability::Exact(p) if p.abs() < 1e-12)
+        );
+        assert!(
+            matches!(field.cell_probability(Point::new(8, 0)), CellProbability::Exact(p) if p.abs() < 1e-12)
+        );
     }
 
     #[test]
     fn test_partition_mine_probabilities_large_board_no_overflow() {
-        // 100x100 with 1806 mines produces huge C(U_out, R - s) combinatorics; verify log-space DP
+        // 100x100 with 1806 mines produces huge C(U_out, R - s) combinatorics; verify log2 DP
         // stays finite and matches expected ~18% remaining density weighting.
         let mut field = MineField::with_mine_count(100, 100, 1806).unwrap();
         field
@@ -3079,16 +3690,13 @@ mod tests {
                 },
             ])
             .unwrap();
-        field.solve_partitions();
+        field.solve();
 
-        let probs = field.partition_mine_probabilities();
-        assert_eq!(probs.len(), 3);
-        for p in &probs {
-            assert!(p.is_exact);
-            assert!(p.probability.is_finite() && (0.0..=1.0).contains(&p.probability));
-        }
-        // With ~18% density outside, m=1 dominates m=2 so center cell (2,0) > ends.
-        assert!(prob_at(&probs, 2, 0).probability > 0.75);
+        let p20 = field.cell_probability(Point::new(2, 0));
+        let p_ext = field.cell_probability(Point::new(50, 50));
+        assert!(p20.is_exact() && p_ext.is_exact());
+        assert!(p20.value().unwrap() > 0.75);
+        assert!(p_ext.value().unwrap() > 0.15 && p_ext.value().unwrap() < 0.25);
     }
 
     #[test]
@@ -3101,28 +3709,274 @@ mod tests {
                     .4.4.4.@@@@@@
                     .......@@@@@@";
         let mut low_density = create_with_mine_count(spec, 8);
-        let summary_low = low_density.solve_partitions_with_step_limit(500);
+        let summary_low = low_density.solve_with_step_limit_summary(500);
         assert_eq!(summary_low.solved, 1);
         assert_eq!(summary_low.interrupted, 1);
-        let probs_low = low_density.partition_mine_probabilities();
 
         let mut high_density = create_with_mine_count(spec, 28);
-        let summary_high = high_density.solve_partitions_with_step_limit(500);
+        let summary_high = high_density.solve_with_step_limit_summary(500);
         assert_eq!(summary_high.solved, 1);
         assert_eq!(summary_high.interrupted, 1);
-        let probs_high = high_density.partition_mine_probabilities();
 
-        assert!(
-            probs_low
-                .iter()
-                .all(|p| !p.is_exact && p.probability.is_finite())
-        );
-        assert!(
-            probs_high
-                .iter()
-                .all(|p| !p.is_exact && p.probability.is_finite())
-        );
+        let p_low = low_density.cell_probability(Point::new(10, 1));
+        let p_high = high_density.cell_probability(Point::new(10, 1));
+        assert!(!p_low.is_exact() && !p_high.is_exact());
         // Higher remaining density shifts weight toward m=2 (ends=1, center=0) on `.1.1.`.
-        assert!(prob_at(&probs_low, 10, 1).probability > prob_at(&probs_high, 10, 1).probability);
+        assert!(p_low.value().unwrap() > p_high.value().unwrap());
+    }
+
+    #[test]
+    fn test_global_mine_count_corner_solve() {
+        // 3x3 corner with 1 known mine at (2,2), 1 exterior unknown at (0,0), and 3 frontier
+        // unknowns {(1,0), (0,1), (1,1)}:
+        // - remaining=1 (total=2): unique solution (1,1)=Mine, (0,0)=(1,0)=(0,1)=Safe
+        // - remaining=2 (total=3): 2 solutions, all 4 cells at 0.5
+        // - remaining=3 (total=4): unique solution (1,1)=Safe, (0,0)=(1,0)=(0,1)=Mine
+        let spec = "..1
+                    ..2
+                    12*";
+
+        let mut f_rem1 = create_with_mine_count(spec, 2);
+        assert!(f_rem1.solve());
+        assert_eq!(f_rem1.cell((1, 1).into()).inferred, InferredValue::Mine);
+        for pt in [(0, 0), (1, 0), (0, 1)] {
+            assert_eq!(f_rem1.cell(pt.into()).inferred, InferredValue::Safe);
+            assert_eq!(
+                f_rem1.cell_probability(pt.into()),
+                CellProbability::Exact(0.0)
+            );
+        }
+        assert_eq!(
+            f_rem1.cell_probability((1, 1).into()),
+            CellProbability::Exact(1.0)
+        );
+        assert_eq!(
+            f_rem1.flagged_cells().collect::<Vec<_>>(),
+            vec![Point::new(1, 1)]
+        );
+        let mut cleared = f_rem1.cleared_cells().collect::<Vec<_>>();
+        cleared.sort();
+        assert_eq!(
+            cleared,
+            vec![Point::new(0, 0), Point::new(0, 1), Point::new(1, 0)]
+        );
+        assert!(f_rem1.frontier_cells().next().is_none());
+
+        let mut f_rem2 = create_with_mine_count(spec, 3);
+        assert!(f_rem2.solve());
+        assert!(f_rem2.cleared_cells().next().is_none());
+        assert!(f_rem2.flagged_cells().next().is_none());
+        for pt in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(f_rem2.cell(pt.into()).value, UserCellValue::Unknown);
+            assert_eq!(f_rem2.cell(pt.into()).inferred, InferredValue::None);
+            assert_eq!(
+                f_rem2.cell_probability(pt.into()),
+                CellProbability::Exact(0.5)
+            );
+        }
+
+        let mut f_rem3 = create_with_mine_count(spec, 4);
+        assert!(f_rem3.solve());
+        assert_eq!(f_rem3.cell((1, 1).into()).inferred, InferredValue::Safe);
+        assert_eq!(
+            f_rem3.cell_probability((1, 1).into()),
+            CellProbability::Exact(0.0)
+        );
+        for pt in [(0, 0), (1, 0), (0, 1)] {
+            assert_eq!(f_rem3.cell(pt.into()).inferred, InferredValue::Mine);
+            assert_eq!(
+                f_rem3.cell_probability(pt.into()),
+                CellProbability::Exact(1.0)
+            );
+        }
+        assert_eq!(
+            f_rem3.cleared_cells().collect::<Vec<_>>(),
+            vec![Point::new(1, 1)]
+        );
+        let mut flagged = f_rem3.flagged_cells().collect::<Vec<_>>();
+        flagged.sort();
+        assert_eq!(
+            flagged,
+            vec![Point::new(0, 0), Point::new(0, 1), Point::new(1, 0)]
+        );
+        assert!(f_rem3.frontier_cells().next().is_none());
+    }
+
+    #[test]
+    fn test_global_mine_count_invalidation_on_update_and_re_solve() {
+        let mut field = create_with_mine_count("..1\n..2\n12*", 2);
+        assert!(field.solve());
+        // Calling solve() again stays idempotent.
+        assert!(field.solve());
+        assert_eq!(
+            field.flagged_cells().collect::<Vec<_>>(),
+            vec![Point::new(1, 1)]
+        );
+
+        // Reverting (2,0) back to Unknown breaks the prior mine=2 global deduction and clears
+        // stale global-only inferences (including exterior (0,0)).
+        field
+            .set_cell(UserCell {
+                point: Point::new(2, 0),
+                value: UserCellValue::Unknown,
+            })
+            .unwrap();
+        assert_eq!(field.cell((0, 0).into()).inferred, InferredValue::None);
+        assert_eq!(
+            field.cell_probability((0, 0).into()),
+            CellProbability::NotCalculated
+        );
+        assert_all_invariants(&field);
+
+        // Zero remaining mines on a board with no partitions clears all exterior unknowns.
+        let mut empty = create_with_mine_count("*.\n..", 1);
+        assert!(empty.solve());
+        assert_eq!(empty.cleared_cells().count(), 3);
+        for pt in [(1, 0), (0, 1), (1, 1)] {
+            assert_eq!(empty.cell(pt.into()).inferred, InferredValue::Safe);
+            assert_eq!(
+                empty.cell_probability(pt.into()),
+                CellProbability::Exact(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn test_solve_until_cleared_solves_smallest_first_without_probabilities() {
+        // Three disconnected components separated by walls:
+        // - Small (x=0..1, 3 cells): `1.` (ambiguous -> yields 0 CLEARED cells)
+        // - Medium (x=3..5, 6 cells): 1-2-1 (`121 / ...` -> yields CLEARED at (4,1))
+        // - Large (x=7..11, 10 cells): 1-1-2-1-1 (`11211 / .....` -> stays unsolved!)
+        let mut field = MineField::create(
+            "1.@121@11211
+             ..@...@.....",
+        );
+
+        assert!(field.solve_until_cleared());
+        assert_eq!(
+            field.cleared_cells().collect::<Vec<_>>(),
+            vec![(4, 1).into()]
+        );
+        assert_eq!(
+            field.flagged_cells().collect::<Vec<_>>(),
+            vec![(3, 1).into(), (5, 1).into()]
+        );
+
+        // Largest partition was not solved yet; small and medium were solved.
+        let largest_pid = field.cells[field.cell_idx((7, 0).into())].partition_id;
+        assert_ne!(largest_pid, PartitionId::ZERO);
+        assert!(field.partitions[&largest_pid].stats().is_none());
+
+        let small_pid = field.cells[field.cell_idx((0, 0).into())].partition_id;
+        assert!(field.partitions[&small_pid].stats().is_some());
+
+        // Probabilities are not calculated until full solve().
+        assert_eq!(
+            field.cell_probability((1, 0).into()),
+            CellProbability::NotCalculated
+        );
+        assert!(
+            field
+                .frontier_cells()
+                .all(|f| f.probability == CellProbability::NotCalculated)
+        );
+
+        // Accessing probabilities requires solve(), which completes the skipped large partition.
+        assert!(field.solve());
+        assert!(field.partitions[&largest_pid].stats().is_some());
+        assert!(field.cell_probability((1, 0).into()).is_calculated());
+        assert!(
+            field
+                .frontier_cells()
+                .all(|f| f.probability.is_calculated())
+        );
+
+        // Calling solve_until_cleared() when no CLEARED cells exist and full solve is cached
+        // preserves calculated probabilities and returns false.
+        let mut stuck = MineField::create(".1.");
+        assert!(!stuck.solve_until_cleared());
+        assert_eq!(
+            stuck.cell_probability((0, 0).into()),
+            CellProbability::NotCalculated
+        );
+        assert!(stuck.solve());
+        assert_eq!(
+            stuck.cell_probability((0, 0).into()),
+            CellProbability::Exact(0.5)
+        );
+        assert!(!stuck.solve_until_cleared());
+        assert_eq!(
+            stuck.cell_probability((0, 0).into()),
+            CellProbability::Exact(0.5)
+        );
+    }
+
+    #[test]
+    fn test_solve_until_cleared_uses_global_mine_count_when_partitions_yield_none() {
+        let mut solved_by_global = create_with_mine_count("..1\n..2\n12*", 2);
+        assert!(solved_by_global.solve_until_cleared());
+
+        let mut cleared: Vec<_> = solved_by_global.cleared_cells().collect();
+        cleared.sort();
+        assert_eq!(cleared, vec![(0, 0).into(), (0, 1).into(), (1, 0).into()]);
+        assert_eq!(
+            solved_by_global.flagged_cells().collect::<Vec<_>>(),
+            vec![(1, 1).into()]
+        );
+        // No probabilities computed during solve_until_cleared().
+        assert!(solved_by_global.probabilities.is_none());
+
+        // Subsequent full solve preserves existing partitions and cached tallies without
+        // re-solving.
+        let created_before = solved_by_global.metrics.partitions_created();
+        let solve_summary = solved_by_global.solve_with_step_limit_summary(10_000);
+        assert_eq!(solve_summary.steps_used, 0);
+        assert_eq!(
+            solved_by_global.metrics.partitions_created(),
+            created_before
+        );
+        assert!(solved_by_global.probabilities.is_some());
+
+        let mut ambiguous = create_with_mine_count("..1\n..2\n12*", 3);
+        assert!(!ambiguous.solve_until_cleared());
+        assert!(ambiguous.probabilities.is_none());
+        assert_eq!(
+            ambiguous.cell_probability((0, 0).into()),
+            CellProbability::NotCalculated
+        );
+        let created_amb = ambiguous.metrics.partitions_created();
+        let amb_summary = ambiguous.solve_with_step_limit_summary(10_000);
+        assert_eq!(amb_summary.steps_used, 0);
+        assert_eq!(ambiguous.metrics.partitions_created(), created_amb);
+        assert_eq!(
+            ambiguous.cell_probability((0, 0).into()),
+            CellProbability::Exact(0.5)
+        );
+    }
+
+    #[test]
+    fn test_solve_memoizes_probabilities_and_reuses_tallies_across_densities() {
+        let mut field = MineField::create(".1.1.");
+        let first = field.solve_with_step_limit_and_density_summary(10_000, 0.20);
+        assert!(first.steps_used > 0);
+        let partitions_created = field.metrics.partitions_created();
+        assert!(matches!(
+            field.cell_probability((2, 0).into()),
+            CellProbability::Estimated(p) if (p - 0.8).abs() < 1e-12
+        ));
+
+        // Repeat solve with the same density is memoized completely.
+        let repeat = field.solve_with_step_limit_and_density_summary(10_000, 0.20);
+        assert_eq!(repeat.steps_used, 0);
+        assert_eq!(field.metrics.partitions_created(), partitions_created);
+
+        // Changing fallback density recomputes probabilities from cached tallies (0 DFS steps).
+        let reweighted = field.solve_with_step_limit_and_density_summary(10_000, 0.50);
+        assert_eq!(reweighted.steps_used, 0);
+        assert_eq!(field.metrics.partitions_created(), partitions_created);
+        assert!(matches!(
+            field.cell_probability((2, 0).into()),
+            CellProbability::Estimated(p) if (p - 0.5).abs() < 1e-12
+        ));
     }
 }
