@@ -1,6 +1,6 @@
 use std::{
     fmt::{self, Display, Formatter},
-    ops::{Add, AddAssign, Mul, Range},
+    ops::{Add, AddAssign, ControlFlow, Mul, Range},
 };
 
 use crate::solver::{
@@ -54,43 +54,95 @@ impl Partition {
         self.unknown_members.iter().copied()
     }
 
-    #[cfg(test)]
     pub(super) fn len(&self) -> u16 {
         let len = self.opened_members.len() + self.unknown_members.len();
         debug_assert!(len < u16::MAX as usize);
         len as u16
     }
 
+    pub(super) fn stats(&self) -> Option<&PartitionStatsByMineCount> {
+        self.stats.as_ref()
+    }
+
+    pub(super) fn solve_with_step_limit(
+        &mut self,
+        cells: &[Cell],
+        offsets: &[i32; 8],
+        width: u32,
+        max_steps: u64,
+    ) -> (PartitionSolveOutcome<'_>, u64) {
+        if self.stats.as_ref().is_some_and(|s| s.complete) {
+            return (
+                PartitionSolveOutcome::Solved(self.stats.as_ref().unwrap()),
+                0,
+            );
+        }
+        if self.opened_members.len() > 128 || self.unknown_members.len() > 128 {
+            return (PartitionSolveOutcome::TooLarge, 0);
+        }
+        if max_steps == 0 {
+            return (PartitionSolveOutcome::Interrupted, 0);
+        }
+
+        let (stats, steps_used) =
+            if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
+                let solver = BitSetPartitionSolver::<u64>::new(
+                    cells,
+                    offsets,
+                    width,
+                    &mut self.opened_members,
+                    &self.unknown_members,
+                );
+                if max_steps == u64::MAX {
+                    solver.solve_partition::<false>(max_steps)
+                } else {
+                    solver.solve_partition::<true>(max_steps)
+                }
+            } else {
+                let solver = BitSetPartitionSolver::<u128>::new(
+                    cells,
+                    offsets,
+                    width,
+                    &mut self.opened_members,
+                    &self.unknown_members,
+                );
+                if max_steps == u64::MAX {
+                    solver.solve_partition::<false>(max_steps)
+                } else {
+                    solver.solve_partition::<true>(max_steps)
+                }
+            };
+        let is_complete = stats.complete;
+        let stats_ref = self.stats.insert(stats);
+        let outcome = if is_complete {
+            PartitionSolveOutcome::Solved(stats_ref)
+        } else {
+            PartitionSolveOutcome::Interrupted
+        };
+        (outcome, steps_used)
+    }
+
+    #[cfg(test)]
     pub(super) fn solve(
         &mut self,
         cells: &[Cell],
         offsets: &[i32; 8],
         width: u32,
     ) -> &PartitionStatsByMineCount {
-        self.stats.get_or_insert_with(|| {
-            if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
-                BitSetPartitionSolver::<u64>::new(
-                    cells,
-                    offsets,
-                    width,
-                    &mut self.opened_members,
-                    &self.unknown_members,
-                )
-                .solve_partition()
-            } else if self.opened_members.len() <= 128 && self.unknown_members.len() <= 128 {
-                BitSetPartitionSolver::<u128>::new(
-                    cells,
-                    offsets,
-                    width,
-                    &mut self.opened_members,
-                    &self.unknown_members,
-                )
-                .solve_partition()
-            } else {
-                unimplemented!()
+        match self.solve_with_step_limit(cells, offsets, width, u64::MAX) {
+            (PartitionSolveOutcome::Solved(stats), _) => stats,
+            (PartitionSolveOutcome::Interrupted, _) => {
+                unreachable!("unlimited step budget cannot interrupt")
             }
-        })
+            (PartitionSolveOutcome::TooLarge, _) => unimplemented!(),
+        }
     }
+}
+
+pub(super) enum PartitionSolveOutcome<'a> {
+    Solved(&'a PartitionStatsByMineCount),
+    Interrupted,
+    TooLarge,
 }
 
 impl Display for Partition {
@@ -123,6 +175,7 @@ pub(super) trait TallyCount:
     + Mul<Output = Self>
 {
     fn div_assign_u8(&mut self, divisor: u8);
+    fn into_f64(self) -> f64;
     fn into_mine_count_tallies(tallies: Vec<(u16, PartitionStats<Self>)>) -> MineCountTallies;
 }
 
@@ -133,6 +186,11 @@ macro_rules! impl_tally_count {
                 #[inline]
                 fn div_assign_u8(&mut self, divisor: u8) {
                     *self /= divisor as $ty;
+                }
+
+                #[inline]
+                fn into_f64(self) -> f64 {
+                    self as f64
                 }
 
                 #[inline]
@@ -208,6 +266,7 @@ impl MineCountTallies {
 pub(super) struct PartitionStatsByMineCount {
     pub(super) unknown_members: IndexBox<UnknownIdx, CellIdx>,
     pub(super) stats_by_mine_count: MineCountTallies,
+    complete: bool,
 }
 
 impl PartitionStatsByMineCount {
@@ -243,9 +302,49 @@ impl PartitionStatsByMineCount {
     }
 
     pub(super) fn visit_forced_cells(&self, visit: impl FnMut(CellIdx, CellValue)) {
+        if !self.complete {
+            return;
+        }
         match &self.stats_by_mine_count {
             U64(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
             U128(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
+        }
+    }
+
+    fn visit_mine_probabilities_helper<T: TallyCount>(
+        unknown_members: &IndexBox<UnknownIdx, CellIdx>,
+        tallies: &[(u16, PartitionStats<T>)],
+        complete: bool,
+        mut visit: impl FnMut(CellIdx, f64, bool),
+    ) {
+        let total_n: f64 = tallies.iter().map(|(_, stats)| stats.n.into_f64()).sum();
+        if total_n == 0.0 {
+            return;
+        }
+
+        for (unknown_idx, &cell_idx) in unknown_members.enumerate_idx() {
+            let cell_sum: f64 = tallies
+                .iter()
+                .map(|(_, stats)| stats.cell_mine_tally[unknown_idx].into_f64())
+                .sum();
+            visit(cell_idx, cell_sum / total_n, complete);
+        }
+    }
+
+    pub(super) fn visit_mine_probabilities(&self, visit: impl FnMut(CellIdx, f64, bool)) {
+        match &self.stats_by_mine_count {
+            U64(tallies) => Self::visit_mine_probabilities_helper(
+                &self.unknown_members,
+                tallies,
+                self.complete,
+                visit,
+            ),
+            U128(tallies) => Self::visit_mine_probabilities_helper(
+                &self.unknown_members,
+                tallies,
+                self.complete,
+                visit,
+            ),
         }
     }
 }
@@ -259,6 +358,7 @@ struct BitSetPartitionSolver<T> {
     unknown_groups: IndexBox<GroupIdx, UnknownGroup>,
     ordered_by_solutions: SolutionCountQueue<T>,
     solution_tallies: Vec<(u16, PartitionStats<T>)>,
+    steps_remaining: u64,
 }
 
 trait FixedStackBuf {
@@ -399,18 +499,30 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             unknown_groups,
             solution_tallies: Vec::with_capacity(5),
             ordered_by_solutions,
+            steps_remaining: u64::MAX,
         }
     }
 
-    fn solve_partition(mut self) -> PartitionStatsByMineCount {
+    fn solve_partition<const LIMITED: bool>(
+        mut self,
+        max_steps: u64,
+    ) -> (PartitionStatsByMineCount, u64) {
+        self.steps_remaining = max_steps;
         #[cfg(feature = "debug")]
         {
             eprintln!("Solving partition:\n{self:#}");
         }
-        self.solve_helper(BitSet::ZERO, T::ONE);
+        let complete = self
+            .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
+            .is_continue();
+        let steps_used = if LIMITED {
+            max_steps - self.steps_remaining
+        } else {
+            0
+        };
         #[cfg(feature = "debug")]
         {
-            eprintln!("Solved partition:\n{self:#}");
+            eprintln!("Solved partition (complete={complete}, steps_used={steps_used}):\n{self:#}");
         }
 
         // distribute unknown_group mines
@@ -437,17 +549,32 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         self.solution_tallies
             .sort_unstable_by_key(|(mine_count, _)| *mine_count);
 
-        PartitionStatsByMineCount {
-            unknown_members: self.unknown_members,
-            stats_by_mine_count: T::into_mine_count_tallies(self.solution_tallies),
-        }
+        (
+            PartitionStatsByMineCount {
+                unknown_members: self.unknown_members,
+                stats_by_mine_count: T::into_mine_count_tallies(self.solution_tallies),
+                complete,
+            },
+            steps_used,
+        )
     }
 
-    fn solve_helper(&mut self, mut mines: BitSet<T, UnknownIdx>, multiplier: T) {
+    fn solve_helper<const LIMITED: bool>(
+        &mut self,
+        mut mines: BitSet<T, UnknownIdx>,
+        multiplier: T,
+    ) -> ControlFlow<()> {
+        if LIMITED {
+            if self.steps_remaining == 0 {
+                return ControlFlow::Break(());
+            }
+            self.steps_remaining -= 1;
+        }
+
         let Some(IndexedSolutionCount { id, solution_count }) = self.ordered_by_solutions.pop_min()
         else {
             self.record_tally(multiplier, mines);
-            return;
+            return ControlFlow::Continue(());
         };
 
         #[cfg(feature = "debug")]
@@ -460,10 +587,10 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let unknown_groups = unsolved.unknown_groups & !self.groups_locked;
         if unknown_groups.is_empty() {
             // nothing more to do on this path
-            self.solve_helper(mines, multiplier);
+            self.solve_helper::<LIMITED>(mines, multiplier)?;
             self.ordered_by_solutions.update(id, solution_count);
             self.opened_locked.clear_bit(id);
-            return;
+            return ControlFlow::Continue(());
         }
 
         self.groups_locked |= unknown_groups;
@@ -480,33 +607,34 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                     mines |= self.unknown_groups[group_idx].as_bitset();
                 }
             }
-            self.process_cell_solution(siblings, unknown_groups, mines, multiplier);
+            self.process_cell_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)?;
         } else if unknown_groups.len() == 1 {
             // single group: directly place the remaining mines into the one group
             let UnknownGroup { start, len } =
                 self.unknown_groups[unknown_groups.min_bit().unwrap()];
             debug_assert!(remaining_mines < len);
             mines |= BitSet::range_mask(start, remaining_mines);
-            self.process_cell_solution(
+            self.process_cell_solution::<LIMITED>(
                 siblings,
                 unknown_groups,
                 mines,
                 multiplier * T::from(solution_count),
-            );
+            )?;
         } else {
-            self.solve_multi_group_cell(
+            self.solve_multi_group_cell::<LIMITED>(
                 siblings,
                 unknown_groups,
                 remaining_mines,
                 mines,
                 multiplier,
-            );
+            )?;
         }
 
         self.restore_siblings(siblings);
         self.groups_locked &= !unknown_groups;
         self.ordered_by_solutions.update(id, solution_count);
         self.opened_locked.clear_bit(id);
+        ControlFlow::Continue(())
     }
 
     /// Snapshots unlocked sibling states into `out` for fast restoration after backtracking.
@@ -545,14 +673,14 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
     }
 
     /// Enumerates mine distributions across multiple unlocked groups for a cell.
-    fn solve_multi_group_cell(
+    fn solve_multi_group_cell<const LIMITED: bool>(
         &mut self,
         siblings: &[SiblingState],
         unknown_groups: BitSet<T, GroupIdx>,
         remaining_mines: u8,
         mines: BitSet<T, UnknownIdx>,
         multiplier: T,
-    ) {
+    ) -> ControlFlow<()> {
         let mut groups = [UnknownGroup::default(); 9];
         let mut group_len = 0;
         for (i, group_idx) in unknown_groups.iter().enumerate() {
@@ -575,9 +703,9 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             mines,
             multiplier,
             &mut |mines, multiplier: T| {
-                self.process_cell_solution(siblings, unknown_groups, mines, multiplier);
+                self.process_cell_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)
             },
-        );
+        )
     }
 
     // Given the <= 8 unlocked groups `[(start_bit, group_len)]` for this clue:
@@ -589,8 +717,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         rem_mines: u8,
         cur_set: BitSet<T, UnknownIdx>,
         cur_mult: T,
-        on_assignment: &mut impl FnMut(BitSet<T, UnknownIdx>, T),
-    ) {
+        on_assignment: &mut impl FnMut(BitSet<T, UnknownIdx>, T) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         #[cfg(feature = "debug")]
         {
             eprintln!("Visiting group assignments:");
@@ -616,8 +744,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             eprintln!("  cur_mult: {cur_mult}");
         }
         if j == groups.len() {
-            on_assignment(cur_set, cur_mult);
-            return;
+            return on_assignment(cur_set, cur_mult);
         }
         let UnknownGroup { start, len } = groups[j];
         let min_c = rem_mines.saturating_sub(suffix_cap[j]);
@@ -633,17 +760,18 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 next_set,
                 cur_mult * T::from(choose(len, c)),
                 on_assignment,
-            );
+            )?;
         }
+        ControlFlow::Continue(())
     }
 
-    fn process_cell_solution(
+    fn process_cell_solution<const LIMITED: bool>(
         &mut self,
         siblings: &[SiblingState],
         modified_groups: BitSet<T, GroupIdx>,
         mines: BitSet<T, UnknownIdx>,
         multiplier: T,
-    ) {
+    ) -> ControlFlow<()> {
         for &s in siblings.iter() {
             let sibling = &mut self.unsolved[s.id];
             sibling.remaining_mines = s.remaining_mines;
@@ -653,14 +781,14 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 let group_mine_count = (unknown_group.as_bitset() & mines).len();
                 if group_mine_count > sibling.remaining_mines {
                     // too many mines - this is an invalid path
-                    return;
+                    return ControlFlow::Continue(());
                 }
                 sibling.remaining_mines -= group_mine_count;
                 sibling.unknown_count -= unknown_group.len;
             }
             if sibling.unknown_count < sibling.remaining_mines {
                 // not enough spaces for remaining mines - invalid path
-                return;
+                return ControlFlow::Continue(());
             }
 
             let old_solution_count = sibling.solution_count;
@@ -670,7 +798,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                     .update(s.id, sibling.solution_count);
             }
         }
-        self.solve_helper(mines, multiplier);
+        self.solve_helper::<LIMITED>(mines, multiplier)
     }
 
     fn record_tally(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {

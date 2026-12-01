@@ -19,7 +19,7 @@ use crate::{
             create_grid_with_border,
         },
         metrics::Metrics,
-        partition::{Partition, PartitionId},
+        partition::{Partition, PartitionId, PartitionSolveOutcome},
     },
 };
 
@@ -374,18 +374,91 @@ impl MineField {
     }
 
     pub fn solve_partitions(&mut self) {
+        self.solve_partitions_with_step_limit(u64::MAX);
+    }
+
+    /// Solves active partitions up to a total `max_steps` search budget.
+    ///
+    /// When the budget is reached mid-partition, forced inferences are skipped for that partition,
+    /// while any partial tallies sampled before interruption remain available via
+    /// [`MineField::partition_mine_probabilities`]. Smallest partitions run first when a finite
+    /// limit is set so tractable components finish before a runaway partition exhausts the budget.
+    pub fn solve_partitions_with_step_limit(&mut self, max_steps: u64) -> PartitionSolveSummary {
         let mut partitions = std::mem::take(&mut self.partitions);
-        for p in partitions.values_mut() {
-            self.metrics.mark_now();
-            let solve = p.solve(&self.cells, &self.neighbor_offsets, self.width_with_border);
-            self.metrics.inc_brute_force_duration();
-            solve.visit_forced_cells(|idx, value| {
-                self.change_cell_value(idx, value);
-                self.recent_inferred.push(idx);
-            });
+        let mut remaining_steps = max_steps;
+        let mut summary = PartitionSolveSummary::default();
+
+        if max_steps < u64::MAX && partitions.len() > 1 {
+            let mut ordered: Vec<&mut Partition> = partitions.values_mut().collect();
+            ordered.sort_unstable_by_key(|p| p.len());
+            for p in ordered {
+                self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
+            }
+        } else {
+            for p in partitions.values_mut() {
+                self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
+            }
         }
+
         self.metrics.finish_brute_force();
         self.partitions = partitions;
+        summary
+    }
+
+    fn solve_partition_entry(
+        &mut self,
+        p: &mut Partition,
+        remaining_steps: &mut u64,
+        summary: &mut PartitionSolveSummary,
+    ) {
+        self.metrics.mark_now();
+        let (outcome, steps_used) = p.solve_with_step_limit(
+            &self.cells,
+            &self.neighbor_offsets,
+            self.width_with_border,
+            *remaining_steps,
+        );
+        self.metrics.inc_brute_force_duration();
+
+        *remaining_steps = remaining_steps.saturating_sub(steps_used);
+        summary.steps_used += steps_used;
+
+        match outcome {
+            PartitionSolveOutcome::Solved(solve) => {
+                summary.solved += 1;
+                solve.visit_forced_cells(|idx, value| {
+                    self.change_cell_value(idx, value);
+                    self.recent_inferred.push(idx);
+                });
+            }
+            PartitionSolveOutcome::Interrupted => {
+                summary.interrupted += 1;
+            }
+            PartitionSolveOutcome::TooLarge => {
+                summary.skipped_too_large += 1;
+            }
+        }
+    }
+
+    /// Returns per-cell mine probability estimates for still-unknown cells in partitions that have
+    /// been solved (either completely, or partially before hitting a step limit).
+    pub fn partition_mine_probabilities(&self) -> Vec<CellMineProbability> {
+        let mut estimates = Vec::new();
+        for partition in self.partitions.values() {
+            let Some(stats) = partition.stats() else {
+                continue;
+            };
+            stats.visit_mine_probabilities(|idx, probability, is_exact| {
+                if self.cells[idx].value.is_unknown() {
+                    estimates.push(CellMineProbability {
+                        point: self.coordinates(idx),
+                        probability,
+                        is_exact,
+                    });
+                }
+            });
+        }
+        estimates
     }
 
     #[cfg(test)]
@@ -1013,6 +1086,37 @@ impl MineField {
         field.solve();
         field
     }
+}
+
+/// Summary returned by [`MineField::solve_partitions_with_step_limit`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionSolveSummary {
+    /// Number of partitions solved exhaustively.
+    pub solved: usize,
+    /// Number of partitions interrupted after reaching the step limit.
+    pub interrupted: usize,
+    /// Number of partitions skipped because they exceeded the 128-member solver limit.
+    pub skipped_too_large: usize,
+    /// Total search steps executed across partitions in this call.
+    pub steps_used: u64,
+}
+
+impl PartitionSolveSummary {
+    /// Returns `true` when every active partition was solved completely.
+    pub fn is_complete(&self) -> bool {
+        self.interrupted == 0 && self.skipped_too_large == 0
+    }
+}
+
+/// Estimated mine probability for an unknown cell inside an active partition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellMineProbability {
+    /// Board coordinates of the unknown cell.
+    pub point: Point,
+    /// Estimated probability (`0.0..=1.0`) that the cell contains a mine.
+    pub probability: f64,
+    /// `true` if computed from an exhaustive partition solve; `false` if from an interrupted run.
+    pub is_exact: bool,
 }
 
 /// Errors that can occur when constructing or updating a [`MineField`].
@@ -2638,6 +2742,82 @@ mod tests {
         assert!(field.partitions.is_empty());
         assert_eq!(field.cells[c10].partition_id, PartitionId::ZERO);
         assert_all_invariants(&field);
+    }
+
+    #[test]
+    fn test_solve_partitions_with_step_limit_interrupts_runaway_and_estimates_probabilities() {
+        // Degenerate lattice of '4' clues surrounded by unknowns has huge branching with little
+        // pruning; also include a small tractable 1-2-1 partition separated by a wall column.
+        let mut field = MineField::create(
+            ".......@...
+             .4.4.4.@121
+             .......@@@@
+             .4.4.4.@@@@
+             .......@@@@",
+        );
+
+        let summary = field.solve_partitions_with_step_limit(500);
+        assert!(!summary.is_complete());
+        // The small 1-2-1 partition runs first and finishes completely, forcing its safe/mine
+        // cells.
+        assert_eq!(summary.solved, 1);
+        assert_eq!(summary.interrupted, 1);
+        assert_eq!(summary.skipped_too_large, 0);
+        assert_eq!(summary.steps_used, 500);
+
+        // Forced cells from the solved 1-2-1 partition were inferred; the interrupted 4-4-4
+        // partition emitted NO forced inferences even if some cells happened to stay 0 or 1 across
+        // sampled leaves.
+        let inferred: Vec<_> = field.recent_inferred().collect();
+        assert_eq!(inferred.len(), 3);
+        for pt in inferred {
+            assert!(pt.x >= 8 && pt.y == 0);
+        }
+
+        // Partial tallies from the interrupted 4-4-4 partition still produce bounded best-guess
+        // probabilities marked `is_exact = false`.
+        let probs = field.partition_mine_probabilities();
+        assert!(!probs.is_empty());
+        assert!(
+            probs
+                .iter()
+                .all(|p| !p.is_exact && (0.0..=1.0).contains(&p.probability))
+        );
+        assert!(probs.iter().all(|p| p.point.x < 7));
+    }
+
+    #[test]
+    fn test_solve_partitions_with_step_limit_completes_when_re_run_with_unlimited_budget() {
+        let mut field = MineField::create(
+            "1.1
+             ...
+             1.1",
+        );
+        // Step limit of 1 interrupts before finishing, leaving no forced cells
+        let interrupted = field.solve_partitions_with_step_limit(1);
+        assert_eq!(interrupted.solved, 0);
+        assert_eq!(interrupted.interrupted, 1);
+        assert!(field.recent_inferred().next().is_none());
+
+        // Re-running with a full budget overwrites the incomplete cache and finishes cleanly.
+        let completed = field.solve_partitions_with_step_limit(u64::MAX);
+        assert!(completed.is_complete());
+        assert_eq!(completed.solved, 1);
+        assert_eq!(completed.interrupted, 0);
+    }
+
+    #[test]
+    fn test_solve_partitions_with_step_limit_skips_oversized_partitions() {
+        let width = 130usize;
+        let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
+        let mut field = MineField::create(&spec);
+
+        let summary = field.solve_partitions_with_step_limit(10_000);
+        assert!(!summary.is_complete());
+        assert_eq!(summary.solved, 0);
+        assert_eq!(summary.interrupted, 0);
+        assert_eq!(summary.skipped_too_large, 1);
+        assert_eq!(summary.steps_used, 0);
     }
 
     #[test]
