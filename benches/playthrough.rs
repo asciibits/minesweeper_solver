@@ -2,7 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{Cell, CellValue, FieldBuilder, InferredValue, MineField, Point};
+use minesweeper_solver::{Cell, CellValue, FieldBuilder, MineField, Point};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
@@ -28,16 +28,10 @@ fn play_single_game(
     on_step(&mut builder);
 
     loop {
-        let inferred: Vec<Point> = {
-            let field = builder.mine_field();
-            field
-                .recent_inferred()
-                .filter(|&pt| field.cell(pt).inferred == InferredValue::Safe)
-                .collect()
-        };
+        let inferred: Vec<Point> = builder.mine_field().cleared_cells().collect();
         if !inferred.is_empty() {
             builder.expand_points(inferred);
-        } else if let Some(pt) = builder.safe_frontier_hint(|max| rng.random_range(0..max)) {
+        } else if let Some(pt) = builder.safe_frontier_hint() {
             builder.expand_points([pt]);
         } else {
             break;

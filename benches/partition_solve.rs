@@ -22,7 +22,7 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
                 cells.shuffle(&mut rng)
             });
         builder.expand_points([start_pt]);
-        if builder.safe_frontier_hint(|_| 0).is_some() {
+        if builder.safe_frontier_hint().is_some() {
             boards.push(builder.into_mine_field());
         }
     }
@@ -115,7 +115,7 @@ fn create_random_strip_boards(
         builder.expand_points([Point { x: 0, y: 0 }]);
 
         let (opened, unknown) = count_active_frontier_cells(builder.mine_field());
-        if opened <= 128 && unknown <= 128 && builder.safe_frontier_hint(|_| 0).is_some() {
+        if opened <= 128 && unknown <= 128 && builder.safe_frontier_hint().is_some() {
             boards.push(builder.into_mine_field());
         }
     }
@@ -147,35 +147,23 @@ fn create_midgame_dense_boards(
         builder.expand_points([start_pt]);
 
         while boards.len() < count {
-            let inferred: Vec<Point> = {
-                let field = builder.mine_field();
-                field
-                    .recent_inferred()
-                    .filter(|&pt| field.cell(pt).inferred == InferredValue::Safe)
-                    .collect()
-            };
+            let inferred: Vec<Point> = builder.mine_field().cleared_cells().collect();
             if !inferred.is_empty() {
                 builder.expand_points(inferred);
                 continue;
             }
 
             if count_active_frontier_cells(builder.mine_field()).1 >= min_frontier_unknowns
-                && builder.safe_frontier_hint(|_| 0).is_some()
+                && builder.safe_frontier_hint().is_some()
             {
                 boards.push(builder.mine_field().clone());
             }
 
-            builder.mine_field().solve_partitions();
-            let partition_safe: Vec<Point> = {
-                let field = builder.mine_field();
-                field
-                    .recent_inferred()
-                    .filter(|&pt| field.cell(pt).inferred == InferredValue::Safe)
-                    .collect()
-            };
+            builder.mine_field().solve();
+            let partition_safe: Vec<Point> = builder.mine_field().cleared_cells().collect();
             if !partition_safe.is_empty() {
                 builder.expand_points(partition_safe);
-            } else if let Some(pt) = builder.safe_frontier_hint(|max| rng.random_range(0..max)) {
+            } else if let Some(pt) = builder.safe_frontier_hint() {
                 builder.expand_points([pt]);
             } else {
                 break;
@@ -291,7 +279,7 @@ fn bench_partition_solve_30x24_1000_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -304,7 +292,7 @@ fn bench_partition_solve_100x100_100_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -317,7 +305,7 @@ fn bench_partition_solve_midgame_30x24_200_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -330,7 +318,7 @@ fn bench_partition_solve_midgame_30x24_hard_50_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -343,7 +331,7 @@ fn bench_partition_solve_u128_complex_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -357,7 +345,7 @@ fn bench_partition_solve_strip_5x100_200_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
@@ -372,7 +360,7 @@ fn bench_partition_solve_u128_strip_5x100_100_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve_partitions();
+            field.solve();
             black_box(field);
         }
     });
