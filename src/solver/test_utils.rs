@@ -63,7 +63,7 @@ use std::{
 /// assert_eq!(field.cell(Point { x: 1, y: 1 }).value, CellValue::Opened(1));
 /// assert_eq!(field.cell(Point { x: 2, y: 2 }).value, CellValue::Unknown);
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FieldBuilder {
     /// Ground-truth board values in row-major order: `0..=8` for clue counts, or
     /// `MineOrCount::MINE` for mines.
@@ -424,6 +424,20 @@ impl FieldBuilder {
     /// Consumes the builder and returns the underlying [`MineField`].
     pub fn into_mine_field(self) -> MineField {
         self.field
+    }
+
+    /// Returns the ground-truth [`UserCellValue`] at `point`.
+    #[track_caller]
+    pub fn cell_value(&self, point: Point) -> UserCellValue {
+        assert!(
+            point.x < self.field.width() && point.y < self.field.height(),
+            "point ({}, {}) is out of bounds for {}x{}",
+            point.x,
+            point.y,
+            self.field.width(),
+            self.field.height()
+        );
+        self.mines[(point.x + point.y * self.field.width()) as usize].into()
     }
 
     /// Reveals the ground-truth values at `points` on the underlying [`MineField`] and runs a
