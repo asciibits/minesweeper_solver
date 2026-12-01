@@ -1,580 +1,1185 @@
 //! Instrumentation and phase-timing counters collected during debug/test builds.
 //!
-//! In release builds without the `debug` feature, [`Metrics`] compiles down to a
-//! zero-sized no-op struct so instrumentation has zero runtime cost.
+//! In release builds without the `debug` feature, [`Metrics`], [`AggregatedMetrics`], and
+//! [`Timer`] compile down to zero-sized no-op structs so instrumentation has zero runtime cost.
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-use std::cmp;
-use std::fmt;
-use std::fmt::Display;
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-use std::time::{Duration, Instant};
+use std::fmt::{self, Display};
+use std::time::Duration;
 
-use crate::solver::grid::DirectionSet;
-
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Metrics {
-    solve_passes: usize,
-    max_partitions: usize,
-    max_partition_size: u32,
-    partitions_created: usize,
-    neighbor_visits: usize,
-    last_indexing_duration: u64,
-    indexing_duration: AggregatedMetric,
-    last_desolved_duration: u64,
-    desolved_duration: AggregatedMetric,
-    last_solve_duration: u64,
-    solve_duration: AggregatedMetric,
-    last_partition_duration: u64,
-    partition_duration: AggregatedMetric,
-    last_brute_force_duration: u64,
-    brute_force_duration: AggregatedMetric,
-    total_time_duration: AggregatedMetric,
-    total_with_brute_force_duration: AggregatedMetric,
-    mark_time: Option<Instant>,
-    hints_needed: u64,
+/// Monotonically incremented event counters tracked per [`MineField`](super::MineField).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+#[repr(usize)]
+pub(super) enum Counter {
+    PartitionSteps = 0,
+    PartitionsCreated,
+    PartitionsSolved,
+    PartitionCacheHits,
+    PartitionsSkippedTooLarge,
+    PartitionSolveSteps,
+    ProbabilityCacheHits,
+    NeighborVisits,
+    #[allow(dead_code)]
+    HintsNeeded,
 }
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
-impl Metrics {
-    #[cfg(any(test, feature = "debug"))]
-    pub(super) fn solve_passes(&self) -> usize {
-        self.solve_passes
-    }
-    pub(super) fn inc_solve_passes(&mut self) {
-        self.solve_passes += 1;
-    }
+impl Counter {
+    pub(super) const COUNT: usize = 9;
 
-    #[cfg(test)]
-    pub(super) fn max_partitions(&self) -> usize {
-        self.max_partitions
-    }
-    pub(super) fn set_max_partitions(&mut self, maybe_max: usize) {
-        self.max_partitions = cmp::max(self.max_partitions, maybe_max);
-    }
+    const ALL: [Self; Self::COUNT] = [
+        Self::PartitionSteps,
+        Self::PartitionsCreated,
+        Self::PartitionsSolved,
+        Self::PartitionCacheHits,
+        Self::PartitionsSkippedTooLarge,
+        Self::PartitionSolveSteps,
+        Self::ProbabilityCacheHits,
+        Self::NeighborVisits,
+        Self::HintsNeeded,
+    ];
 
-    #[cfg(test)]
-    pub(super) fn max_partition_size(&self) -> u32 {
-        self.max_partition_size
-    }
-    pub(super) fn set_max_partition_size(&mut self, maybe_max: u32) {
-        self.max_partition_size = cmp::max(self.max_partition_size, maybe_max);
-    }
-
-    #[cfg(test)]
-    pub(super) fn partitions_created(&self) -> usize {
-        self.partitions_created
-    }
-    pub(super) fn inc_partitions_created(&mut self) {
-        self.partitions_created += 1;
-    }
-
-    #[cfg(test)]
-    pub(super) fn neighbor_visits(&self) -> usize {
-        self.neighbor_visits
-    }
-    pub(super) fn inc_neighbor_visits(&mut self, directions: DirectionSet) {
-        self.neighbor_visits += directions.len() as usize;
-    }
-
-    pub(super) fn indexing_duration(&self) -> AggregatedMetric {
-        self.indexing_duration
-    }
-    pub(super) fn inc_indexing_duration(&mut self) {
-        let now = Instant::now();
-        let duration = now - *self.mark_time.get_or_insert(now);
-        self.last_indexing_duration = duration.as_nanos() as u64;
-        self.indexing_duration.apply(duration.as_nanos() as f64);
-        self.mark_time = Some(now);
-    }
-
-    pub(super) fn desolved_duration(&self) -> AggregatedMetric {
-        self.desolved_duration
-    }
-    pub(super) fn inc_desolved_duration(&mut self) {
-        let now = Instant::now();
-        let duration = now - *self.mark_time.get_or_insert(now);
-        self.last_desolved_duration = duration.as_nanos() as u64;
-        self.desolved_duration.apply(duration.as_nanos() as f64);
-        self.mark_time = Some(now);
-    }
-
-    pub(super) fn basic_solve_duration(&self) -> AggregatedMetric {
-        self.solve_duration
-    }
-    pub(super) fn inc_basic_solve_duration(&mut self) {
-        let now = Instant::now();
-        let duration = now - *self.mark_time.get_or_insert(now);
-        self.last_solve_duration = duration.as_nanos() as u64;
-        self.solve_duration.apply(duration.as_nanos() as f64);
-        self.mark_time = Some(now);
-    }
-
-    pub(super) fn partition_duration(&self) -> AggregatedMetric {
-        self.partition_duration
-    }
-    pub(super) fn inc_partition_duration(&mut self) {
-        let now = Instant::now();
-        let duration = now - *self.mark_time.get_or_insert(now);
-        self.last_partition_duration = duration.as_nanos() as u64;
-        self.partition_duration.apply(duration.as_nanos() as f64);
-        self.total_time_duration.apply(
-            (self.last_desolved_duration
-                + self.last_indexing_duration
-                + self.last_solve_duration
-                + duration.as_nanos() as u64) as f64,
-        );
-        self.mark_time = Some(now);
-    }
-
-    pub(super) fn inc_brute_force_duration(&mut self) {
-        let now = Instant::now();
-        let duration = now - *self.mark_time.get_or_insert(now);
-        self.last_brute_force_duration += duration.as_nanos() as u64;
-        self.brute_force_duration.apply(duration.as_nanos() as f64);
-        self.mark_time = Some(now);
-    }
-
-    pub(super) fn brute_force_duration(&self) -> AggregatedMetric {
-        self.brute_force_duration
-    }
-
-    pub(super) fn finish_brute_force(&mut self) {
-        self.total_with_brute_force_duration.apply(
-            (self.last_desolved_duration
-                + self.last_indexing_duration
-                + self.last_solve_duration
-                + self.last_partition_duration
-                + self.last_brute_force_duration) as f64,
-        );
-        self.last_brute_force_duration = 0;
-    }
-
-    pub(super) fn total_with_brute_force_duration(&self) -> AggregatedMetric {
-        self.total_with_brute_force_duration
-    }
-
-    pub(super) fn mark_now(&mut self) {
-        self.mark_time = Some(Instant::now());
-    }
-
-    pub(super) fn total_duration(&self) -> AggregatedMetric {
-        self.total_time_duration
-    }
-
-    #[cfg(test)]
-    pub(super) fn inc_hints(&mut self) {
-        self.hints_needed += 1;
-    }
-}
-
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-impl Display for Metrics {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        pub(super) fn write_duration_field(
-            f: &mut fmt::Formatter<'_>,
-            text: &str,
-            val: AggregatedMetric,
-        ) -> fmt::Result {
-            write!(
-                f,
-                "\n    {text}: {:?}",
-                Duration::from_nanos(val.total() as u64)
-            )?;
-            if val.count() > 1 {
-                write!(
-                    f,
-                    "({:?} +/- {:?} per solve - min/max: {:?}/{:?})",
-                    Duration::from_nanos(val.mean() as u64),
-                    Duration::from_nanos(val.stdev() as u64),
-                    Duration::from_nanos(val.min as u64),
-                    Duration::from_nanos(val.max as u64),
-                )?;
-            }
-            write!(f, ",")
+    const fn meta(self) -> CounterMeta {
+        match self {
+            Self::PartitionSteps => CounterMeta {
+                label: "Partitioning steps",
+                per_pass_in_single_game: false,
+            },
+            Self::PartitionsCreated => CounterMeta {
+                label: "Partitions created",
+                per_pass_in_single_game: true,
+            },
+            Self::PartitionsSolved => CounterMeta {
+                label: "Partitions solved",
+                per_pass_in_single_game: false,
+            },
+            Self::PartitionCacheHits => CounterMeta {
+                label: "Partition cache hits",
+                per_pass_in_single_game: false,
+            },
+            Self::PartitionsSkippedTooLarge => CounterMeta {
+                label: "Skipped (too large)",
+                per_pass_in_single_game: false,
+            },
+            Self::PartitionSolveSteps => CounterMeta {
+                label: "Partition solve steps",
+                per_pass_in_single_game: false,
+            },
+            Self::ProbabilityCacheHits => CounterMeta {
+                label: "Probability cache hits",
+                per_pass_in_single_game: false,
+            },
+            Self::NeighborVisits => CounterMeta {
+                label: "Neighbor visits",
+                per_pass_in_single_game: true,
+            },
+            Self::HintsNeeded => CounterMeta {
+                label: "Hints needed",
+                per_pass_in_single_game: false,
+            },
         }
-        write!(f, "Metrics {{")?;
-        write!(f, "\n    solves: {}", self.solve_passes)?;
-        write!(
-            f,
-            "\n    Max simultaneous partitions: {}",
-            self.max_partitions
-        )?;
-        write!(f, "\n    Max partition size: {}", self.max_partition_size)?;
-        write!(
-            f,
-            "\n    Partitions created {} ({:.3} per solve)",
-            self.partitions_created,
-            self.partitions_created as f64 / self.solve_passes as f64
-        )?;
-        write!(
-            f,
-            "\n    Neighbor visits {} ({:.3} per solve)",
-            self.neighbor_visits,
-            self.neighbor_visits as f64 / self.solve_passes as f64
-        )?;
-        write!(f, "\n    Hints needed {}", self.hints_needed,)?;
-        write_duration_field(f, "Time spent on indexing", self.indexing_duration())?;
-        write_duration_field(
-            f,
-            "Time spent on resetting prior inferences",
-            self.desolved_duration(),
-        )?;
-        write_duration_field(
-            f,
-            "Time spent on basic solve inferences",
-            self.basic_solve_duration(),
-        )?;
-        write_duration_field(f, "Time spent on partition", self.partition_duration())?;
-        write_duration_field(f, "Total time on basic solve", self.total_duration())?;
-        write_duration_field(f, "Time spent on brute force", self.brute_force_duration())?;
-        write_duration_field(
-            f,
-            "Total time with brute force",
-            self.total_with_brute_force_duration(),
-        )?;
-
-        writeln!(f, "\n}}")?;
-        Ok(())
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Default, Copy, Clone)]
-pub(super) struct AggregatedMetrics {
-    solve_passes: AggregatedMetric,
-    max_partitions: usize,
-    max_partition_size: u32,
-    partitions_created: AggregatedMetric,
-    neighbor_visits: AggregatedMetric,
-    indexing_duration: AggregatedMetric,
-    desolved_duration: AggregatedMetric,
-    solve_duration: AggregatedMetric,
-    partition_duration: AggregatedMetric,
-    brute_force_duration: AggregatedMetric,
-    total_duration: AggregatedMetric,
-    total_with_brute_force_duration: AggregatedMetric,
-    hints_needed: AggregatedMetric,
-    no_guess: u64,
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[derive(Clone, Copy)]
+struct CounterMeta {
+    label: &'static str,
+    per_pass_in_single_game: bool,
 }
 
-#[cfg(test)]
-impl AggregatedMetrics {
-    pub(super) fn apply_metrics(&mut self, metrics: &Metrics) {
-        self.solve_passes.apply(metrics.solve_passes as f64);
-        self.max_partitions = self.max_partitions.max(metrics.max_partitions);
-        self.max_partition_size = self.max_partition_size.max(metrics.max_partition_size);
-        self.partitions_created
-            .apply(metrics.partitions_created as f64);
-        self.neighbor_visits.apply(metrics.neighbor_visits as f64);
-        self.indexing_duration
-            .apply(metrics.indexing_duration.total());
-        self.desolved_duration
-            .apply(metrics.desolved_duration.total());
-        self.solve_duration.apply(metrics.solve_duration.total());
-        self.partition_duration
-            .apply(metrics.partition_duration.total());
-        self.total_duration
-            .apply(metrics.total_time_duration.total());
-        self.brute_force_duration
-            .apply(metrics.brute_force_duration.total());
-        self.total_with_brute_force_duration
-            .apply(metrics.total_with_brute_force_duration.total());
-        self.hints_needed.apply(metrics.hints_needed as f64);
-        if metrics.hints_needed == 0 {
-            self.no_guess += 1;
+/// Min/max extreme values observed over the lifetime of a [`MineField`](super::MineField).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum Extremum {
+    MaxPartitions = 0,
+    MaxPartitionSize,
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ExtremumKind {
+    Min,
+    Max,
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+impl Extremum {
+    pub(super) const COUNT: usize = 2;
+
+    const ALL: [Self; Self::COUNT] = [Self::MaxPartitions, Self::MaxPartitionSize];
+
+    const fn meta(self) -> ExtremumMeta {
+        match self {
+            Self::MaxPartitions => ExtremumMeta {
+                label: "Max simultaneous partitions",
+                kind: ExtremumKind::Max,
+            },
+            Self::MaxPartitionSize => ExtremumMeta {
+                label: "Max partition size",
+                kind: ExtremumKind::Max,
+            },
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[derive(Clone, Copy)]
+struct ExtremumMeta {
+    label: &'static str,
+    kind: ExtremumKind,
+}
+
+/// Timed solver activities supporting independent and nested scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+#[repr(usize)]
+pub(super) enum Activity {
+    Indexing = 0,
+    Desolve,
+    BasicSolveInferences,
+    Partition,
+    BasicSolve,
+    PartitionSolve,
+    GlobalDeduction,
+    ProbabilityCalculation,
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+impl Activity {
+    pub(super) const COUNT: usize = 8;
+
+    const ALL: [Self; Self::COUNT] = [
+        Self::Indexing,
+        Self::Desolve,
+        Self::BasicSolveInferences,
+        Self::Partition,
+        Self::BasicSolve,
+        Self::PartitionSolve,
+        Self::GlobalDeduction,
+        Self::ProbabilityCalculation,
+    ];
+
+    const DISPLAY_ORDER: [Self; Self::COUNT] = [
+        Self::BasicSolve,
+        Self::Indexing,
+        Self::Desolve,
+        Self::BasicSolveInferences,
+        Self::Partition,
+        Self::PartitionSolve,
+        Self::GlobalDeduction,
+        Self::ProbabilityCalculation,
+    ];
+
+    const fn meta(self) -> ActivityMeta {
+        match self {
+            Self::BasicSolve => ActivityMeta {
+                label: "  ├─ Basic solve",
+                unit_label: "/solve",
+            },
+            Self::Indexing => ActivityMeta {
+                label: "  │  ├─ Indexing",
+                unit_label: "/solve",
+            },
+            Self::Desolve => ActivityMeta {
+                label: "  │  ├─ Resetting inferences",
+                unit_label: "/solve",
+            },
+            Self::BasicSolveInferences => ActivityMeta {
+                label: "  │  └─ Basic inferences",
+                unit_label: "/solve",
+            },
+            Self::Partition => ActivityMeta {
+                label: "  ├─ Partitioning",
+                unit_label: "/pass",
+            },
+            Self::PartitionSolve => ActivityMeta {
+                label: "  ├─ Partition solve",
+                unit_label: "/part",
+            },
+            Self::GlobalDeduction => ActivityMeta {
+                label: "  ├─ Global deductions",
+                unit_label: "/pass",
+            },
+            Self::ProbabilityCalculation => ActivityMeta {
+                label: "  └─ Probability calc",
+                unit_label: "/solve",
+            },
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[derive(Clone, Copy)]
+struct ActivityMeta {
+    label: &'static str,
+    unit_label: &'static str,
+}
+
+/// Final or current outcome of a game for win/loss aggregation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub(super) enum GameOutcome {
+    #[default]
+    Incomplete,
+    Won,
+    Lost,
+}
+
+impl Display for GameOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => write!(f, "Incomplete"),
+            Self::Won => write!(f, "Won"),
+            Self::Lost => write!(f, "Lost"),
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[allow(dead_code)]
+mod imp {
+    use super::*;
+    use std::time::Instant;
+
+    /// Non-borrowing timing token returned by [`Metrics::start_timer`].
+    ///
+    /// Using an owned token instead of an RAII guard avoids holding `&mut Metrics` across calls to
+    /// other `MineField` methods and cleanly supports nested timing scopes.
+    #[derive(Debug, Clone, Copy)]
+    pub(in crate::solver) struct Timer(Instant);
+
+    impl Timer {
+        #[cfg(test)]
+        pub(in crate::solver) fn elapsed(&self) -> Duration {
+            self.0.elapsed()
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.solve_passes.n == 0.0
+    /// Online single-pass statistics accumulator using Welford's algorithm.
+    #[derive(Debug, Default, Copy, Clone)]
+    pub(in crate::solver) struct RunningStats {
+        n: u64,
+        total: f64,
+        mean: f64,
+        s: f64,
+        min: f64,
+        max: f64,
     }
-}
 
-#[cfg(test)]
-impl Display for AggregatedMetrics {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        pub(super) fn write_usize_field(
-            f: &mut fmt::Formatter<'_>,
-            text: &str,
-            val: AggregatedMetric,
-        ) -> fmt::Result {
-            let total = val.total();
-            if total.fract() == 0.0 {
-                write!(f, "\n    {text}: {}", total as u64)?;
+    impl RunningStats {
+        pub(in crate::solver) fn apply(&mut self, value: f64) {
+            if self.n == 0 {
+                self.min = value;
+                self.max = value;
             } else {
-                write!(f, "\n    {text}: {:.3}", total)?;
+                self.min = self.min.min(value);
+                self.max = self.max.max(value);
             }
-            if val.count() > 1 {
+            self.n += 1;
+            self.total += value;
+            let mean = self.mean + (value - self.mean) / (self.n as f64);
+            self.s += (value - mean) * (value - self.mean);
+            self.mean = mean;
+        }
+
+        pub(in crate::solver) fn merge(&mut self, other: Self) {
+            if other.n == 0 {
+                return;
+            }
+            if self.n == 0 {
+                *self = other;
+                return;
+            }
+            let n_a = self.n as f64;
+            let n_b = other.n as f64;
+            let total_n = self.n + other.n;
+            let delta = other.mean - self.mean;
+            self.mean += delta * (n_b / (total_n as f64));
+            self.s += other.s + delta * delta * (n_a * n_b / (total_n as f64));
+            self.n = total_n;
+            self.total += other.total;
+            self.min = self.min.min(other.min);
+            self.max = self.max.max(other.max);
+        }
+
+        pub(in crate::solver) fn count(&self) -> u64 {
+            self.n
+        }
+
+        pub(in crate::solver) fn total(&self) -> f64 {
+            self.total
+        }
+
+        pub(in crate::solver) fn mean(&self) -> f64 {
+            self.mean
+        }
+
+        pub(in crate::solver) fn stdev(&self) -> f64 {
+            if self.n > 1 {
+                (self.s / ((self.n - 1) as f64)).sqrt()
+            } else {
+                0.0
+            }
+        }
+
+        pub(in crate::solver) fn min(&self) -> f64 {
+            self.min
+        }
+
+        pub(in crate::solver) fn max(&self) -> f64 {
+            self.max
+        }
+    }
+
+    /// Online Pébay single-pass covariance and Pearson correlation accumulator.
+    #[derive(Debug, Default, Copy, Clone)]
+    pub(in crate::solver) struct CovarianceStats {
+        n: u64,
+        mean_x: f64,
+        mean_y: f64,
+        m2_x: f64,
+        m2_y: f64,
+        c_xy: f64,
+    }
+
+    impl CovarianceStats {
+        pub(in crate::solver) fn apply(&mut self, x: f64, y: f64) {
+            self.n += 1;
+            let n = self.n as f64;
+            let dx = x - self.mean_x;
+            let dy = y - self.mean_y;
+            self.mean_x += dx / n;
+            self.mean_y += dy / n;
+            self.m2_x += dx * (x - self.mean_x);
+            self.m2_y += dy * (y - self.mean_y);
+            self.c_xy += dx * (y - self.mean_y);
+        }
+
+        pub(in crate::solver) fn merge(&mut self, other: Self) {
+            if other.n == 0 {
+                return;
+            }
+            if self.n == 0 {
+                *self = other;
+                return;
+            }
+            let n_a = self.n as f64;
+            let n_b = other.n as f64;
+            let total_n = self.n + other.n;
+            let inv_n = 1.0 / (total_n as f64);
+            let dx = other.mean_x - self.mean_x;
+            let dy = other.mean_y - self.mean_y;
+            self.mean_x += dx * (n_b * inv_n);
+            self.mean_y += dy * (n_b * inv_n);
+            self.m2_x += other.m2_x + dx * dx * (n_a * n_b * inv_n);
+            self.m2_y += other.m2_y + dy * dy * (n_a * n_b * inv_n);
+            self.c_xy += other.c_xy + dx * dy * (n_a * n_b * inv_n);
+            self.n = total_n;
+        }
+
+        pub(in crate::solver) fn correlation(&self) -> Option<f64> {
+            let denom = (self.m2_x * self.m2_y).sqrt();
+            (self.n >= 2 && denom > 0.0 && denom.is_finite())
+                .then(|| (self.c_xy / denom).clamp(-1.0, 1.0))
+        }
+    }
+
+    const PARTITION_SIZE_BUCKETS: usize = 7;
+    const BUCKET_LABELS: [&str; PARTITION_SIZE_BUCKETS] = [
+        "2..=4", "5..=8", "9..=16", "17..=32", "33..=64", "65..=128", "129+",
+    ];
+
+    fn partition_size_bucket(size: u16) -> usize {
+        match size {
+            0..=4 => 0,
+            5..=8 => 1,
+            9..=16 => 2,
+            17..=32 => 3,
+            33..=64 => 4,
+            65..=128 => 5,
+            _ => 6,
+        }
+    }
+
+    #[derive(Debug, Default, Copy, Clone)]
+    struct PartitionSizeBucket {
+        duration_ns: RunningStats,
+        steps: RunningStats,
+    }
+
+    impl PartitionSizeBucket {
+        fn record(&mut self, ns: f64, steps: u64) {
+            self.duration_ns.apply(ns);
+            self.steps.apply(steps as f64);
+        }
+
+        fn merge(&mut self, other: Self) {
+            self.duration_ns.merge(other.duration_ns);
+            self.steps.merge(other.steps);
+        }
+    }
+
+    /// Correlates partition solve duration and step count against partition cell count.
+    #[derive(Debug, Default, Copy, Clone)]
+    pub(in crate::solver) struct PartitionSizeProfile {
+        buckets: [PartitionSizeBucket; PARTITION_SIZE_BUCKETS],
+        linear_corr: CovarianceStats,
+        log2_corr: CovarianceStats,
+    }
+
+    impl PartitionSizeProfile {
+        pub(in crate::solver) fn record(&mut self, size: u16, elapsed: Duration, steps: u64) {
+            let ns = elapsed.as_nanos() as f64;
+            let size_f = f64::from(size);
+            self.buckets[partition_size_bucket(size)].record(ns, steps);
+            self.linear_corr.apply(size_f, ns);
+            self.log2_corr.apply(size_f, ns.max(1.0).log2());
+        }
+
+        pub(in crate::solver) fn merge(&mut self, other: Self) {
+            for (dst, src) in self.buckets.iter_mut().zip(other.buckets) {
+                dst.merge(src);
+            }
+            self.linear_corr.merge(other.linear_corr);
+            self.log2_corr.merge(other.log2_corr);
+        }
+
+        #[cfg(test)]
+        pub(in crate::solver) fn bucket_count(&self, size: u16) -> u64 {
+            self.buckets[partition_size_bucket(size)]
+                .duration_ns
+                .count()
+        }
+
+        #[cfg(test)]
+        pub(in crate::solver) fn linear_correlation(&self) -> Option<f64> {
+            self.linear_corr.correlation()
+        }
+
+        #[cfg(test)]
+        pub(in crate::solver) fn log2_correlation(&self) -> Option<f64> {
+            self.log2_corr.correlation()
+        }
+
+        fn write_summary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if !self.buckets.iter().any(|b| b.duration_ns.count() > 0) {
+                return Ok(());
+            }
+            write!(f, "\n\n    Partition solve by size")?;
+            match (self.linear_corr.correlation(), self.log2_corr.correlation()) {
+                (Some(r_lin), Some(r_log)) => {
+                    write!(f, " (r_lin={r_lin:.3}, r_log2={r_log:.3})")?;
+                }
+                (Some(r_lin), None) => write!(f, " (r_lin={r_lin:.3})")?,
+                _ => {}
+            }
+            write!(f, ": {{")?;
+            for (label, bucket) in BUCKET_LABELS.iter().zip(self.buckets) {
+                let d = bucket.duration_ns;
+                if d.count() == 0 {
+                    continue;
+                }
+                let s = bucket.steps;
+                let total = format_duration(Duration::from_nanos(d.mean() as u64));
+                let stdev = format_duration(Duration::from_nanos(d.stdev() as u64));
+                let max_d = format_duration(Duration::from_nanos(d.max() as u64));
                 write!(
                     f,
-                    "({:.3} +/- {:.3} per game, min/max: {}/{})",
-                    val.mean(),
-                    val.stdev(),
-                    val.min,
-                    val.max
+                    "\n        size {label:>8}: {total:>9} +/- {stdev:>9} (max {max_d:>9}, steps mean {:>6.1}, max {:>5}, {:>5} solves),",
+                    s.mean(),
+                    s.max() as u64,
+                    d.count(),
                 )?;
             }
-            write!(f, ",")
+            write!(f, "\n    }}")
         }
-        pub(super) fn write_duration_field(
-            f: &mut fmt::Formatter<'_>,
-            text: &str,
-            val: AggregatedMetric,
-        ) -> fmt::Result {
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(in crate::solver) struct Metrics {
+        counters: [u64; Counter::COUNT],
+        extrema: [Option<u64>; Extremum::COUNT],
+        activities: [RunningStats; Activity::COUNT],
+        partition_profile: PartitionSizeProfile,
+        outcome: GameOutcome,
+    }
+
+    impl Metrics {
+        pub(in crate::solver) fn inc(&mut self, counter: Counter) {
+            self.add(counter, 1);
+        }
+
+        pub(in crate::solver) fn add(&mut self, counter: Counter, delta: u64) {
+            self.counters[counter as usize] += delta;
+        }
+
+        pub(in crate::solver) fn counter(&self, counter: Counter) -> u64 {
+            self.counters[counter as usize]
+        }
+
+        pub(in crate::solver) fn observe(&mut self, extremum: Extremum, value: u64) {
+            let slot = &mut self.extrema[extremum as usize];
+            *slot = Some(match (*slot, extremum.meta().kind) {
+                (None, _) => value,
+                (Some(cur), ExtremumKind::Min) => cur.min(value),
+                (Some(cur), ExtremumKind::Max) => cur.max(value),
+            });
+        }
+
+        pub(in crate::solver) fn extremum(&self, extremum: Extremum) -> Option<u64> {
+            self.extrema[extremum as usize]
+        }
+
+        pub(in crate::solver) fn set_outcome(&mut self, outcome: GameOutcome) {
+            self.outcome = outcome;
+        }
+
+        pub(in crate::solver) fn outcome(&self) -> GameOutcome {
+            self.outcome
+        }
+
+        pub(in crate::solver) fn start_timer(&self) -> Timer {
+            Timer(Instant::now())
+        }
+
+        pub(in crate::solver) fn record_duration(
+            &mut self,
+            activity: Activity,
+            timer: Timer,
+        ) -> Duration {
+            let elapsed = timer.0.elapsed();
+            self.record_elapsed(activity, elapsed);
+            elapsed
+        }
+
+        pub(in crate::solver) fn record_elapsed(&mut self, activity: Activity, elapsed: Duration) {
+            self.activities[activity as usize].apply(elapsed.as_nanos() as f64);
+        }
+
+        pub(in crate::solver) fn record_partition_solve(
+            &mut self,
+            size: u16,
+            timer: Timer,
+            steps: u64,
+            solved: bool,
+        ) -> Duration {
+            let elapsed = self.record_duration(Activity::PartitionSolve, timer);
+            if solved {
+                self.inc(Counter::PartitionsSolved);
+            }
+            self.add(Counter::PartitionSolveSteps, steps);
+            self.partition_profile.record(size, elapsed, steps);
+            elapsed
+        }
+
+        #[cfg(test)]
+        pub(in crate::solver) fn partition_profile(&self) -> PartitionSizeProfile {
+            self.partition_profile
+        }
+
+        pub(in crate::solver) fn activity(&self, activity: Activity) -> RunningStats {
+            self.activities[activity as usize]
+        }
+
+        pub(in crate::solver) fn total_solve_duration(&self) -> Duration {
+            let ns = self.activity(Activity::BasicSolve).total()
+                + self.activity(Activity::Partition).total()
+                + self.activity(Activity::PartitionSolve).total()
+                + self.activity(Activity::GlobalDeduction).total()
+                + self.activity(Activity::ProbabilityCalculation).total();
+            Duration::from_nanos(ns as u64)
+        }
+    }
+
+    const LABEL_WIDTH: usize = 29;
+    const VALUE_WIDTH: usize = 10;
+    const CALLS_COL_WIDTH: usize = 10;
+
+    fn format_duration(d: Duration) -> String {
+        let ns = d.as_nanos();
+        if ns == 0 {
+            "0ns".to_string()
+        } else if ns < 1_000 {
+            format!("{ns}ns")
+        } else if ns < 1_000_000 {
+            format!("{:.2}µs", ns as f64 / 1_000.0)
+        } else if ns < 1_000_000_000 {
+            format!("{:.2}ms", ns as f64 / 1_000_000.0)
+        } else {
+            format!("{:.2}s", d.as_secs_f64())
+        }
+    }
+
+    fn write_duration_stats(
+        f: &mut fmt::Formatter<'_>,
+        label: &str,
+        unit: &str,
+        calls: Option<f64>,
+        stats: RunningStats,
+    ) -> fmt::Result {
+        let mean = format_duration(Duration::from_nanos(stats.mean() as u64));
+        let stdev = format_duration(Duration::from_nanos(stats.stdev() as u64));
+        let min = format_duration(Duration::from_nanos(stats.min() as u64));
+        let max = format_duration(Duration::from_nanos(stats.max() as u64));
+        write!(
+            f,
+            "\n    {label:<LABEL_WIDTH$}: {mean:>9} +/- {stdev:>9} {unit:<5}",
+        )?;
+        match calls {
+            Some(c) => {
+                let tag = format!("({c:.2}x)");
+                write!(f, " {tag:>CALLS_COL_WIDTH$}")?;
+            }
+            None => write!(f, " {:CALLS_COL_WIDTH$}", "")?,
+        }
+        write!(f, " (min/max: {min:>9} / {max:>9})")
+    }
+
+    fn write_single_duration_stats(
+        f: &mut fmt::Formatter<'_>,
+        label: &str,
+        unit: &str,
+        calls: u64,
+        stats: RunningStats,
+    ) -> fmt::Result {
+        let total = format_duration(Duration::from_nanos(stats.total() as u64));
+        let tag = format!("({calls}x)");
+        write!(
+            f,
+            "\n    {label:<LABEL_WIDTH$}: {total:>VALUE_WIDTH$} {tag:>CALLS_COL_WIDTH$}"
+        )?;
+        if stats.count() > 1 {
+            let mean = format_duration(Duration::from_nanos(stats.mean() as u64));
+            let stdev = format_duration(Duration::from_nanos(stats.stdev() as u64));
+            let min = format_duration(Duration::from_nanos(stats.min() as u64));
+            let max = format_duration(Duration::from_nanos(stats.max() as u64));
             write!(
                 f,
-                "\n    {text}: {:?}",
-                Duration::from_nanos(val.total() as u64)
+                " ({mean:>9} +/- {stdev:>9} {unit:<6}, min/max: {min:>9} / {max:>9})",
             )?;
-            if val.count() > 1 {
-                write!(
-                    f,
-                    "({:?} +/- {:?} per game, min/max: {:?}/{:?})",
-                    Duration::from_nanos(val.mean() as u64),
-                    Duration::from_nanos(val.stdev() as u64),
-                    Duration::from_nanos(val.min as u64),
-                    Duration::from_nanos(val.max as u64),
-                )?;
-            }
-            write!(f, ",")
         }
-        write!(f, "Metrics {{")?;
-        write_usize_field(f, "solves", self.solve_passes)?;
-        write!(
-            f,
-            "\n    Max simultaneous partitions: {}",
-            self.max_partitions
-        )?;
-        write!(f, "\n    Max partition size: {}", self.max_partition_size)?;
-        write_usize_field(f, "Partitions created", self.partitions_created)?;
-        write_usize_field(f, "Neighbor visits", self.neighbor_visits)?;
-        write_usize_field(f, "Hints", self.hints_needed)?;
-        write!(
-            f,
-            "\n    No Guess Percentage: {:.1}",
-            self.no_guess as f64 * 100.0 / self.solve_passes.n
-        )?;
-        write_duration_field(f, "Time spent on indexing", self.indexing_duration)?;
-        write_duration_field(
-            f,
-            "Time spent on resetting prior inferences",
-            self.desolved_duration,
-        )?;
-        write_duration_field(
-            f,
-            "Time spent on basic solve inferences",
-            self.solve_duration,
-        )?;
-        write_duration_field(f, "Time spent on partition", self.partition_duration)?;
-        write_duration_field(f, "Total time on basic solve", self.total_duration)?;
-        write_duration_field(f, "Time spent on brute force", self.brute_force_duration)?;
-        write_duration_field(
-            f,
-            "Total time with brute force",
-            self.total_with_brute_force_duration,
-        )?;
-
-        writeln!(f, "\n}}")?;
         Ok(())
     }
-}
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-#[derive(Debug, Default, Copy, Clone)]
-pub(super) struct AggregatedMetric {
-    n: f64,
-    total: f64,
-    mean: f64,
-    s: f64,
-    max: f64,
-    min: f64,
-}
-
-#[cfg(any(debug_assertions, test, feature = "debug"))]
-impl AggregatedMetric {
-    fn apply(&mut self, metric: f64) {
-        // Welford’s Algorithm
-        self.max = if self.n == 0.0 {
-            metric
-        } else {
-            metric.max(self.max)
-        };
-        self.min = if self.n == 0.0 {
-            metric
-        } else {
-            metric.min(self.min)
-        };
-        self.n += 1.0;
-        self.total += metric;
-        let mean = self.mean + (metric - self.mean) / self.n;
-        self.s += (metric - mean) * (metric - self.mean);
-        self.mean = mean;
+    fn write_count_stats(
+        f: &mut fmt::Formatter<'_>,
+        label: &str,
+        stats: RunningStats,
+    ) -> fmt::Result {
+        if stats.count() == 0 {
+            return write!(f, "\n    {label:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}", "N/A");
+        }
+        write!(
+            f,
+            "\n    {label:<LABEL_WIDTH$}: {:>9.3} +/- {:>9.3} /game {:CALLS_COL_WIDTH$} (min/max: {:>9} / {:>9})",
+            stats.mean(),
+            stats.stdev(),
+            "",
+            stats.min() as u64,
+            stats.max() as u64,
+        )
     }
 
-    fn count(&self) -> u64 {
-        self.n as u64
+    impl Display for Metrics {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Metrics {{")?;
+            let passes = self.activity(Activity::BasicSolve).count();
+
+            for counter in Counter::ALL {
+                let meta = counter.meta();
+                let val = self.counter(counter);
+                write!(f, "\n    {:<LABEL_WIDTH$}: {val:>VALUE_WIDTH$}", meta.label)?;
+                if meta.per_pass_in_single_game {
+                    let per_pass = if passes > 0 {
+                        val as f64 / passes as f64
+                    } else {
+                        0.0
+                    };
+                    write!(f, "  ({per_pass:>9.3} /solve)")?;
+                }
+            }
+
+            writeln!(f)?;
+            for extremum in Extremum::ALL {
+                let meta = extremum.meta();
+                match (self.extremum(extremum), meta.kind) {
+                    (Some(val), _) => {
+                        write!(f, "\n    {:<LABEL_WIDTH$}: {val:>VALUE_WIDTH$}", meta.label)?;
+                    }
+                    (None, ExtremumKind::Max) => {
+                        write!(f, "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}", meta.label, 0)?;
+                    }
+                    (None, ExtremumKind::Min) => write!(
+                        f,
+                        "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}",
+                        meta.label, "N/A"
+                    )?,
+                }
+            }
+
+            if self.outcome != GameOutcome::Incomplete {
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}",
+                    "Outcome", self.outcome
+                )?;
+            }
+
+            writeln!(f)?;
+            let total = format_duration(self.total_solve_duration());
+            write!(
+                f,
+                "\n    {:<LABEL_WIDTH$}: {total:>VALUE_WIDTH$}",
+                "Total time on solve"
+            )?;
+            for activity in Activity::DISPLAY_ORDER {
+                let meta = activity.meta();
+                let stats = self.activity(activity);
+                write_single_duration_stats(f, meta.label, meta.unit_label, stats.count(), stats)?;
+            }
+            self.partition_profile.write_summary(f)?;
+            writeln!(f, "\n}}")
+        }
     }
 
-    fn total(&self) -> f64 {
-        self.total
+    /// Aggregates per-game [`Metrics`] across multiple games to compute cross-game averages and
+    /// standard deviations.
+    #[derive(Debug, Default, Copy, Clone)]
+    pub(in crate::solver) struct AggregatedMetrics {
+        games: u64,
+        wins: u64,
+        losses: u64,
+        no_guess_games: u64,
+        counters: [RunningStats; Counter::COUNT],
+        extrema: [RunningStats; Extremum::COUNT],
+        activities: [RunningStats; Activity::COUNT],
+        activity_counts: [u64; Activity::COUNT],
+        partition_profile: PartitionSizeProfile,
+        total_solve: RunningStats,
     }
 
-    fn mean(&self) -> f64 {
-        self.mean
+    impl AggregatedMetrics {
+        pub(in crate::solver) fn apply_metrics(&mut self, metrics: &Metrics) {
+            self.games += 1;
+            match metrics.outcome {
+                GameOutcome::Won => self.wins += 1,
+                GameOutcome::Lost => self.losses += 1,
+                GameOutcome::Incomplete => {}
+            }
+            if metrics.counter(Counter::HintsNeeded) == 0 {
+                self.no_guess_games += 1;
+            }
+
+            for counter in Counter::ALL {
+                let idx = counter as usize;
+                self.counters[idx].apply(metrics.counter(counter) as f64);
+            }
+
+            for extremum in Extremum::ALL {
+                if let Some(val) = metrics.extremum(extremum) {
+                    self.extrema[extremum as usize].apply(val as f64);
+                }
+            }
+
+            for activity in Activity::ALL {
+                let idx = activity as usize;
+                let stats = metrics.activity(activity);
+                self.activities[idx].apply(stats.total());
+                self.activity_counts[idx] += stats.count();
+            }
+
+            self.partition_profile.merge(metrics.partition_profile);
+            self.total_solve
+                .apply(metrics.total_solve_duration().as_nanos() as f64);
+        }
+
+        pub(in crate::solver) fn is_empty(&self) -> bool {
+            self.games == 0
+        }
+
+        pub(in crate::solver) fn games(&self) -> u64 {
+            self.games
+        }
+
+        pub(in crate::solver) fn wins(&self) -> u64 {
+            self.wins
+        }
+
+        pub(in crate::solver) fn losses(&self) -> u64 {
+            self.losses
+        }
     }
 
-    fn stdev(&self) -> f64 {
-        if self.n > 1.0 {
-            (self.s / (self.n - 1.0)).sqrt()
-        } else {
-            0.0
+    impl Display for AggregatedMetrics {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Metrics {{")?;
+            write!(
+                f,
+                "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}",
+                "Games", self.games
+            )?;
+
+            if self.games == 0 {
+                return writeln!(f, "\n}}");
+            }
+
+            let g = self.games as f64;
+            if self.wins + self.losses > 0 {
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}  ({:>5.1}%)",
+                    "Wins",
+                    self.wins,
+                    self.wins as f64 * 100.0 / g,
+                )?;
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}  ({:>5.1}%)",
+                    "Losses",
+                    self.losses,
+                    self.losses as f64 * 100.0 / g,
+                )?;
+            }
+            let ng_pct = format!("{:.1}%", self.no_guess_games as f64 * 100.0 / g);
+            write!(
+                f,
+                "\n    {:<LABEL_WIDTH$}: {ng_pct:>VALUE_WIDTH$}",
+                "No guess games"
+            )?;
+
+            writeln!(f)?;
+            for counter in Counter::ALL {
+                write_count_stats(f, counter.meta().label, self.counters[counter as usize])?;
+            }
+
+            writeln!(f)?;
+            for extremum in Extremum::ALL {
+                let meta = extremum.meta();
+                write_count_stats(f, meta.label, self.extrema[extremum as usize])?;
+            }
+
+            writeln!(f)?;
+            write_duration_stats(f, "Total time on solve", "/game", None, self.total_solve)?;
+            for activity in Activity::DISPLAY_ORDER {
+                let idx = activity as usize;
+                let calls_per_game = self.activity_counts[idx] as f64 / g;
+                write_duration_stats(
+                    f,
+                    activity.meta().label,
+                    "/game",
+                    Some(calls_per_game),
+                    self.activities[idx],
+                )?;
+            }
+            self.partition_profile.write_summary(f)?;
+
+            writeln!(f, "\n}}")
         }
     }
 }
 
 #[cfg(not(any(debug_assertions, test, feature = "debug")))]
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Metrics;
+#[allow(dead_code)]
+mod imp {
+    use super::*;
 
-#[cfg(not(any(debug_assertions, test, feature = "debug")))]
-impl Metrics {
-    #[inline(always)]
-    pub(super) fn inc_solve_passes(&mut self) {}
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(in crate::solver) struct Timer;
 
-    #[inline(always)]
-    pub(super) fn set_max_partitions(&mut self, _maybe_max: usize) {}
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(in crate::solver) struct Metrics;
 
-    #[inline(always)]
-    pub(super) fn set_max_partition_size(&mut self, _maybe_max: u32) {}
+    impl Metrics {
+        #[inline(always)]
+        pub(in crate::solver) fn inc(&mut self, _counter: Counter) {}
 
-    #[inline(always)]
-    pub(super) fn inc_partitions_created(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn add(&mut self, _counter: Counter, _delta: u64) {}
 
-    #[inline(always)]
-    pub(super) fn inc_neighbor_visits(&mut self, _directions: DirectionSet) {}
+        #[inline(always)]
+        pub(in crate::solver) fn counter(&self, _counter: Counter) -> u64 {
+            0
+        }
 
-    #[inline(always)]
-    pub(super) fn inc_indexing_duration(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn observe(&mut self, _extremum: Extremum, _value: u64) {}
 
-    #[inline(always)]
-    pub(super) fn inc_desolved_duration(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn extremum(&self, _extremum: Extremum) -> Option<u64> {
+            None
+        }
 
-    #[inline(always)]
-    pub(super) fn inc_basic_solve_duration(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn set_outcome(&mut self, _outcome: GameOutcome) {}
 
-    #[inline(always)]
-    pub(super) fn inc_partition_duration(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn outcome(&self) -> GameOutcome {
+            GameOutcome::Incomplete
+        }
 
-    #[inline(always)]
-    pub(super) fn inc_brute_force_duration(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn start_timer(&self) -> Timer {
+            Timer
+        }
 
-    #[inline(always)]
-    pub(super) fn finish_brute_force(&mut self) {}
+        #[inline(always)]
+        pub(in crate::solver) fn record_duration(
+            &mut self,
+            _activity: Activity,
+            _timer: Timer,
+        ) -> Duration {
+            Duration::ZERO
+        }
 
-    #[inline(always)]
-    pub(super) fn mark_now(&mut self) {}
-}
+        #[inline(always)]
+        pub(in crate::solver) fn record_elapsed(
+            &mut self,
+            _activity: Activity,
+            _elapsed: Duration,
+        ) {
+        }
 
-#[cfg(not(any(debug_assertions, test, feature = "debug")))]
-impl Display for Metrics {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Metrics not available in release mode")
+        #[inline(always)]
+        pub(in crate::solver) fn record_partition_solve(
+            &mut self,
+            _size: u16,
+            _timer: Timer,
+            _steps: u64,
+            _solved: bool,
+        ) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    impl Display for Metrics {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Metrics not available in release mode")
+        }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(in crate::solver) struct AggregatedMetrics;
+
+    impl AggregatedMetrics {
+        #[inline(always)]
+        pub(in crate::solver) fn apply_metrics(&mut self, _metrics: &Metrics) {}
+
+        #[inline(always)]
+        pub(in crate::solver) fn is_empty(&self) -> bool {
+            true
+        }
+
+        #[inline(always)]
+        pub(in crate::solver) fn games(&self) -> u64 {
+            0
+        }
+
+        #[inline(always)]
+        pub(in crate::solver) fn wins(&self) -> u64 {
+            0
+        }
+
+        #[inline(always)]
+        pub(in crate::solver) fn losses(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Display for AggregatedMetrics {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "AggregatedMetrics not available in release mode")
+        }
     }
 }
+
+#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[allow(unused_imports)]
+pub(super) use imp::RunningStats;
+#[allow(unused_imports)]
+pub(super) use imp::{AggregatedMetrics, Metrics, Timer};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::grid::{E, N, W};
 
     #[test]
-    fn test_metrics_defaults_and_increments() {
+    fn test_metrics_defaults_counters_and_extrema() {
         let mut m = Metrics::default();
-        assert_eq!(m.solve_passes(), 0);
-        assert_eq!(m.max_partitions(), 0);
-        assert_eq!(m.max_partition_size(), 0);
-        assert_eq!(m.partitions_created(), 0);
-        assert_eq!(m.neighbor_visits(), 0);
+        assert_eq!(m.counter(Counter::PartitionSteps), 0);
+        assert_eq!(m.counter(Counter::PartitionsCreated), 0);
+        assert_eq!(m.counter(Counter::NeighborVisits), 0);
+        assert_eq!(m.counter(Counter::HintsNeeded), 0);
+        assert_eq!(m.extremum(Extremum::MaxPartitions), None);
+        assert_eq!(m.extremum(Extremum::MaxPartitionSize), None);
+        assert_eq!(m.outcome(), GameOutcome::Incomplete);
 
-        m.inc_solve_passes();
-        assert_eq!(m.solve_passes(), 1);
+        m.add(Counter::PartitionSteps, 5);
+        assert_eq!(m.counter(Counter::PartitionSteps), 5);
 
-        m.inc_partitions_created();
-        assert_eq!(m.partitions_created(), 1);
+        m.inc(Counter::PartitionsCreated);
+        assert_eq!(m.counter(Counter::PartitionsCreated), 1);
 
-        m.set_max_partitions(3);
-        m.set_max_partitions(2);
-        assert_eq!(m.max_partitions(), 3);
+        m.add(Counter::NeighborVisits, 3);
+        assert_eq!(m.counter(Counter::NeighborVisits), 3);
 
-        m.set_max_partition_size(5);
-        m.set_max_partition_size(4);
-        assert_eq!(m.max_partition_size(), 5);
+        m.inc(Counter::HintsNeeded);
+        assert_eq!(m.counter(Counter::HintsNeeded), 1);
 
-        m.inc_neighbor_visits(N | E | W);
-        assert_eq!(m.neighbor_visits(), 3);
+        m.observe(Extremum::MaxPartitions, 3);
+        m.observe(Extremum::MaxPartitions, 2);
+        assert_eq!(m.extremum(Extremum::MaxPartitions), Some(3));
+
+        m.observe(Extremum::MaxPartitionSize, 5);
+        m.observe(Extremum::MaxPartitionSize, 4);
+        assert_eq!(m.extremum(Extremum::MaxPartitionSize), Some(5));
+
+        m.set_outcome(GameOutcome::Won);
+        assert_eq!(m.outcome(), GameOutcome::Won);
     }
 
     #[test]
-    fn test_metrics_durations_and_display() {
+    fn test_metrics_durations_nested_and_display() {
         let mut m = Metrics::default();
-        // Zero solve passes should not panic when displayed
-        let zero_disp = format!("{}", m);
+        // Zero solve passes should not produce NaN or panic when displayed.
+        let zero_disp = format!("{m}");
         assert!(zero_disp.contains("Metrics {"));
-        assert!(zero_disp.contains("solves: 0"));
+        assert!(
+            zero_disp.contains("Partitions created           :          0  (    0.000 /solve)")
+        );
+        assert!(zero_disp.contains("Total time on solve          :        0ns"));
+        assert!(zero_disp.contains("  ├─ Basic solve             :        0ns       (0x)"));
+        assert!(!zero_disp.contains("NaN"));
 
-        m.inc_solve_passes();
-        m.inc_partitions_created();
-        m.mark_now();
-        m.inc_indexing_duration();
-        m.inc_desolved_duration();
-        m.inc_basic_solve_duration();
-        m.inc_partition_duration();
+        m.inc(Counter::PartitionsCreated);
 
-        let total = m.total_duration().total();
-        let sum = m.indexing_duration().total()
-            + m.desolved_duration().total()
-            + m.basic_solve_duration().total()
-            + m.partition_duration().total();
-        assert!((total - sum).abs() < 1e-6);
+        let outer = m.start_timer();
+        let t_idx = m.start_timer();
+        let d_idx = m.record_duration(Activity::Indexing, t_idx);
+        let t_des = m.start_timer();
+        let d_des = m.record_duration(Activity::Desolve, t_des);
+        let t_inf = m.start_timer();
+        let d_inf = m.record_duration(Activity::BasicSolveInferences, t_inf);
+        m.record_elapsed(Activity::BasicSolve, d_idx + d_des + d_inf);
+        let t_part = m.start_timer();
+        let d_part = m.record_duration(Activity::Partition, t_part);
 
-        let disp = format!("{}", m);
+        let t_ps = m.start_timer();
+        let d_ps = m.record_partition_solve(8, t_ps, 12, true);
+        let t_int = m.start_timer();
+        let d_int = m.record_partition_solve(8, t_int, 5, false);
+        let t_gd = m.start_timer();
+        let d_gd = m.record_duration(Activity::GlobalDeduction, t_gd);
+        let t_pr = m.start_timer();
+        let d_pr = m.record_duration(Activity::ProbabilityCalculation, t_pr);
+        let outer_elapsed = outer.elapsed();
+        assert!(outer_elapsed >= d_idx + d_des + d_inf + d_part + d_ps + d_int + d_gd + d_pr);
+
+        let basic_total = m.activity(Activity::BasicSolve).total();
+        let sub_sum = m.activity(Activity::Indexing).total()
+            + m.activity(Activity::Desolve).total()
+            + m.activity(Activity::BasicSolveInferences).total();
+        assert!((basic_total - sub_sum).abs() < 1e-6);
+
+        let total = m.total_solve_duration().as_nanos() as f64;
+        let expected_total = basic_total
+            + m.activity(Activity::Partition).total()
+            + m.activity(Activity::PartitionSolve).total()
+            + m.activity(Activity::GlobalDeduction).total()
+            + m.activity(Activity::ProbabilityCalculation).total();
+        assert!((total - expected_total).abs() < 1e-6);
+
+        let disp = format!("{m}");
         assert!(disp.contains("Metrics {"));
-        assert!(disp.contains("solves: 1"));
-        assert!(disp.contains("\n    Partitions created 1 (1.000 per solve)"));
-        assert!(disp.contains("\n    Neighbor visits 0 (0.000 per solve)"));
-        assert!(disp.contains("Total time on basic solve"));
+        assert!(disp.contains("Partitions created           :          1  (    1.000 /solve)"));
+        assert!(disp.contains("Partitions solved            :          1"));
+        assert!(disp.contains("Partition solve steps        :         17"));
+        assert!(disp.contains("Partition solve by size"));
+        assert!(disp.contains("size    5..=8:"));
+        assert!(disp.contains("    2 solves),"));
+        assert!(disp.contains("Neighbor visits              :          0  (    0.000 /solve)"));
+        assert!(disp.contains("Total time on solve          :"));
+        assert!(disp.contains("  ├─ Basic solve             :"));
+        assert!(disp.contains("(1x)"));
+        assert!(disp.contains("  │  ├─ Indexing             :"));
+        assert!(disp.contains("  │  ├─ Resetting inferences :"));
+        assert!(disp.contains("  │  └─ Basic inferences     :"));
+        assert!(disp.contains("  ├─ Partitioning            :"));
+        assert!(disp.contains("  ├─ Partition solve         :"));
+        assert!(disp.contains("(2x)"));
+        assert!(disp.contains("  ├─ Global deductions       :"));
+        assert!(disp.contains("  └─ Probability calc        :"));
     }
 
     #[test]
-    fn test_aggregated_metrics() {
+    fn test_partition_size_correlation_and_aggregation() {
+        let mut p1 = imp::PartitionSizeProfile::default();
+        p1.record(4, Duration::from_micros(1), 2);
+        p1.record(10, Duration::from_micros(4), 10);
+
+        let mut p2 = imp::PartitionSizeProfile::default();
+        p2.record(20, Duration::from_micros(16), 40);
+        p2.record(40, Duration::from_micros(64), 160);
+
+        p1.merge(p2);
+        assert_eq!(p1.bucket_count(4), 1);
+        assert_eq!(p1.bucket_count(10), 1);
+        assert_eq!(p1.bucket_count(20), 1);
+        assert_eq!(p1.bucket_count(40), 1);
+
+        let r_lin = p1.linear_correlation().unwrap();
+        let r_log = p1.log2_correlation().unwrap();
+        assert!(r_lin > 0.90, "expected strong positive r_lin, got {r_lin}");
+        assert!(r_log > 0.90, "expected strong positive r_log, got {r_log}");
+    }
+
+    #[test]
+    fn test_aggregated_metrics_counters_extrema_outcomes_and_durations() {
         let mut agg = AggregatedMetrics::default();
         assert!(agg.is_empty());
+        let empty_disp = format!("{agg}");
+        assert!(empty_disp.contains("Games                        :          0"));
+        assert!(!empty_disp.contains("NaN"));
 
         let mut m1 = Metrics::default();
-        m1.inc_solve_passes();
-        m1.inc_partitions_created();
-        m1.set_max_partitions(2);
-        m1.set_max_partition_size(4);
-        m1.inc_neighbor_visits(N | E);
+        m1.inc(Counter::PartitionsCreated);
+        m1.observe(Extremum::MaxPartitions, 2);
+        m1.observe(Extremum::MaxPartitionSize, 4);
+        m1.add(Counter::NeighborVisits, 2);
+        m1.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
+        m1.record_elapsed(Activity::PartitionSolve, Duration::from_micros(50));
+        m1.set_outcome(GameOutcome::Won);
         agg.apply_metrics(&m1);
         assert!(!agg.is_empty());
 
         let mut m2 = Metrics::default();
-        m2.inc_solve_passes();
-        m2.inc_solve_passes();
-        m2.set_max_partitions(5);
-        m2.set_max_partition_size(3);
-        m2.inc_neighbor_visits(!!W);
+        m2.observe(Extremum::MaxPartitions, 5);
+        m2.observe(Extremum::MaxPartitionSize, 3);
+        m2.add(Counter::NeighborVisits, 1);
+        m2.inc(Counter::HintsNeeded);
+        m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
+        m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
+        m2.set_outcome(GameOutcome::Lost);
         agg.apply_metrics(&m2);
+
+        assert_eq!(agg.games(), 2);
+        assert_eq!(agg.wins(), 1);
+        assert_eq!(agg.losses(), 1);
 
         let disp = format!("{agg}");
         assert!(disp.contains("Metrics {"));
-        assert!(disp.contains("solves: 3(1.500 +/- "));
-        assert!(disp.contains("Max simultaneous partitions: 5"));
-        assert!(disp.contains("Max partition size: 4"));
-        assert!(disp.contains("Partitions created: 1(0.500 +/- "));
-        assert!(disp.contains("Neighbor visits: 3(1.500 +/- "));
+        assert!(disp.contains("Games                        :          2"));
+        assert!(disp.contains("Wins                         :          1  ( 50.0%)"));
+        assert!(disp.contains("Losses                       :          1  ( 50.0%)"));
+        assert!(disp.contains("No guess games               :      50.0%"));
+        assert!(disp.contains("Max simultaneous partitions  :     3.500 +/- "));
+        assert!(disp.contains("Max partition size           :     3.500 +/- "));
+        assert!(disp.contains("Partitions created           :     0.500 +/- "));
+        assert!(disp.contains("Neighbor visits              :     1.500 +/- "));
+        assert!(disp.contains("Hints needed                 :     0.500 +/- "));
+        assert!(disp.contains("Total time on solve          :  175.00µs +/- "));
+        assert!(disp.contains("  ├─ Basic solve             :  150.00µs +/- "));
+        assert!(disp.contains("(1.50x) (min/max:  100.00µs /  200.00µs)"));
     }
 }

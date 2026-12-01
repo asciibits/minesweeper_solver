@@ -116,14 +116,14 @@ impl Index<CellIdx> for [MineOrCount] {
 
     #[inline]
     fn index(&self, index: CellIdx) -> &Self::Output {
-        &self[index.0 as usize]
+        &self[usize::from(index)]
     }
 }
 
 impl IndexMut<CellIdx> for [MineOrCount] {
     #[inline]
     fn index_mut(&mut self, index: CellIdx) -> &mut Self::Output {
-        &mut self[index.0 as usize]
+        &mut self[usize::from(index)]
     }
 }
 
@@ -132,14 +132,14 @@ impl Index<CellIdx> for Vec<MineOrCount> {
 
     #[inline]
     fn index(&self, index: CellIdx) -> &Self::Output {
-        &self[index.0 as usize]
+        &self[usize::from(index)]
     }
 }
 
 impl IndexMut<CellIdx> for Vec<MineOrCount> {
     #[inline]
     fn index_mut(&mut self, index: CellIdx) -> &mut Self::Output {
-        &mut self[index.0 as usize]
+        &mut self[usize::from(index)]
     }
 }
 
@@ -186,9 +186,10 @@ impl FieldBuilder {
     ///      [`MineField::update`](crate::MineField::update), allowing tests to initialize boards
     ///      with pre-revealed clues, flags, or inferences.
     ///
-    /// This two-part format directly lines up with the output of [`Display::fmt`](Self#impl-Display-for-FieldBuilder),
-    /// making it possible to serialize and deserialize field builder states or copy test scenarios
-    /// directly from displayed board output.
+    /// This two-part format directly lines up with the output of
+    /// [`Display::fmt`](Self#impl-Display-for-FieldBuilder), making it possible to serialize and
+    /// deserialize field builder states or copy test scenarios directly from displayed board
+    /// output.
     ///
     /// Leading whitespace on each row is trimmed, so multi-line string literals can follow code
     /// indentation. Use `'.'` to represent leading unspecified cells.
@@ -530,7 +531,7 @@ mod tests {
     use crate::solver::cell::CellType;
     #[cfg(any(debug_assertions, feature = "debug-playthrough"))]
     use crate::solver::display::ColoredMineField;
-    use crate::solver::metrics::AggregatedMetrics;
+    use crate::solver::metrics::{AggregatedMetrics, Counter, GameOutcome};
     use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng, seq::SliceRandom};
 
     fn shuffle(rng: &mut impl Rng) -> impl FnMut(&mut [i8]) {
@@ -892,15 +893,15 @@ mod tests {
         let mut metrics = AggregatedMetrics::default();
         let mut validation_metrics = AggregatedMetrics::default();
 
-        let count = 100;
+        let count = 1000;
         let width = 30;
-        let height = 24;
-        let mine_count = 130;
+        let height = 16;
+        let mine_count = 99;
 
         for _seed in 0..count {
             // Uncomment below for some determinism
             let seed = rng.next_u64(); // use _seed for determinism
-            eprintln!("Using random seed: {seed}");
+            // eprintln!("Using random seed: {seed}");
             test_single_random_incremental_play_through(
                 width,
                 height,
@@ -915,6 +916,64 @@ mod tests {
         if !validation_metrics.is_empty() {
             println!("For validation:\n{validation_metrics:#}");
         }
+    }
+
+    fn best_guess(field: &MineField) -> Option<Point> {
+        let best_frontier = field
+            .frontier_cells()
+            .next()
+            .map(|fc| (fc.point, fc.probability.value().unwrap_or(1.0)));
+
+        let best_exterior = field.exterior_cells().next().map(|pt| {
+            let ext_prob = field.exterior_probability().value().unwrap_or(1.0);
+            (pt, ext_prob)
+        });
+
+        match (best_frontier, best_exterior) {
+            (Some((fp, fp_prob)), Some((ep, ep_prob))) => {
+                Some(if ep_prob < fp_prob { ep } else { fp })
+            }
+            (Some((fp, _)), None) => Some(fp),
+            (None, Some((ep, _))) => Some(ep),
+            (None, None) => None,
+        }
+    }
+
+    #[test]
+    fn test_best_guess_prefers_safest_frontier_or_exterior() {
+        // 1) No exterior cells remaining: must pick best frontier cell, not row-major first
+        //    unknown.
+        let mut frontier_only = MineField::with_mine_count(4, 2, 3).unwrap();
+        frontier_only.update(".21.\n....");
+        assert!(frontier_only.solve());
+        assert_eq!(frontier_only.exterior_cells().next(), None);
+        assert_ne!(
+            frontier_only.frontier_cells().next().map(|f| f.point),
+            Some(Point::new(0, 0))
+        );
+        assert_eq!(
+            best_guess(&frontier_only),
+            frontier_only.frontier_cells().next().map(|f| f.point)
+        );
+
+        // 2) Exterior beats frontier: 4x2 with `2` at (0,0) and 2 mines? No, with 3 mines:
+        // Frontier touching (0,0)=2 has 2/3 ≈ 0.67 probability; exterior has 1/4 = 0.25.
+        let mut ext_safer = MineField::with_mine_count(4, 2, 3).unwrap();
+        ext_safer.update("2");
+        assert!(ext_safer.solve());
+        assert_eq!(best_guess(&ext_safer), Some(Point::new(2, 0)));
+
+        // 3) Frontier beats exterior: 4x2 with `1` at (0,0) and 4 mines:
+        // Frontier has 1/3 ≈ 0.33 probability; exterior has 3/4 = 0.75.
+        let mut frontier_safer = MineField::with_mine_count(4, 2, 4).unwrap();
+        frontier_safer.update("1");
+        assert!(frontier_safer.solve());
+        assert_eq!(best_guess(&frontier_safer), Some(Point::new(1, 0)));
+
+        // 4) Empty frontier with exterior remaining: picks first exterior cell.
+        let mut empty_frontier = MineField::with_mine_count(3, 1, 1).unwrap();
+        assert!(empty_frontier.solve());
+        assert_eq!(best_guess(&empty_frontier), Some(Point::new(0, 0)));
     }
 
     fn test_single_random_incremental_play_through(
@@ -940,6 +999,10 @@ mod tests {
 
         let mut loop_count = 0;
         loop {
+            if builder.field.is_won() {
+                builder.field.metrics.set_outcome(GameOutcome::Won);
+                break;
+            }
             #[cfg(feature = "debug-playthrough")]
             {
                 // DetailMineField::eprintln(&builder.field);
@@ -960,13 +1023,18 @@ mod tests {
                 }
             }
             if inferred.is_empty() {
-                if let Some(pt) = builder.safe_frontier_hint() {
+                if let Some(pt) = best_guess(&builder.field) {
                     let idx = builder.field.cell_idx(pt);
                     assert_eq!(builder.field.cells[idx].value, CellValue::UNKNOWN);
-                    builder.field.metrics.inc_hints();
+                    builder.field.metrics.inc(Counter::HintsNeeded);
+                    if builder.cell_value(pt) == UserCellValue::Mine {
+                        builder.field.metrics.set_outcome(GameOutcome::Lost);
+                        break;
+                    }
                     builder.expand_points([pt]);
                     assert_ne!(builder.field.cells[idx].value, CellValue::UNKNOWN);
                 } else {
+                    builder.field.metrics.set_outcome(GameOutcome::Won);
                     break;
                 }
             } else {

@@ -112,7 +112,8 @@ pub struct UserCellWithInference {
 }
 
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct CellIdx(pub(super) u32);
+#[repr(transparent)]
+pub(super) struct CellIdx(u32);
 
 impl CellIdx {
     pub(super) fn neighbor_offsets(width: u32) -> [i32; 8] {
@@ -133,8 +134,16 @@ impl CellIdx {
         })
     }
 
+    #[inline]
+    #[must_use]
     pub(super) fn val(&self) -> u32 {
         self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn inc(&self) -> Self {
+        Self(self.0 + 1)
     }
 
     /// Applies an in-place XOR across all 8 neighbor [`CellNeighbors`] structs using a
@@ -188,18 +197,21 @@ impl CellIdx {
 }
 
 impl From<u32> for CellIdx {
+    #[inline]
     fn from(value: u32) -> Self {
         Self(value)
     }
 }
 
 impl From<CellIdx> for u32 {
+    #[inline]
     fn from(value: CellIdx) -> Self {
         value.0
     }
 }
 
 impl From<CellIdx> for usize {
+    #[inline]
     fn from(value: CellIdx) -> Self {
         value.0 as usize
     }
@@ -285,7 +297,6 @@ impl CellValue {
     }
 
     #[inline]
-    #[cfg(any(test, feature = "debug"))]
     pub(super) fn is_wall(&self) -> bool {
         *self == Self::WALL
     }
