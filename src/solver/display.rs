@@ -318,7 +318,7 @@ impl<'a> Display for DetailMineField<'a> {
             if pt.x == 0 || pt.y == 0 || pt.y == self.0.height() + 1 {
                 continue;
             }
-            let idx = CellIdx(idx as u32);
+            let idx = CellIdx::from(idx as u32);
             write!(f, "{spacer}  {idx:3}: {cell}")?;
         }
         write!(f, "{spacer}],")?;

@@ -575,13 +575,9 @@ pub(super) fn populate_exact_probabilities<'a>(
         } else {
             None
         };
-        let ext_prob = if calculate_probabilities && exterior_unknowns > 0 {
-            (rem_ext as f64 / exterior_unknowns as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
         return Some(ExactGlobalOutcome {
-            exterior_probability: if calculate_probabilities {
+            exterior_probability: if calculate_probabilities && exterior_unknowns > 0 {
+                let ext_prob = (rem_ext as f64 / exterior_unknowns as f64).clamp(0.0, 1.0);
                 CellProbability::Exact(ext_prob)
             } else {
                 CellProbability::NotCalculated
@@ -647,9 +643,9 @@ pub(super) fn populate_exact_probabilities<'a>(
         None
     };
 
-    let exterior_prob = if !calculate_probabilities {
+    let exterior_prob = if !calculate_probabilities || exterior_unknowns == 0 {
         CellProbability::NotCalculated
-    } else if exterior_unknowns > 0 {
+    } else {
         let mut max_total_log2 = f64::NEG_INFINITY;
         for (i, &c) in total_poly.coeffs.iter().enumerate() {
             if c > 0.0 {
@@ -678,8 +674,6 @@ pub(super) fn populate_exact_probabilities<'a>(
                 ((expected_ext_mines / sum_w) / exterior_unknowns as f64).clamp(0.0, 1.0),
             )
         }
-    } else {
-        CellProbability::Exact(0.0)
     };
 
     // Populate fixed-mine-count partitions now that global satisfiability is verified.

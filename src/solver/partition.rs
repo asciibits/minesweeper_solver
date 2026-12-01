@@ -503,7 +503,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let complete = self
             .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
             .is_continue();
-        let steps_used = if LIMITED {
+        let steps_used = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
             max_steps - self.steps_remaining
         } else {
             0
@@ -557,6 +557,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 return ControlFlow::Break(());
             }
             self.steps_remaining -= 1;
+        } else if cfg!(any(debug_assertions, test, feature = "debug")) {
+            self.steps_remaining = self.steps_remaining.saturating_sub(1);
         }
 
         let Some(IndexedSolutionCount { id, solution_count }) = self.ordered_by_solutions.pop_min()
