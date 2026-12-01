@@ -7,7 +7,7 @@
 mod solver;
 
 pub use solver::{
-    MineField, SolverError,
+    CellMineProbability, MineField, PartitionSolveSummary, SolverError,
     cell::{
         InferredValue, UserCell as Cell, UserCellValue as CellValue,
         UserValueWithInference as CellWithInference,

@@ -442,28 +442,32 @@ impl FieldBuilder {
     /// Reveals `points` on the underlying [`MineField`] and recursively flood-fills any revealed
     /// `0`-count cells to expose their entire connected zero-region and its adjacent clue boundary.
     pub fn expand_points(&mut self, points: impl IntoIterator<Item = Point>) -> &mut Self {
-        use std::collections::HashSet;
-
-        let mut all_pts = HashSet::with_capacity(self.mines.len());
-        let mut zero_queue = Vec::with_capacity(self.mines.len());
-
         let width = self.field.width();
         let height = self.field.height();
+        let mut visited = vec![false; self.mines.len()];
+        let mut all_pts = Vec::new();
+        let mut zero_queue = Vec::new();
 
         for pt in points {
-            all_pts.insert(pt);
-            if self.mines[(pt.x + pt.y * width) as usize].count() == 0 {
-                zero_queue.push(pt);
+            let idx = (pt.x + pt.y * width) as usize;
+            if !visited[idx] {
+                visited[idx] = true;
+                all_pts.push(pt);
+                if self.mines[idx].count() == 0 {
+                    zero_queue.push(pt);
+                }
             }
         }
         while let Some(pt) = zero_queue.pop() {
             for dir in DirectionSet::all_neighbors(pt, width, height) {
                 let n_pt = pt.neighbor(dir);
-
-                if all_pts.insert(n_pt)
-                    && self.mines[(n_pt.x + n_pt.y * width) as usize].count() == 0
-                {
-                    zero_queue.push(n_pt);
+                let n_idx = (n_pt.x + n_pt.y * width) as usize;
+                if !visited[n_idx] {
+                    visited[n_idx] = true;
+                    all_pts.push(n_pt);
+                    if self.mines[n_idx].count() == 0 {
+                        zero_queue.push(n_pt);
+                    }
                 }
             }
         }
