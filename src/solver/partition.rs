@@ -270,6 +270,23 @@ pub(super) struct PartitionStatsByMineCount {
 }
 
 impl PartitionStatsByMineCount {
+    pub(super) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(super) fn flagged_and_unknown_counts(&self, cells: &[Cell]) -> (u16, usize) {
+        let mut flagged = 0u16;
+        let mut unknown = 0usize;
+        for &idx in self.unknown_members.iter() {
+            if cells[idx].value.is_mine() {
+                flagged += 1;
+            } else if cells[idx].value.is_unknown() {
+                unknown += 1;
+            }
+        }
+        (flagged, unknown)
+    }
+
     fn visit_forced_cells_helper<T: TallyCount>(
         unknown_members: &IndexBox<UnknownIdx, CellIdx>,
         tallies: &[(u16, PartitionStats<T>)],
@@ -311,41 +328,460 @@ impl PartitionStatsByMineCount {
         }
     }
 
-    fn visit_mine_probabilities_helper<T: TallyCount>(
+    fn tally_buckets_helper<T: TallyCount>(
+        tallies: &[(u16, PartitionStats<T>)],
+        flagged_count: u16,
+    ) -> Option<Vec<(usize, f64)>> {
+        let mut buckets = Vec::with_capacity(tallies.len());
+        let mut has_positive = false;
+        for (mc, stats) in tallies {
+            let m = mc.checked_sub(flagged_count)? as usize;
+            let n = stats.n.into_f64();
+            has_positive |= n > 0.0;
+            buckets.push((m, n));
+        }
+        has_positive.then_some(buckets)
+    }
+
+    fn tally_buckets(&self, flagged_count: u16) -> Option<Vec<(usize, f64)>> {
+        match &self.stats_by_mine_count {
+            U64(tallies) => Self::tally_buckets_helper(tallies, flagged_count),
+            U128(tallies) => Self::tally_buckets_helper(tallies, flagged_count),
+        }
+    }
+
+    fn visit_weighted_probabilities_helper<T: TallyCount>(
         unknown_members: &IndexBox<UnknownIdx, CellIdx>,
         tallies: &[(u16, PartitionStats<T>)],
-        complete: bool,
+        cells: &[Cell],
+        bucket_weights: &[f64],
+        is_exact: bool,
         mut visit: impl FnMut(CellIdx, f64, bool),
     ) {
-        let total_n: f64 = tallies.iter().map(|(_, stats)| stats.n.into_f64()).sum();
-        if total_n == 0.0 {
+        let total_w: f64 = bucket_weights.iter().sum();
+        if total_w <= 0.0 || !total_w.is_finite() {
             return;
         }
 
         for (unknown_idx, &cell_idx) in unknown_members.enumerate_idx() {
-            let cell_sum: f64 = tallies
-                .iter()
-                .map(|(_, stats)| stats.cell_mine_tally[unknown_idx].into_f64())
-                .sum();
-            visit(cell_idx, cell_sum / total_n, complete);
+            if !cells[cell_idx].value.is_unknown() {
+                continue;
+            }
+            let mut weighted_sum = 0.0f64;
+            for ((_, stats), &w) in tallies.iter().zip(bucket_weights) {
+                if w > 0.0 {
+                    let n = stats.n.into_f64();
+                    if n > 0.0 {
+                        weighted_sum += w * (stats.cell_mine_tally[unknown_idx].into_f64() / n);
+                    }
+                }
+            }
+            visit(cell_idx, (weighted_sum / total_w).clamp(0.0, 1.0), is_exact);
         }
     }
 
-    pub(super) fn visit_mine_probabilities(&self, visit: impl FnMut(CellIdx, f64, bool)) {
+    fn visit_weighted_probabilities(
+        &self,
+        cells: &[Cell],
+        bucket_weights: &[f64],
+        is_exact: bool,
+        visit: impl FnMut(CellIdx, f64, bool),
+    ) {
         match &self.stats_by_mine_count {
-            U64(tallies) => Self::visit_mine_probabilities_helper(
+            U64(tallies) => Self::visit_weighted_probabilities_helper(
                 &self.unknown_members,
                 tallies,
-                self.complete,
+                cells,
+                bucket_weights,
+                is_exact,
                 visit,
             ),
-            U128(tallies) => Self::visit_mine_probabilities_helper(
+            U128(tallies) => Self::visit_weighted_probabilities_helper(
                 &self.unknown_members,
                 tallies,
-                self.complete,
+                cells,
+                bucket_weights,
+                is_exact,
                 visit,
             ),
         }
+    }
+
+    pub(super) fn visit_density_weighted_probabilities(
+        &self,
+        cells: &[Cell],
+        density: f64,
+        exact_if_single_count: bool,
+        visit: impl FnMut(CellIdx, f64, bool),
+    ) {
+        let (flagged_count, unknown_count) = self.flagged_and_unknown_counts(cells);
+        if unknown_count == 0 {
+            return;
+        }
+        let Some(buckets) = self.tally_buckets(flagged_count) else {
+            return;
+        };
+
+        if buckets.len() == 1 {
+            let weights = [1.0];
+            self.visit_weighted_probabilities(
+                cells,
+                &weights,
+                self.complete && exact_if_single_count,
+                visit,
+            );
+            return;
+        }
+
+        let p = if density.is_nan() {
+            0.20
+        } else {
+            density.clamp(0.0, 1.0)
+        };
+
+        let mut weights = vec![0.0f64; buckets.len()];
+        if p <= 0.0 {
+            weights[0] = 1.0;
+        } else if p >= 1.0 {
+            *weights.last_mut().unwrap() = 1.0;
+        } else {
+            let log_odds = (p / (1.0 - p)).ln();
+            let mut max_log = f64::NEG_INFINITY;
+            let mut logs = Vec::with_capacity(buckets.len());
+            for &(m, n) in &buckets {
+                if n <= 0.0 {
+                    logs.push(f64::NEG_INFINITY);
+                    continue;
+                }
+                let lw = (m as f64) * log_odds + n.ln();
+                max_log = max_log.max(lw);
+                logs.push(lw);
+            }
+            for (w, lw) in weights.iter_mut().zip(logs) {
+                if lw.is_finite() {
+                    *w = (lw - max_log).exp();
+                }
+            }
+        }
+
+        self.visit_weighted_probabilities(cells, &weights, false, visit);
+    }
+}
+
+/// Sparse-offset polynomial of normalized solution counts indexed by partition mine count.
+#[derive(Clone)]
+struct ProbPoly {
+    offset: usize,
+    coeffs: Vec<f64>,
+}
+
+impl ProbPoly {
+    fn empty() -> Self {
+        Self {
+            offset: 0,
+            coeffs: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.coeffs.is_empty()
+    }
+
+    fn max_m(&self) -> usize {
+        self.offset + self.coeffs.len() - 1
+    }
+
+    fn from_buckets(buckets: &[(usize, f64)]) -> Option<Self> {
+        let m_min = buckets.first()?.0;
+        let m_max = buckets.last()?.0;
+        let max_n = buckets.iter().map(|&(_, n)| n).fold(0.0f64, f64::max);
+        if max_n <= 0.0 {
+            return None;
+        }
+        let mut coeffs = vec![0.0f64; m_max - m_min + 1];
+        for &(m, n) in buckets {
+            coeffs[m - m_min] = n / max_n;
+        }
+        Some(Self {
+            offset: m_min,
+            coeffs,
+        })
+    }
+
+    fn normalize(offset: usize, mut coeffs: Vec<f64>) -> Self {
+        let max_val = coeffs.iter().copied().fold(0.0f64, f64::max);
+        if max_val <= 0.0 || !max_val.is_finite() {
+            return Self::empty();
+        }
+        let inv = 1.0 / max_val;
+        for c in &mut coeffs {
+            *c *= inv;
+        }
+        Self { offset, coeffs }
+    }
+
+    fn trim(&self, valid_min: usize, valid_max: usize) -> Self {
+        if self.is_empty() {
+            return Self::empty();
+        }
+        let lo = self.offset.max(valid_min);
+        let hi = self.max_m().min(valid_max);
+        if lo > hi {
+            return Self::empty();
+        }
+        let coeffs = self.coeffs[(lo - self.offset)..=(hi - self.offset)].to_vec();
+        Self::normalize(lo, coeffs)
+    }
+
+    fn mul_trimmed(a: &Self, b: &Self, valid_min: usize, valid_max: usize) -> Self {
+        if a.is_empty() || b.is_empty() {
+            return Self::empty();
+        }
+        let lo = (a.offset + b.offset).max(valid_min);
+        let hi = (a.max_m() + b.max_m()).min(valid_max);
+        if lo > hi {
+            return Self::empty();
+        }
+
+        let mut out = vec![0.0f64; hi - lo + 1];
+        let b_max_idx = b.coeffs.len() - 1;
+        for (ia, &ca) in a.coeffs.iter().enumerate() {
+            if ca == 0.0 {
+                continue;
+            }
+            let a_m = a.offset + ia;
+            let base = a_m + b.offset;
+            let j_lo = lo.saturating_sub(base);
+            let Some(j_hi_raw) = hi.checked_sub(base) else {
+                continue;
+            };
+            let j_hi = j_hi_raw.min(b_max_idx);
+            if j_lo > j_hi {
+                continue;
+            }
+            for (ib, &cb) in b.coeffs[j_lo..=j_hi].iter().enumerate() {
+                out[base + j_lo + ib - lo] += ca * cb;
+            }
+        }
+        Self::normalize(lo, out)
+    }
+}
+
+enum ProdChild {
+    Leaf(usize),
+    Branch(Box<ProdNode>, Box<ProdNode>),
+}
+
+struct ProdNode {
+    min_m: usize,
+    max_m: usize,
+    poly: ProbPoly,
+    child: ProdChild,
+}
+
+impl ProdNode {
+    fn build(polys: &[ProbPoly], l: usize, r: usize) -> Self {
+        if l + 1 == r {
+            let p = &polys[l];
+            return Self {
+                min_m: p.offset,
+                max_m: p.max_m(),
+                poly: p.clone(),
+                child: ProdChild::Leaf(l),
+            };
+        }
+        let mid = l + (r - l) / 2;
+        let left = Box::new(Self::build(polys, l, mid));
+        let right = Box::new(Self::build(polys, mid, r));
+        let min_m = left.min_m + right.min_m;
+        let max_m = left.max_m + right.max_m;
+        let poly = ProbPoly::mul_trimmed(&left.poly, &right.poly, min_m, max_m);
+        Self {
+            min_m,
+            max_m,
+            poly,
+            child: ProdChild::Branch(left, right),
+        }
+    }
+
+    fn collect_leave_one_out(
+        &self,
+        outer_dp: &ProbPoly,
+        s_lo: usize,
+        s_hi: usize,
+        out: &mut [ProbPoly],
+    ) {
+        let trimmed = outer_dp.trim(
+            s_lo.saturating_sub(self.max_m),
+            s_hi.saturating_sub(self.min_m),
+        );
+        if trimmed.is_empty() {
+            return;
+        }
+        match &self.child {
+            ProdChild::Leaf(idx) => {
+                out[*idx] = trimmed;
+            }
+            ProdChild::Branch(left, right) => {
+                let left_outer = ProbPoly::mul_trimmed(
+                    &trimmed,
+                    &right.poly,
+                    s_lo.saturating_sub(left.max_m),
+                    s_hi.saturating_sub(left.min_m),
+                );
+                let right_outer = ProbPoly::mul_trimmed(
+                    &trimmed,
+                    &left.poly,
+                    s_lo.saturating_sub(right.max_m),
+                    s_hi.saturating_sub(right.min_m),
+                );
+                left.collect_leave_one_out(&left_outer, s_lo, s_hi, out);
+                right.collect_leave_one_out(&right_outer, s_lo, s_hi, out);
+            }
+        }
+    }
+}
+
+/// Computes exact global-mine-count-weighted cell probabilities across all completed partitions.
+///
+/// Precondition: every partition in `parts` has `complete == true`.
+pub(super) fn visit_exact_mine_probabilities<'a>(
+    parts: impl IntoIterator<Item = &'a PartitionStatsByMineCount>,
+    cells: &[Cell],
+    remaining_mines_all_unknowns: i64,
+    exterior_unknowns: usize,
+    mut visit: impl FnMut(CellIdx, f64, bool),
+) {
+    if remaining_mines_all_unknowns < 0 {
+        return;
+    }
+    let rem = remaining_mines_all_unknowns as usize;
+
+    struct VarPartition<'a> {
+        stats: &'a PartitionStatsByMineCount,
+        buckets: Vec<(usize, f64)>,
+    }
+
+    let mut fixed_parts: Vec<&PartitionStatsByMineCount> = Vec::new();
+    let mut fixed_partition_mines = 0usize;
+    let mut var_parts: Vec<VarPartition<'a>> = Vec::new();
+    let mut var_polys: Vec<ProbPoly> = Vec::new();
+
+    for stats in parts {
+        let (flagged_count, unknown_count) = stats.flagged_and_unknown_counts(cells);
+        let Some(buckets) = stats.tally_buckets(flagged_count) else {
+            return;
+        };
+        if buckets.len() == 1 {
+            fixed_partition_mines += buckets[0].0;
+            if unknown_count > 0 {
+                fixed_parts.push(stats);
+            }
+        } else if unknown_count > 0 {
+            let Some(poly) = ProbPoly::from_buckets(&buckets) else {
+                return;
+            };
+            var_polys.push(poly);
+            var_parts.push(VarPartition { stats, buckets });
+        }
+    }
+
+    if var_parts.is_empty() {
+        let rem_ext = rem as i64 - fixed_partition_mines as i64;
+        if rem_ext < 0 || rem_ext > exterior_unknowns as i64 {
+            return;
+        }
+        let weights = [1.0];
+        for stats in fixed_parts {
+            stats.visit_weighted_probabilities(cells, &weights, true, &mut visit);
+        }
+        return;
+    }
+
+    let root = ProdNode::build(&var_polys, 0, var_parts.len());
+    let s_min = fixed_partition_mines + root.min_m;
+    let s_max = fixed_partition_mines + root.max_m;
+    let s_lo_i64 = (s_min as i64).max(rem as i64 - exterior_unknowns as i64);
+    let s_hi_i64 = (s_max as i64).min(rem as i64);
+    if s_lo_i64 > s_hi_i64 {
+        return;
+    }
+    let s_lo = s_lo_i64 as usize;
+    let s_hi = s_hi_i64 as usize;
+
+    let initial_outer = ProbPoly {
+        offset: fixed_partition_mines,
+        coeffs: vec![1.0],
+    };
+    if ProbPoly::mul_trimmed(&initial_outer, &root.poly, s_lo, s_hi).is_empty() {
+        return;
+    }
+
+    // Exact log C(exterior_unknowns, rem - s) relative to s = s_lo, computed via step ratios so
+    // arbitrarily large boards never overflow f64.
+    let mut ext_log = vec![0.0f64; s_hi - s_lo + 1];
+    let mut r = rem - s_lo;
+    for idx in 1..ext_log.len() {
+        ext_log[idx] =
+            ext_log[idx - 1] + (r as f64).ln() - ((exterior_unknowns - r + 1) as f64).ln();
+        r -= 1;
+    }
+
+    // Emit fixed-mine-count partitions first now that global satisfiability is verified.
+    let fixed_weights = [1.0];
+    for stats in fixed_parts {
+        stats.visit_weighted_probabilities(cells, &fixed_weights, true, &mut visit);
+    }
+
+    let mut leave_one_out = vec![ProbPoly::empty(); var_parts.len()];
+    root.collect_leave_one_out(&initial_outer, s_lo, s_hi, &mut leave_one_out);
+
+    for (vp, other_dp) in var_parts.iter().zip(leave_one_out.iter()) {
+        if other_dp.is_empty() {
+            continue;
+        }
+        let mut max_log = f64::NEG_INFINITY;
+        for &(m_j, n_j) in &vp.buckets {
+            if n_j <= 0.0 {
+                continue;
+            }
+            let log_n = n_j.ln();
+            for (k, &d) in other_dp.coeffs.iter().enumerate() {
+                if d <= 0.0 {
+                    continue;
+                }
+                let s = other_dp.offset + k + m_j;
+                if (s_lo..=s_hi).contains(&s) {
+                    max_log = max_log.max(d.ln() + log_n + ext_log[s - s_lo]);
+                }
+            }
+        }
+        if !max_log.is_finite() {
+            continue;
+        }
+
+        let mut bucket_weights = Vec::with_capacity(vp.buckets.len());
+        for &(m_j, n_j) in &vp.buckets {
+            if n_j <= 0.0 {
+                bucket_weights.push(0.0);
+                continue;
+            }
+            let log_n = n_j.ln();
+            let mut sum_w = 0.0f64;
+            for (k, &d) in other_dp.coeffs.iter().enumerate() {
+                if d <= 0.0 {
+                    continue;
+                }
+                let s = other_dp.offset + k + m_j;
+                if (s_lo..=s_hi).contains(&s) {
+                    sum_w += (d.ln() + log_n + ext_log[s - s_lo] - max_log).exp();
+                }
+            }
+            bucket_weights.push(sum_w);
+        }
+
+        vp.stats
+            .visit_weighted_probabilities(cells, &bucket_weights, true, &mut visit);
     }
 }
 
