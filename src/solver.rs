@@ -19,7 +19,9 @@ use crate::{
             create_grid_with_border,
         },
         metrics::Metrics,
-        partition::{Partition, PartitionId, PartitionSolveOutcome},
+        partition::{
+            Partition, PartitionId, PartitionSolveOutcome, visit_exact_mine_probabilities,
+        },
     },
 };
 
@@ -82,6 +84,7 @@ pub struct MineField {
 }
 
 const MAX_SIZE: u32 = u32::MAX >> 9;
+const DEFAULT_MINE_DENSITY: f64 = 0.20;
 
 impl MineField {
     /// Creates a new [`MineField`] with the given dimensions and no total mine count constraint.
@@ -440,23 +443,96 @@ impl MineField {
         }
     }
 
-    /// Returns per-cell mine probability estimates for still-unknown cells in partitions that have
-    /// been solved (either completely, or partially before hitting a step limit).
+    /// Returns per-cell mine probability estimates for still-unknown cells in solved or partially
+    /// solved partitions.
+    ///
+    /// Uses exact global weighting over all partitions and [`MineField::mine_count`] when the
+    /// total mine count is known and every active partition completed an exhaustive solve.
+    /// Otherwise falls back to density weighting per partition using the board's remaining mine
+    /// density (if [`MineField::mine_count`] is set) or a default 20% density prior (matching
+    /// Expert boards).
     pub fn partition_mine_probabilities(&self) -> Vec<CellMineProbability> {
+        self.partition_mine_probabilities_with_density(DEFAULT_MINE_DENSITY)
+    }
+
+    /// Like [`MineField::partition_mine_probabilities`], but uses `fallback_density` (clamped to
+    /// `0.0..=1.0`, defaulting to `0.20` if `NaN`) when [`MineField::mine_count`] is `None`.
+    pub fn partition_mine_probabilities_with_density(
+        &self,
+        fallback_density: f64,
+    ) -> Vec<CellMineProbability> {
+        if self.partitions.is_empty() {
+            return Vec::new();
+        }
+
         let mut estimates = Vec::new();
+        let density = if let Some(total_mines) = self.mine_count {
+            let border_pad = self.width_with_border as usize + 1;
+            let mut total_unknowns = 0usize;
+            let mut total_known_mines = 0usize;
+            for cell in &self.cells[border_pad..self.cells.len() - border_pad] {
+                if cell.value.is_unknown() {
+                    total_unknowns += 1;
+                } else if cell.value.is_mine() {
+                    total_known_mines += 1;
+                }
+            }
+
+            let all_complete = self
+                .partitions
+                .values()
+                .all(|p| p.stats().is_some_and(|s| s.is_complete()));
+            if all_complete {
+                let partition_unknowns: usize = self
+                    .partitions
+                    .values()
+                    .filter_map(|p| p.stats())
+                    .map(|stats| stats.flagged_and_unknown_counts(&self.cells).1)
+                    .sum();
+                let exterior_unknowns = total_unknowns.saturating_sub(partition_unknowns);
+                let remaining_mines = total_mines as i64 - total_known_mines as i64;
+                visit_exact_mine_probabilities(
+                    self.partitions.values().filter_map(|p| p.stats()),
+                    &self.cells,
+                    remaining_mines,
+                    exterior_unknowns,
+                    |idx, probability, is_exact| {
+                        estimates.push(CellMineProbability {
+                            point: self.coordinates(idx),
+                            probability,
+                            is_exact,
+                        });
+                    },
+                );
+                return estimates;
+            }
+
+            if total_unknowns > 0 {
+                ((total_mines as f64 - total_known_mines as f64) / total_unknowns as f64)
+                    .clamp(0.0, 1.0)
+            } else {
+                fallback_density
+            }
+        } else {
+            fallback_density
+        };
+
         for partition in self.partitions.values() {
             let Some(stats) = partition.stats() else {
                 continue;
             };
-            stats.visit_mine_probabilities(|idx, probability, is_exact| {
-                if self.cells[idx].value.is_unknown() {
+            stats.visit_density_weighted_probabilities(
+                &self.cells,
+                density,
+                true,
+                |idx, probability, is_exact| {
                     estimates.push(CellMineProbability {
                         point: self.coordinates(idx),
                         probability,
                         is_exact,
                     });
-                }
-            });
+                },
+            );
         }
         estimates
     }
@@ -1115,7 +1191,9 @@ pub struct CellMineProbability {
     pub point: Point,
     /// Estimated probability (`0.0..=1.0`) that the cell contains a mine.
     pub probability: f64,
-    /// `true` if computed from an exhaustive partition solve; `false` if from an interrupted run.
+    /// `true` when computed without approximation (exact global weighting under
+    /// [`MineField::mine_count`], or an exhaustively solved partition with a single valid mine
+    /// count); `false` when estimated via density fallback or an interrupted search.
     pub is_exact: bool,
 }
 
@@ -2846,5 +2924,205 @@ mod tests {
             0
         );
         assert_all_invariants(&field);
+    }
+
+    fn create_with_mine_count(spec: &str, mine_count: u32) -> MineField {
+        let (width, height, cell_iter) = MineField::cells_and_size_from_spec(spec);
+        let mut field = MineField::with_mine_count(width, height, mine_count).unwrap();
+        for cell in cell_iter {
+            field.pending.push(IndexedCellValue {
+                idx: field.cell_idx(cell.point),
+                value: cell.value.into(),
+            });
+        }
+        field.solve();
+        field
+    }
+
+    fn prob_at(probs: &[CellMineProbability], x: u32, y: u32) -> CellMineProbability {
+        *probs
+            .iter()
+            .find(|p| p.point == Point::new(x, y))
+            .unwrap_or_else(|| panic!("missing probability for ({x}, {y})"))
+    }
+
+    #[test]
+    fn test_partition_mine_probabilities_density_fallback() {
+        // Partition solutions: (m=1: center=1) and (m=2: ends=1).
+        let mut field = MineField::create(".1.1.");
+        field.solve_partitions();
+
+        // Default density p=0.20 weights m=2 relative to m=1 by p/(1-p) = 0.25 => 4/5 vs 1/5.
+        let default_probs = field.partition_mine_probabilities();
+        assert_eq!(default_probs.len(), 3);
+        assert!((prob_at(&default_probs, 2, 0).probability - 0.8).abs() < 1e-12);
+        assert!((prob_at(&default_probs, 0, 0).probability - 0.2).abs() < 1e-12);
+        assert!((prob_at(&default_probs, 4, 0).probability - 0.2).abs() < 1e-12);
+        assert!(default_probs.iter().all(|p| !p.is_exact));
+
+        let half_probs = field.partition_mine_probabilities_with_density(0.5);
+        assert!((prob_at(&half_probs, 2, 0).probability - 0.5).abs() < 1e-12);
+        assert!((prob_at(&half_probs, 0, 0).probability - 0.5).abs() < 1e-12);
+
+        let zero_probs = field.partition_mine_probabilities_with_density(0.0);
+        assert!((prob_at(&zero_probs, 2, 0).probability - 1.0).abs() < 1e-12);
+        assert!((prob_at(&zero_probs, 0, 0).probability - 0.0).abs() < 1e-12);
+
+        let one_probs = field.partition_mine_probabilities_with_density(1.0);
+        assert!((prob_at(&one_probs, 2, 0).probability - 0.0).abs() < 1e-12);
+        assert!((prob_at(&one_probs, 0, 0).probability - 1.0).abs() < 1e-12);
+
+        // Single mine-count partition doesn't depend on density, so `is_exact` stays true.
+        let mut exact_single = MineField::create(".1.");
+        exact_single.solve_partitions();
+        let exact_probs = exact_single.partition_mine_probabilities();
+        assert_eq!(exact_probs.len(), 2);
+        assert!(
+            exact_probs
+                .iter()
+                .all(|p| p.is_exact && (p.probability - 0.5).abs() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn test_partition_mine_probabilities_exact_global_dp_single_and_multi_partition() {
+        let mut field_m1 = create_with_mine_count(".1.1.", 1);
+        field_m1.solve_partitions();
+        let probs_m1 = field_m1.partition_mine_probabilities();
+        assert!((prob_at(&probs_m1, 2, 0).probability - 1.0).abs() < 1e-12);
+        assert!((prob_at(&probs_m1, 0, 0).probability - 0.0).abs() < 1e-12);
+        assert!((prob_at(&probs_m1, 4, 0).probability - 0.0).abs() < 1e-12);
+        assert!(probs_m1.iter().all(|p| p.is_exact));
+
+        let mut field_m2 = create_with_mine_count(".1.1.", 2);
+        field_m2.solve_partitions();
+        let probs_m2 = field_m2.partition_mine_probabilities();
+        assert!((prob_at(&probs_m2, 2, 0).probability - 0.0).abs() < 1e-12);
+        assert!((prob_at(&probs_m2, 0, 0).probability - 1.0).abs() < 1e-12);
+        assert!((prob_at(&probs_m2, 4, 0).probability - 1.0).abs() < 1e-12);
+        assert!(probs_m2.iter().all(|p| p.is_exact));
+
+        // Two `.1.1.` partitions separated by walls plus 10 isolated exterior unknowns:
+        // Total mines = 3 allows:
+        //   (1, 1, ext=1): C(10, 1) = 10 ways
+        //   (1, 2, ext=0): C(10, 0) = 1 way
+        //   (2, 1, ext=0): C(10, 0) = 1 way
+        // So each partition gets m=1 with prob 11/12 and m=2 with prob 1/12.
+        let mut multi = create_with_mine_count(
+            ".1.1.@.1.1.@
+             @@@@@@@@@@@@
+             ..........@@",
+            3,
+        );
+        multi.solve_partitions();
+        let probs_multi = multi.partition_mine_probabilities();
+        assert_eq!(probs_multi.len(), 6);
+        assert!((prob_at(&probs_multi, 2, 0).probability - 11.0 / 12.0).abs() < 1e-12);
+        assert!((prob_at(&probs_multi, 0, 0).probability - 1.0 / 12.0).abs() < 1e-12);
+        assert!((prob_at(&probs_multi, 8, 0).probability - 11.0 / 12.0).abs() < 1e-12);
+        assert!((prob_at(&probs_multi, 6, 0).probability - 1.0 / 12.0).abs() < 1e-12);
+        assert!(probs_multi.iter().all(|p| p.is_exact));
+    }
+
+    #[test]
+    fn test_partition_mine_probabilities_does_not_double_count_partition_forced_mines() {
+        // Left partition forces 2 mines at (0,1) and (2,1); right `.1.1.` chooses m=1 or m=2.
+        // With global mine_count=3 and 0 exterior unknowns, right partition must take m=1.
+        let mut field = create_with_mine_count(
+            "121@.1.1.
+             ...@@@@@@",
+            3,
+        );
+        field.solve_partitions();
+        let probs = field.partition_mine_probabilities();
+        assert_eq!(probs.len(), 3);
+        assert!((prob_at(&probs, 6, 0).probability - 1.0).abs() < 1e-12);
+        assert!((prob_at(&probs, 4, 0).probability - 0.0).abs() < 1e-12);
+        assert!((prob_at(&probs, 8, 0).probability - 0.0).abs() < 1e-12);
+        assert!(probs.iter().all(|p| p.is_exact));
+    }
+
+    #[test]
+    fn test_partition_mine_probabilities_large_board_no_overflow() {
+        // 100x100 with 1806 mines produces huge C(U_out, R - s) combinatorics; verify log-space DP
+        // stays finite and matches expected ~18% remaining density weighting.
+        let mut field = MineField::with_mine_count(100, 100, 1806).unwrap();
+        field
+            .set_cells([
+                UserCell {
+                    point: Point::new(1, 0),
+                    value: UserCellValue::Opened(1),
+                },
+                UserCell {
+                    point: Point::new(3, 0),
+                    value: UserCellValue::Opened(1),
+                },
+                UserCell {
+                    point: Point::new(0, 1),
+                    value: UserCellValue::Wall,
+                },
+                UserCell {
+                    point: Point::new(1, 1),
+                    value: UserCellValue::Wall,
+                },
+                UserCell {
+                    point: Point::new(2, 1),
+                    value: UserCellValue::Wall,
+                },
+                UserCell {
+                    point: Point::new(3, 1),
+                    value: UserCellValue::Wall,
+                },
+                UserCell {
+                    point: Point::new(4, 1),
+                    value: UserCellValue::Wall,
+                },
+            ])
+            .unwrap();
+        field.solve_partitions();
+
+        let probs = field.partition_mine_probabilities();
+        assert_eq!(probs.len(), 3);
+        for p in &probs {
+            assert!(p.is_exact);
+            assert!(p.probability.is_finite() && (0.0..=1.0).contains(&p.probability));
+        }
+        // With ~18% density outside, m=1 dominates m=2 so center cell (2,0) > ends.
+        assert!(prob_at(&probs, 2, 0).probability > 0.75);
+    }
+
+    #[test]
+    fn test_partition_mine_probabilities_interrupted_uses_remaining_mine_density() {
+        // Combine a small `.1.1.` partition with a runaway `4-4-4` lattice under finite mine_count.
+        // Because `4-4-4` is interrupted, `.1.1.` falls back to remaining board mine density.
+        let spec = ".......@.....
+                    .4.4.4.@.1.1.
+                    .......@@@@@@
+                    .4.4.4.@@@@@@
+                    .......@@@@@@";
+        let mut low_density = create_with_mine_count(spec, 8);
+        let summary_low = low_density.solve_partitions_with_step_limit(500);
+        assert_eq!(summary_low.solved, 1);
+        assert_eq!(summary_low.interrupted, 1);
+        let probs_low = low_density.partition_mine_probabilities();
+
+        let mut high_density = create_with_mine_count(spec, 28);
+        let summary_high = high_density.solve_partitions_with_step_limit(500);
+        assert_eq!(summary_high.solved, 1);
+        assert_eq!(summary_high.interrupted, 1);
+        let probs_high = high_density.partition_mine_probabilities();
+
+        assert!(
+            probs_low
+                .iter()
+                .all(|p| !p.is_exact && p.probability.is_finite())
+        );
+        assert!(
+            probs_high
+                .iter()
+                .all(|p| !p.is_exact && p.probability.is_finite())
+        );
+        // Higher remaining density shifts weight toward m=2 (ends=1, center=0) on `.1.1.`.
+        assert!(prob_at(&probs_low, 10, 1).probability > prob_at(&probs_high, 10, 1).probability);
     }
 }
