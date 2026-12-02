@@ -54,6 +54,7 @@ fn hunt_no_guess_boards(
 ) -> (usize, usize) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut inferred = Vec::with_capacity((width * height) as usize);
+    let mut builder: Option<FieldBuilder> = None;
     let mut found = 0usize;
     let mut attempts = 0usize;
 
@@ -63,13 +64,24 @@ fn hunt_no_guess_boards(
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, |cells| {
-                cells.shuffle(&mut rng)
-            });
-        if is_no_guess_board(&mut builder, start_pt, width, height, &mut inferred) {
+        let b = match builder.as_mut() {
+            Some(b) => {
+                b.reset_random_with_zero_region(width, height, mine_count, start_pt, |cells| {
+                    cells.shuffle(&mut rng)
+                });
+                b
+            }
+            None => builder.insert(FieldBuilder::random_with_zero_region(
+                width,
+                height,
+                mine_count,
+                start_pt,
+                |cells| cells.shuffle(&mut rng),
+            )),
+        };
+        if is_no_guess_board(b, start_pt, width, height, &mut inferred) {
             found += 1;
-            black_box(builder.into_mine_field());
+            black_box(b.mine_field());
         }
     }
 
