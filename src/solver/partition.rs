@@ -85,6 +85,13 @@ impl Partition {
         self.stats.as_ref()
     }
 
+    pub(super) fn unknown_count(&self, cells: &[Cell]) -> usize {
+        self.unknown_members
+            .iter()
+            .filter(|&&idx| cells[idx].value.is_unknown())
+            .count()
+    }
+
     pub(super) fn solve_with_step_limit(
         &mut self,
         cells: &[Cell],

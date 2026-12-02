@@ -760,11 +760,21 @@ impl MineField {
 
         self.partitions = partitions;
 
-        if !found_cleared && self.mine_count.is_some() {
-            let t_global = self.metrics.start_timer();
-            found_cleared = self.populate_global_outcome(DEFAULT_MINE_DENSITY, None);
-            self.metrics
-                .record_duration(Activity::GlobalDeduction, t_global);
+        if !found_cleared && let Some(total_mines) = self.mine_count {
+            let part_unknowns: usize = self
+                .partitions
+                .values()
+                .map(|p| p.unknown_count(&self.cells))
+                .sum();
+            let ext_unknowns = (self.unknown_count as usize).saturating_sub(part_unknowns);
+            let rem = total_mines as i64 - self.known_mine_count as i64;
+            let global_impossible = rem > part_unknowns as i64 && rem < ext_unknowns as i64;
+            if !global_impossible {
+                let t_global = self.metrics.start_timer();
+                found_cleared = self.populate_global_outcome(DEFAULT_MINE_DENSITY, None);
+                self.metrics
+                    .record_duration(Activity::GlobalDeduction, t_global);
+            }
         }
 
         self.finish_partition_solve();
