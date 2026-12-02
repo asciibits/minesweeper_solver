@@ -1294,7 +1294,6 @@ mod tests {
         let mut metrics = AggregatedMetrics::default();
         let mut validation_metrics = AggregatedMetrics::default();
 
-        let count = 1000;
         let config = PlaythroughConfig {
             width: 30,
             height: 16,
@@ -1302,6 +1301,23 @@ mod tests {
             start_mode: StartMode::SafeCorner,
             continue_after_loss: true,
         };
+
+        let warmup_count = 200;
+        let count = 1000;
+        
+        let mut warmup_metrics = AggregatedMetrics::default();
+        let mut warmup_validation = AggregatedMetrics::default();
+        for _ in 0..warmup_count {
+            let seed = rng.next_u64();
+            test_single_random_incremental_play_through(
+                config,
+                &mut warmup_metrics,
+                &mut warmup_validation,
+                &mut StdRng::seed_from_u64(seed),
+            );
+        }
+        std::hint::black_box(&warmup_metrics);
+
 
         for _seed in 0..count {
             // Uncomment below for some determinism
@@ -1319,5 +1335,88 @@ mod tests {
         if !validation_metrics.is_empty() {
             println!("For validation:\n{validation_metrics:#}");
         }
+    }
+
+    fn hunt_single_no_guess_board(
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        metrics: &mut AggregatedMetrics,
+        rng: &mut impl Rng,
+    ) -> bool {
+        let start_pt = Point {
+            x: rng.random_range(0..width),
+            y: rng.random_range(0..height),
+        };
+        let mut builder =
+            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, shuffle(rng));
+        builder.expand_points([start_pt]);
+
+        let max_steps = (width * height) as usize;
+        for _ in 0..max_steps {
+            if builder.field.is_won() {
+                builder.field.metrics.set_outcome(GameOutcome::Won);
+                metrics.apply_metrics(&builder.field.metrics);
+                return true;
+            }
+
+            let mut inferred: Vec<_> = builder.field.cleared_cells().collect();
+            if inferred.is_empty() {
+                if builder.field.solve_until_cleared() {
+                    inferred = builder.field.cleared_cells().collect();
+                }
+            }
+            if inferred.is_empty() {
+                builder.field.metrics.inc(Counter::HintsNeeded);
+                builder.field.metrics.set_outcome(GameOutcome::Lost);
+                metrics.apply_metrics(&builder.field.metrics);
+                return false;
+            }
+
+            builder.expand_points(inferred);
+        }
+
+        unreachable!("no-guess playthrough exceeded board area")
+    }
+
+    #[test]
+    #[ignore]
+    fn hunt_test() {
+        let rng = &mut rng();
+        let (width, height, mine_count) = (30, 16, 99);
+
+        let mut warmup_metrics = AggregatedMetrics::default();
+        for _ in 0..200 {
+            let seed = rng.next_u64();
+            hunt_single_no_guess_board(
+                width,
+                height,
+                mine_count,
+                &mut warmup_metrics,
+                &mut StdRng::seed_from_u64(seed),
+            );
+        }
+        std::hint::black_box(&warmup_metrics);
+
+        let target_no_guess = 200;
+        let mut found = 0usize;
+        let mut metrics = AggregatedMetrics::default();
+        while found < target_no_guess {
+            let seed = rng.next_u64();
+            if hunt_single_no_guess_board(
+                width,
+                height,
+                mine_count,
+                &mut metrics,
+                &mut StdRng::seed_from_u64(seed),
+            ) {
+                found += 1;
+            }
+        }
+
+        println!(
+            "For no-guess hunt ({found} found in {} attempts):\n{metrics:#}",
+            metrics.games()
+        );
     }
 }
