@@ -487,7 +487,7 @@ mod imp {
                 let max_d = format_duration(Duration::from_nanos(d.max() as u64));
                 write!(
                     f,
-                    "\n        size {label:>8}: {total:>9} +/- {stdev:>9} (max {max_d:>9}, steps mean {:>6.1}, max {:>5}, {:>5} solves),",
+                    "\n        size {label:>8}: {total:>9} +/- {stdev:>9} (max {max_d:>9}, steps mean {:>7.1}, max {:>6}, {:>6} solves),",
                     s.mean(),
                     s.max() as u64,
                     d.count(),
