@@ -1,13 +1,14 @@
-//! Cell data structures representing both the external, user-facing board state
-//! ([`UserCell`], [`UserCellValue`], [`UserCellWithInference`]) and internal cell representations.
+//! Cell data structures representing both external user-facing board state
+//! ([`api::Cell`], [`api::CellValue`], [`api::InferredValue`], [`api::BoardCell`]) and internal
+//! cell representations.
 
+#[cfg(test)]
+use std::hash::{BuildHasher, Hasher};
 use std::{
     cmp::Ordering,
     fmt::{self, Display, Formatter},
     ops::{Index, IndexMut},
 };
-#[cfg(test)]
-use std::hash::{BuildHasher, Hasher};
 
 use crate::solver::{
     bitset::BitSetIterator,
@@ -27,89 +28,110 @@ pub(super) fn cell_idx(p: Point, width: u32) -> u32 {
     p.to_index(width)
 }
 
-/// A single cell on the Minesweeper board, pairing its [`Point`] coordinates with its
-/// [`UserCellValue`].
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub struct UserCell {
-    /// Grid coordinates of the cell.
-    pub point: Point,
-    /// Current state/value of the cell.
-    pub value: UserCellValue,
+pub(crate) mod api {
+    use std::fmt::{self, Display, Formatter};
+
+    use crate::solver::grid::Point;
+
+    /// A single cell on the Minesweeper board, pairing its [`Point`] coordinates with its
+    /// [`CellValue`].
+    #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+    pub struct Cell {
+        /// Grid coordinates of the cell.
+        pub point: Point,
+        /// Current state/value of the cell.
+        pub value: CellValue,
+    }
+
+    impl Cell {
+        /// Creates a new [`Cell`] at `point` initialized to [`CellValue::Unknown`].
+        pub fn new(point: Point) -> Cell {
+            Cell {
+                point,
+                value: CellValue::Unknown,
+            }
+        }
+    }
+
+    impl Display for Cell {
+        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+            write!(f, "{}: {}", self.point, self.value)
+        }
+    }
+
+    /// The state of a single cell on the Minesweeper board.
+    #[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
+    pub enum CellValue {
+        /// The cell has not been revealed or flagged.
+        #[default]
+        Unknown,
+        /// The cell is an interior wall
+        Wall,
+        /// The cell contains a mine.
+        Mine,
+        /// The cell is revealed and has the given number of adjacent mines (`0..=8`).
+        Opened(u8),
+    }
+
+    impl Display for CellValue {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            match self {
+                CellValue::Unknown => write!(f, "Unknown"),
+                CellValue::Wall => write!(f, "Wall"),
+                CellValue::Mine => write!(f, "MINE"),
+                CellValue::Opened(c) => write!(f, "{c}"),
+            }
+        }
+    }
+
+    /// What the solver has deduced about a [`CellValue::Unknown`] cell.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InferredValue {
+        /// Nothing has been deduced.
+        None,
+        /// The cell is certainly not a mine.
+        Safe,
+        /// The cell is certainly a mine.
+        Mine,
+    }
+
+    /// A cell on the Minesweeper board paired with what the solver has inferred about it.
+    ///
+    /// `inferred` is only ever non-[`InferredValue::None`] when `value` is
+    /// [`CellValue::Unknown`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct BoardCell {
+        /// Grid coordinates of the cell.
+        pub point: Point,
+        /// The visible state supplied by the user.
+        pub value: CellValue,
+        /// The solver's deduction for this cell.
+        pub inferred: InferredValue,
+    }
+
+    impl From<BoardCell> for Cell {
+        #[inline]
+        fn from(cell: BoardCell) -> Self {
+            Cell {
+                point: cell.point,
+                value: cell.value,
+            }
+        }
+    }
 }
 
-impl UserCell {
-    /// Creates a new [`UserCell`] at `point` initialized to [`UserCellValue::Unknown`].
-    pub fn new(point: Point) -> UserCell {
-        UserCell {
+pub(super) use api::{BoardCell, Cell as UserCell, CellValue as UserCellValue, InferredValue};
+
+impl BoardCell {
+    #[inline]
+    pub(super) fn from_cell_value(point: Point, value: CellValue) -> Self {
+        let (value, inferred) = value.into_user_state();
+        Self {
             point,
-            value: UserCellValue::Unknown,
+            value,
+            inferred,
         }
     }
-}
-
-impl Display for UserCell {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}: {}", self.point, self.value)
-    }
-}
-
-/// The state of a single cell on the Minesweeper board.
-#[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
-pub enum UserCellValue {
-    /// The cell has not been revealed or flagged.
-    #[default]
-    Unknown,
-    /// The cell is an interior wall
-    Wall,
-    /// The cell contains a mine.
-    Mine,
-    /// The cell is revealed and has the given number of adjacent mines (`0..=8`).
-    Opened(u8),
-}
-
-impl Display for UserCellValue {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            UserCellValue::Unknown => write!(f, "Unknown"),
-            UserCellValue::Wall => write!(f, "Wall"),
-            UserCellValue::Mine => write!(f, "MINE"),
-            UserCellValue::Opened(c) => write!(f, "{c}"),
-        }
-    }
-}
-
-/// What the solver has deduced about an [`UserCellValue::Unknown`] cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InferredValue {
-    /// Nothing has been deduced.
-    None,
-    /// The cell is certainly not a mine.
-    Safe,
-    /// The cell is certainly a mine.
-    Mine,
-}
-
-/// A user-visible cell value paired with whatever the solver has inferred about it.
-///
-/// `inferred` is only ever non-[`InferredValue::None`] when `value` is
-/// [`UserCellValue::Unknown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserValueWithInference {
-    /// The value supplied by the user.
-    pub value: UserCellValue,
-    /// The solver's deduction for this cell.
-    pub inferred: InferredValue,
-}
-
-/// A user-visible cell paired with whatever the solver has inferred about it.
-///
-/// `inferred` is only ever non-[`InferredValue::None`] when `value` is
-/// [`UserCellValue::Unknown`].
-pub struct UserCellWithInference {
-    /// The value supplied by the user.
-    pub cell: UserCell,
-    /// The solver's deduction for this cell.
-    pub inferred: InferredValue,
 }
 
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -376,65 +398,30 @@ impl From<UserCellValue> for CellValue {
     }
 }
 
-impl From<UserValueWithInference> for CellValue {
-    fn from(value: UserValueWithInference) -> Self {
-        match value {
-            UserValueWithInference {
-                value: UserCellValue::Mine,
-                inferred: InferredValue::None,
-            } => CellValue::MINE,
-            UserValueWithInference {
-                value: UserCellValue::Wall,
-                inferred: InferredValue::None,
-            } => CellValue::WALL,
-            UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::Mine,
-            } => CellValue::FLAGGED,
-            UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::Safe,
-            } => CellValue::CLEARED,
-            UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::None,
-            } => CellValue::UNKNOWN,
-            UserValueWithInference {
-                value: UserCellValue::Opened(c),
-                ..
-            } => CellValue::for_mine_count(c),
+impl From<BoardCell> for CellValue {
+    fn from(cell: BoardCell) -> Self {
+        match (cell.value, cell.inferred) {
+            (UserCellValue::Mine, InferredValue::None) => CellValue::MINE,
+            (UserCellValue::Wall, InferredValue::None) => CellValue::WALL,
+            (UserCellValue::Unknown, InferredValue::Mine) => CellValue::FLAGGED,
+            (UserCellValue::Unknown, InferredValue::Safe) => CellValue::CLEARED,
+            (UserCellValue::Unknown, InferredValue::None) => CellValue::UNKNOWN,
+            (UserCellValue::Opened(c), _) => CellValue::for_mine_count(c),
             _ => unreachable!(),
         }
     }
 }
 
-impl From<CellValue> for UserValueWithInference {
-    fn from(value: CellValue) -> Self {
-        match value {
-            CellValue::MINE => UserValueWithInference {
-                value: UserCellValue::Mine,
-                inferred: InferredValue::None,
-            },
-            CellValue::WALL => UserValueWithInference {
-                value: UserCellValue::Wall,
-                inferred: InferredValue::None,
-            },
-            CellValue::FLAGGED => UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::Mine,
-            },
-            CellValue::CLEARED => UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::Safe,
-            },
-            CellValue::UNKNOWN => UserValueWithInference {
-                value: UserCellValue::Unknown,
-                inferred: InferredValue::None,
-            },
-            c => UserValueWithInference {
-                value: UserCellValue::Opened(c.0 & 0xf),
-                inferred: InferredValue::None,
-            },
+impl CellValue {
+    #[inline]
+    pub(super) fn into_user_state(self) -> (UserCellValue, InferredValue) {
+        match self {
+            CellValue::MINE => (UserCellValue::Mine, InferredValue::None),
+            CellValue::WALL => (UserCellValue::Wall, InferredValue::None),
+            CellValue::FLAGGED => (UserCellValue::Unknown, InferredValue::Mine),
+            CellValue::CLEARED => (UserCellValue::Unknown, InferredValue::Safe),
+            CellValue::UNKNOWN => (UserCellValue::Unknown, InferredValue::None),
+            c => (UserCellValue::Opened(c.0 & 0xf), InferredValue::None),
         }
     }
 }
@@ -526,12 +513,7 @@ pub(super) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32
     reset_grid_with_border_inner(cells, width, height, true);
 }
 
-fn reset_grid_with_border_inner(
-    cells: &mut [Cell],
-    width: u32,
-    height: u32,
-    fill_unknown: bool,
-) {
+fn reset_grid_with_border_inner(cells: &mut [Cell], width: u32, height: u32, fill_unknown: bool) {
     let width = width as usize;
     let height = height as usize;
     let len = (width + 1) * (height + 2) + 1;
@@ -1079,18 +1061,18 @@ mod tests {
             UserCellValue::Opened(8),
         ] {
             let internal: CellValue = user_value.into();
-            let with_inference: UserValueWithInference = internal.into();
+            let with_inference = BoardCell::from_cell_value(Point::default(), internal);
             assert_eq!(with_inference.value, user_value);
             assert_eq!(with_inference.inferred, InferredValue::None);
             assert_eq!(CellValue::from(with_inference), internal);
         }
 
-        let inferred_mine: UserValueWithInference = CellValue::FLAGGED.into();
+        let inferred_mine = BoardCell::from_cell_value(Point::default(), CellValue::FLAGGED);
         assert_eq!(inferred_mine.value, UserCellValue::Unknown);
         assert_eq!(inferred_mine.inferred, InferredValue::Mine);
         assert_eq!(CellValue::from(inferred_mine), CellValue::FLAGGED);
 
-        let inferred_safe: UserValueWithInference = CellValue::CLEARED.into();
+        let inferred_safe = BoardCell::from_cell_value(Point::default(), CellValue::CLEARED);
         assert_eq!(inferred_safe.value, UserCellValue::Unknown);
         assert_eq!(inferred_safe.inferred, InferredValue::Safe);
         assert_eq!(CellValue::from(inferred_safe), CellValue::CLEARED);

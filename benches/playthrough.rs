@@ -2,8 +2,8 @@
 
 extern crate test;
 
-use minesweeper_solver::{Cell, CellValue, FieldBuilder, InferredValue, MineField, Point};
-use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use minesweeper_solver::{Board, Cell, CellValue, InferredValue, MineField, Point};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::hint::black_box;
 use test::Bencher;
 
@@ -232,9 +232,9 @@ fn play_board(
         }
 
         scratch.inferred.clear();
-        scratch.inferred.extend(field.cleared_cells());
-        if scratch.inferred.is_empty() && field.solve_until_cleared() {
-            scratch.inferred.extend(field.cleared_cells());
+        scratch.inferred.extend(field.inferred_safe_cells());
+        if scratch.inferred.is_empty() && field.solve_until_safe() {
+            scratch.inferred.extend(field.inferred_safe_cells());
         }
 
         if !scratch.inferred.is_empty() {
@@ -245,7 +245,7 @@ fn play_board(
         }
 
         field.solve_with_step_limit(SOLVE_STEP_LIMIT);
-        scratch.inferred.extend(field.cleared_cells());
+        scratch.inferred.extend(field.inferred_safe_cells());
         if !scratch.inferred.is_empty() {
             if scratch.expand_and_reveal(field, &board.values, true, None, &mut remaining_safe) {
                 return GameOutcome::Loss;
@@ -274,14 +274,13 @@ fn create_prepared_board(seed: u64, width: u32, height: u32, mine_count: u32) ->
         x: rng.random_range(0..width),
         y: rng.random_range(0..height),
     };
-    let builder =
-        FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, |cells| {
-            cells.shuffle(&mut rng)
-        });
+    let board =
+        Board::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
+            .unwrap();
     let mut values = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
         for x in 0..width {
-            values.push(builder.cell_value(Point { x, y }));
+            values.push(board.cell_value(Point { x, y }));
         }
     }
     PreparedBoard {

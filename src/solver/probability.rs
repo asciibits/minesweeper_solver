@@ -137,6 +137,8 @@ impl PartitionStatsByMineCount {
         }
     }
 
+    /// Invokes `visit(cell_idx, mine_prob, is_exact)` for each un-inferred unknown member by
+    /// weighting `tallies` per mine-count bucket using `bucket_weights`.
     fn visit_weighted_probabilities(
         &self,
         cells: &[Cell],
@@ -201,6 +203,8 @@ impl PartitionStatsByMineCount {
         }
     }
 
+    /// Appends globally forced `(CellIdx, CLEARED | FLAGGED)` deductions restricted to the
+    /// mine-count buckets where `support[bucket_idx]` is `true`.
     fn visit_forced_with_support(
         &self,
         cells: &[Cell],
@@ -225,6 +229,9 @@ impl PartitionStatsByMineCount {
         }
     }
 
+    /// Estimates per-cell mine probabilities by weighting each mine-count bucket `m` in
+    /// `log2` space using prior `density` (`(p/(1-p))^m * n`), marking results exact only when a
+    /// complete partition has a single valid mine count and `exact_if_single_count` is `true`.
     pub(super) fn visit_density_weighted_probabilities(
         &self,
         cells: &[Cell],
@@ -371,6 +378,8 @@ impl ProbPoly {
         )
     }
 
+    /// Convolves `a` and `b` keeping only mine-count sums in `valid_min..=valid_max`, normalizing
+    /// floating coefficients while preserving exact boolean `support`.
     fn mul_trimmed(a: &Self, b: &Self, valid_min: usize, valid_max: usize) -> Self {
         if a.is_empty() || b.is_empty() {
             return Self::empty();
@@ -452,6 +461,9 @@ impl ProdNode {
         }
     }
 
+    /// Recursively pushes `outer_dp` (the product of all partitions outside this subtree) down to
+    /// every leaf, storing at `out[leaf_idx]` the leave-one-out convolution constrained to total
+    /// partition mine sums `s_lo..=s_hi`.
     fn collect_leave_one_out(
         &self,
         outer_dp: &ProbPoly,
@@ -496,10 +508,14 @@ pub(super) struct ExactGlobalOutcome {
     pub(super) forced_exterior_value: Option<CellValue>,
 }
 
-/// Computes exact global-mine-count forced deductions across all completed partitions, and when
-/// `calculate_probabilities` is `true`, also computes and caches each cell's exact marginal mine
-/// probability (using exact boolean combinatorics so float underflow can never spuriously force
-/// cells).
+/// Computes exact global-mine-count forced deductions across all completed partitions (`parts`),
+/// returning `None` if no valid global mine assignment exists.
+///
+/// - `cells`: backing board slice used to read remaining un-flagged unknown counts.
+/// - `remaining_mines_all_unknowns`: total board mines not yet accounted for by `Mine`/`FLAGGED`.
+/// - `exterior_unknowns`: count of un-inferred unknown cells outside any partition.
+/// - `calculate_probabilities`: when `true`, computes and caches exact marginal probabilities on
+///   each partition as well as the common exterior probability.
 ///
 /// Precondition: every partition in `parts` has `complete == true`.
 pub(super) fn populate_exact_probabilities<'a>(

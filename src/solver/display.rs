@@ -2,7 +2,7 @@
 
 use crate::solver::{
     CellIdx, PartitionId,
-    cell::{InferredValue, UserCellValue, UserValueWithInference},
+    cell::{InferredValue, UserCellValue},
     coordinates,
 };
 
@@ -53,32 +53,14 @@ impl<'a> ColoredMineField<'a> {
                 write!(f, "{}", "  ".on_white())?;
             }
             let cell = self.field.cells[idx].value;
-            let user_value: UserValueWithInference = cell.into();
-            let printable = match user_value {
-                UserValueWithInference {
-                    value: UserCellValue::Unknown,
-                    inferred: InferredValue::None,
-                } => " ".on_bright_black(),
-                UserValueWithInference {
-                    value: UserCellValue::Unknown,
-                    inferred: InferredValue::Mine,
-                } => " ".on_bright_red(),
-                UserValueWithInference {
-                    value: UserCellValue::Unknown,
-                    inferred: InferredValue::Safe,
-                } => " ".on_green(),
-                UserValueWithInference {
-                    value: UserCellValue::Mine,
-                    inferred: _,
-                } => " ".on_bright_red(),
-                UserValueWithInference {
-                    value: UserCellValue::Wall,
-                    inferred: _,
-                } => " ".on_white(),
-                UserValueWithInference {
-                    value: UserCellValue::Opened(c),
-                    inferred: _,
-                } => match c {
+            let (user_value, inferred) = cell.into_user_state();
+            let printable = match (user_value, inferred) {
+                (UserCellValue::Unknown, InferredValue::None) => " ".on_bright_black(),
+                (UserCellValue::Unknown, InferredValue::Mine) => " ".on_bright_red(),
+                (UserCellValue::Unknown, InferredValue::Safe) => " ".on_green(),
+                (UserCellValue::Mine, _) => " ".on_bright_red(),
+                (UserCellValue::Wall, _) => " ".on_white(),
+                (UserCellValue::Opened(c), _) => match c {
                     1 => "1".bright_blue().bold(),
                     2 => "2".green().bold(),
                     3 => "3".red().bold(),
@@ -91,7 +73,7 @@ impl<'a> ColoredMineField<'a> {
                 },
             };
 
-            let printable = if user_value.inferred == InferredValue::None
+            let printable = if inferred == InferredValue::None
                 && let Some(&i) = partition_ids.get(&self.field.cells[idx].partition_id)
             {
                 match i % 3 {

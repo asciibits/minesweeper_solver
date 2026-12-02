@@ -19,8 +19,9 @@ pub struct Point {
 }
 
 impl Point {
-    #[cfg(test)]
-    pub(super) const fn new(x: u32, y: u32) -> Point {
+    /// Creates a new [`Point`] with the given `x` (column) and `y` (row) coordinates.
+    #[inline]
+    pub const fn new(x: u32, y: u32) -> Point {
         Point { x, y }
     }
 
