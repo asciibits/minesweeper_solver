@@ -63,14 +63,41 @@ use std::{
 /// assert_eq!(field.cell(Point { x: 1, y: 1 }).value, CellValue::Opened(1));
 /// assert_eq!(field.cell(Point { x: 2, y: 2 }).value, CellValue::Unknown);
 /// ```
+#[derive(Debug, Clone, Default)]
+struct ExpandScratch {
+    visited_epoch: Vec<u32>,
+    epoch: u32,
+    all_pts: Vec<Point>,
+    zero_queue: Vec<Point>,
+}
+
+impl ExpandScratch {
+    fn prepare(&mut self, area: usize) {
+        if self.visited_epoch.len() != area {
+            self.visited_epoch.resize(area, 0);
+            self.epoch = 1;
+        } else {
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.visited_epoch.fill(0);
+                self.epoch = 1;
+            }
+        }
+        self.all_pts.clear();
+        self.zero_queue.clear();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FieldBuilder {
-    /// Ground-truth board values in row-major order: `0..=8` for clue counts, or
-    /// `MineOrCount::MINE` for mines.
-    mines: Box<[MineOrCount]>,
+    /// Ground-truth board values in row-major order: `0..=8` for computed clue counts,
+    /// `MineOrCount::UNCOMPUTED_SAFE` for lazy non-mine cells, or `MineOrCount::MINE` for mines.
+    mines: Vec<MineOrCount>,
     /// The solver's [`MineField`] instance whose cells are progressively revealed via
     /// [`Self::expose_points`] or [`Self::expand_points`].
     field: MineField,
+    /// Reusable scratch buffers for [`Self::expand_points`].
+    expand: ExpandScratch,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -79,8 +106,10 @@ struct MineOrCount(i8);
 
 impl MineOrCount {
     const MINE_VALUE: i8 = -1;
+    const UNCOMPUTED_SAFE_VALUE: i8 = 9;
     const MINE: MineOrCount = MineOrCount(Self::MINE_VALUE);
     const ZERO: MineOrCount = MineOrCount(0);
+    const UNCOMPUTED_SAFE: MineOrCount = MineOrCount(Self::UNCOMPUTED_SAFE_VALUE);
 
     fn is_mine(&self) -> bool {
         self.0 < 0
@@ -308,7 +337,7 @@ impl FieldBuilder {
         mine_count: u32,
         shuffle: impl FnMut(&mut [i8]),
     ) -> Self {
-        Self::random_helper(width, height, mine_count, [], shuffle)
+        Self::random_helper(width, height, mine_count, &[], shuffle)
     }
 
     /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
@@ -329,6 +358,16 @@ impl FieldBuilder {
     /// let field = builder.into_mine_field();
     /// assert_eq!(field.cell(zero_pt).value, CellValue::Opened(0));
     /// ```
+    fn zero_region_points(width: u32, height: u32, zero_cell: Point) -> ([Point; 9], usize) {
+        let mut reserved = [zero_cell; 9];
+        let mut len = 1;
+        for dir in DirectionSet::all_neighbors(zero_cell, width, height) {
+            reserved[len] = zero_cell.neighbor(dir);
+            len += 1;
+        }
+        (reserved, len)
+    }
+
     pub fn random_with_zero_region(
         width: u32,
         height: u32,
@@ -342,16 +381,39 @@ impl FieldBuilder {
             zero_cell.x,
             zero_cell.y
         );
-        Self::random_helper(
-            width,
-            height,
-            mine_count,
-            DirectionSet::all_neighbors(zero_cell, width, height)
-                .iter()
-                .map(|d| zero_cell.neighbor(d))
-                .chain([zero_cell]),
-            shuffle,
-        )
+        let (reserved, len) = Self::zero_region_points(width, height, zero_cell);
+        Self::random_helper(width, height, mine_count, &reserved[..len], shuffle)
+    }
+
+    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines and a
+    /// mine-free 3×3 neighborhood around `zero_cell`, reusing internal buffers when dimensions match.
+    pub fn reset_random_with_zero_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        zero_cell: Point,
+        shuffle: impl FnMut(&mut [i8]),
+    ) {
+        assert!(
+            zero_cell.x < width && zero_cell.y < height,
+            "zero_cell ({}, {}) is out of bounds for {width}x{height}",
+            zero_cell.x,
+            zero_cell.y
+        );
+        if self.field.width() == width && self.field.height() == height {
+            let (reserved, len) = Self::zero_region_points(width, height, zero_cell);
+            Self::populate_random_mines(
+                &mut self.mines,
+                width,
+                mine_count,
+                &reserved[..len],
+                shuffle,
+            );
+            self.field.reset(Some(mine_count)).unwrap();
+        } else {
+            *self = Self::random_with_zero_region(width, height, mine_count, zero_cell, shuffle);
+        }
     }
 
     /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
@@ -372,29 +434,24 @@ impl FieldBuilder {
             safe_cell.x,
             safe_cell.y
         );
-        Self::random_helper(width, height, mine_count, [safe_cell], shuffle)
+        Self::random_helper(width, height, mine_count, &[safe_cell], shuffle)
     }
 
-    /// Places `mine_count` mines randomly across a `width` × `height` board while keeping all
-    /// `reserved_points` free of mines.
-    fn random_helper(
+    fn populate_random_mines(
+        field: &mut [MineOrCount],
         width: u32,
-        height: u32,
         mine_count: u32,
-        reserved_points: impl IntoIterator<Item = Point>,
+        reserved_points: &[Point],
         mut shuffle: impl FnMut(&mut [i8]),
-    ) -> Self {
-        let len = width as usize * height as usize;
-        let mut field = vec![MineOrCount::ZERO; len];
-        let mut reserved_points: Vec<_> = reserved_points.into_iter().collect();
-        reserved_points.sort_unstable();
-        reserved_points.dedup();
+    ) {
+        let len = field.len();
         let end_shuffle = len - reserved_points.len();
         assert!(
             mine_count as usize <= end_shuffle,
             "Too many mines for reserved region"
         );
         field[..mine_count as usize].fill(MineOrCount::MINE);
+        field[mine_count as usize..].fill(MineOrCount::UNCOMPUTED_SAFE);
 
         let ptr = field.as_mut_ptr() as *mut i8;
         // SAFETY:
@@ -406,11 +463,40 @@ impl FieldBuilder {
         let bytes = unsafe { slice::from_raw_parts_mut(ptr, end_shuffle) };
         shuffle(bytes);
 
-        for (i, reserve_pt) in (end_shuffle..).zip(reserved_points) {
-            field.swap(i, cell_idx(reserve_pt, width) as usize);
+        let mut slot = end_shuffle;
+        for &reserve_pt in reserved_points {
+            let idx = cell_idx(reserve_pt, width) as usize;
+            if idx < end_shuffle {
+                while reserved_points
+                    .iter()
+                    .any(|&rp| cell_idx(rp, width) as usize == slot)
+                {
+                    slot += 1;
+                }
+                field.swap(slot, idx);
+                slot += 1;
+            }
         }
+    }
 
-        Self::from_vec(width, height, field)
+    /// Places `mine_count` mines randomly across a `width` × `height` board while keeping all
+    /// `reserved_points` free of mines.
+    fn random_helper(
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        reserved_points: &[Point],
+        shuffle: impl FnMut(&mut [i8]),
+    ) -> Self {
+        let len = width as usize * height as usize;
+        let mut field = vec![MineOrCount::UNCOMPUTED_SAFE; len];
+        Self::populate_random_mines(&mut field, width, mine_count, reserved_points, shuffle);
+
+        Self {
+            mines: field,
+            field: MineField::with_mine_count(width, height, mine_count).unwrap(),
+            expand: ExpandScratch::default(),
+        }
     }
 
     /// Accumulates neighbor mine counts across `field` and initializes the [`FieldBuilder`].
@@ -433,8 +519,9 @@ impl FieldBuilder {
         }
 
         Self {
-            mines: field.into_boxed_slice(),
+            mines: field,
             field: MineField::with_mine_count(width, height, mine_count).unwrap(),
+            expand: ExpandScratch::default(),
         }
     }
 
@@ -448,6 +535,33 @@ impl FieldBuilder {
         self.field
     }
 
+    fn ground_truth_at(&self, idx: usize) -> MineOrCount {
+        let val = self.mines[idx];
+        if val != MineOrCount::UNCOMPUTED_SAFE {
+            return val;
+        }
+        let width = self.field.width();
+        let height = self.field.height();
+        let pt = coordinates(idx as u32, width);
+        let mut count = 0i8;
+        for dir in DirectionSet::all_neighbors(pt, width, height) {
+            if self.mines[cell_idx(pt.neighbor(dir), width) as usize].is_mine() {
+                count += 1;
+            }
+        }
+        MineOrCount(count)
+    }
+
+    fn ground_truth_at_mut(&mut self, idx: usize) -> MineOrCount {
+        let val = self.mines[idx];
+        if val != MineOrCount::UNCOMPUTED_SAFE {
+            return val;
+        }
+        let computed = self.ground_truth_at(idx);
+        self.mines[idx] = computed;
+        computed
+    }
+
     /// Returns the ground-truth [`UserCellValue`] at `point`.
     #[track_caller]
     pub fn cell_value(&self, point: Point) -> UserCellValue {
@@ -459,17 +573,36 @@ impl FieldBuilder {
             self.field.width(),
             self.field.height()
         );
-        self.mines[(point.x + point.y * self.field.width()) as usize].into()
+        self.ground_truth_at((point.x + point.y * self.field.width()) as usize)
+            .into()
     }
 
     /// Reveals the ground-truth values at `points` on the underlying [`MineField`] and runs a
     /// solver pass.
     pub fn expose_points(&mut self, points: impl IntoIterator<Item = Point>) -> &mut Self {
         let width = self.field.width();
-        self.field
-            .set_cells(points.into_iter().map(|point| UserCell {
-                point,
-                value: self.mines[(point.x + point.y * width) as usize].into(),
+        let Self { mines, field, .. } = self;
+        let height = field.height();
+        field
+            .set_cells(points.into_iter().map(|point| {
+                let idx = (point.x + point.y * width) as usize;
+                let val = if mines[idx] != MineOrCount::UNCOMPUTED_SAFE {
+                    mines[idx]
+                } else {
+                    let mut count = 0i8;
+                    for dir in DirectionSet::all_neighbors(point, width, height) {
+                        if mines[cell_idx(point.neighbor(dir), width) as usize].is_mine() {
+                            count += 1;
+                        }
+                    }
+                    let computed = MineOrCount(count);
+                    mines[idx] = computed;
+                    computed
+                };
+                UserCell {
+                    point,
+                    value: val.into(),
+                }
             }))
             .unwrap();
         self
@@ -480,35 +613,46 @@ impl FieldBuilder {
     pub fn expand_points(&mut self, points: impl IntoIterator<Item = Point>) -> &mut Self {
         let width = self.field.width();
         let height = self.field.height();
-        let mut visited = vec![false; self.mines.len()];
-        let mut all_pts = Vec::new();
-        let mut zero_queue = Vec::new();
+        let len = self.mines.len();
+        self.expand.prepare(len);
+        let epoch = self.expand.epoch;
 
         for pt in points {
             let idx = (pt.x + pt.y * width) as usize;
-            if !visited[idx] {
-                visited[idx] = true;
-                all_pts.push(pt);
-                if self.mines[idx].count() == 0 {
-                    zero_queue.push(pt);
+            if self.expand.visited_epoch[idx] != epoch {
+                self.expand.visited_epoch[idx] = epoch;
+                self.expand.all_pts.push(pt);
+                if self.ground_truth_at_mut(idx).count() == 0 {
+                    self.expand.zero_queue.push(pt);
                 }
             }
         }
-        while let Some(pt) = zero_queue.pop() {
+        while let Some(pt) = self.expand.zero_queue.pop() {
             for dir in DirectionSet::all_neighbors(pt, width, height) {
                 let n_pt = pt.neighbor(dir);
                 let n_idx = (n_pt.x + n_pt.y * width) as usize;
-                if !visited[n_idx] {
-                    visited[n_idx] = true;
-                    all_pts.push(n_pt);
-                    if self.mines[n_idx].count() == 0 {
-                        zero_queue.push(n_pt);
+                if self.expand.visited_epoch[n_idx] != epoch {
+                    self.expand.visited_epoch[n_idx] = epoch;
+                    self.expand.all_pts.push(n_pt);
+                    if self.ground_truth_at_mut(n_idx).count() == 0 {
+                        self.expand.zero_queue.push(n_pt);
                     }
                 }
             }
         }
 
-        self.expose_points(all_pts)
+        let Self {
+            mines,
+            field,
+            expand,
+        } = self;
+        field
+            .set_cells(expand.all_pts.iter().map(|&point| UserCell {
+                point,
+                value: mines[(point.x + point.y * width) as usize].into(),
+            }))
+            .unwrap();
+        self
     }
 
     /// Returns the safest unknown, non-mine cell on the active frontier (lowest calculated mine
@@ -1418,5 +1562,46 @@ mod tests {
             "For no-guess hunt ({found} found in {} attempts):\n{metrics:#}",
             metrics.games()
         );
+    }
+
+    #[test]
+    fn test_reset_random_with_zero_region_and_mine_field_reset() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut builder = FieldBuilder::random_with_zero_region(
+            10,
+            8,
+            15,
+            Point { x: 0, y: 0 },
+            shuffle(&mut rng),
+        );
+        builder.expand_points([Point { x: 0, y: 0 }]);
+        assert!(builder.mine_field().opened_count() > 0);
+
+        // Reset with different mine count and interior start point; verify zero region and fresh solve.
+        let start = Point { x: 5, y: 4 };
+        builder.reset_random_with_zero_region(10, 8, 20, start, shuffle(&mut rng));
+        assert_eq!(builder.mine_field().opened_count(), 0);
+        assert_eq!(builder.mine_field().mine_count(), Some(20));
+        assert_eq!(builder.cell_value(start), UserCellValue::Opened(0));
+
+        builder.expand_points([start]);
+        assert!(builder.mine_field().opened_count() > 0);
+
+        let mut fresh = MineField::with_mine_count(10, 8, 20).unwrap();
+        let revealed: Vec<_> = builder
+            .mine_field()
+            .cells()
+            .filter(|c| c.cell.value != UserCellValue::Unknown)
+            .map(|c| c.cell)
+            .collect();
+        fresh.set_cells(revealed).unwrap();
+        fresh.solve_until_cleared();
+        builder.mine_field().solve_until_cleared();
+
+        let mut actual_cleared: Vec<_> = builder.mine_field().cleared_cells().collect();
+        let mut expected_cleared: Vec<_> = fresh.cleared_cells().collect();
+        actual_cleared.sort_unstable();
+        expected_cleared.sort_unstable();
+        assert_eq!(actual_cleared, expected_cleared);
     }
 }

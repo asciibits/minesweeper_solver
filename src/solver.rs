@@ -16,7 +16,7 @@ use crate::{
         cell::{
             Cell, CellIdx, CellValue, FastNumberHasherBuilder, FlagMask, GuardedQueue, IndexedCell,
             IndexedCellValue, UserCellWithInference, UserValueWithInference, cell_idx, coordinates,
-            create_grid_with_border,
+            create_grid_with_border, reset_grid_with_border,
         },
         metrics::{Activity, Counter, Extremum, Metrics},
         partition::{Partition, PartitionId, PartitionSolveOutcome},
@@ -273,6 +273,51 @@ impl MineField {
         };
 
         Ok(field)
+    }
+
+    /// Resets this [`MineField`] back to an all-unknown board of the same dimensions with
+    /// `mine_count`, reusing existing internal allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::MineCountTooLarge`] if `mine_count > width * height`.
+    pub fn reset(&mut self, mine_count: Option<u32>) -> Result<(), SolverError> {
+        let width = self.width();
+        let height = self.height();
+        let area = (width as usize) * (height as usize);
+        if let Some(mine_count) = mine_count
+            && mine_count as usize > area
+        {
+            return Err(SolverError::MineCountTooLarge {
+                mine_count,
+                width,
+                height,
+            });
+        }
+
+        reset_grid_with_border(&mut self.cells, width, height);
+        self.mine_count = mine_count;
+        self.opened_count = 0;
+        self.unknown_count = area as u32;
+        self.known_mine_count = 0;
+        self.wall_count = 0;
+        self.partitions.clear();
+        self.next_partition_id = PartitionId::ONE;
+        self.pending.clear();
+        self.desolved_queue.clear();
+        self.desolve_buf.clear();
+        self.partition_opened_buf.clear();
+        self.partition_unknown_buf.clear();
+        self.solved_queue.clear();
+        self.pending_partition_queue.clear();
+        self.metrics = Metrics::default();
+        self.cleared_cells.clear();
+        self.flagged_cells.clear();
+        self.global_inferred.clear();
+        self.probabilities = None;
+        self.invalid_cells.clear();
+        self.exterior_cursor = CellIdx::from(self.width_with_border + 1);
+        Ok(())
     }
 
     /// Creates a new [`MineField`] with dimensions inferred from `field_spec` and populates its

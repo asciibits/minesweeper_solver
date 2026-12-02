@@ -513,10 +513,31 @@ pub(super) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
     const {
         assert!(size_of::<Cell>() == 8 && align_of::<Cell>() == 8);
     }
+    let len = (width as usize + 1) * (height as usize + 2) + 1;
+    let mut cells = vec![Cell::UNKNOWN; len];
+    reset_grid_with_border_inner(&mut cells, width, height, false);
+    cells.into_boxed_slice()
+}
+
+/// Resets an already-allocated bordered grid for a `width` × `height` board back to its initial
+/// all-`UNKNOWN` (plus border `WALL`) state.
+pub(super) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32) {
+    reset_grid_with_border_inner(cells, width, height, true);
+}
+
+fn reset_grid_with_border_inner(
+    cells: &mut [Cell],
+    width: u32,
+    height: u32,
+    fill_unknown: bool,
+) {
     let width = width as usize;
     let height = height as usize;
     let len = (width + 1) * (height + 2) + 1;
-    let mut cells = vec![Cell::UNKNOWN; len];
+    debug_assert_eq!(cells.len(), len);
+    if fill_unknown {
+        cells.fill(Cell::UNKNOWN);
+    }
 
     // Set the border
     cells[0..width + 2].fill(Cell::WALL);
@@ -552,8 +573,6 @@ pub(super) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
         // right col
         cell.neighbors.unknown -= DirectionSet::E_DIRECTIONS;
     }
-
-    cells.into_boxed_slice()
 }
 
 /// High-level classification of a cell's value used to simplify traversal and neighbor updates.
@@ -922,7 +941,6 @@ impl<const MASK: u8> GuardedQueue<MASK> {
         self.queue.is_empty()
     }
 
-    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.queue.clear();
     }
