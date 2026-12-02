@@ -92,6 +92,11 @@ impl Partition {
             .count()
     }
 
+    /// Solves this partition up to `max_steps` DFS pops using `cells`, `offsets`, and bordered
+    /// `width`, caching the resulting stats and returning `(outcome, steps_used)`.
+    ///
+    /// Returns cached results immediately if already solved completely, or `TooLarge` when members
+    /// exceed `128`.
     pub(super) fn solve_with_step_limit(
         &mut self,
         cells: &[Cell],
@@ -379,6 +384,9 @@ macro_rules! impl_stack_buf {
 impl_stack_buf!((u64, 64), (u128, 128));
 
 impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
+    /// Builds a partition solver over `opened_members` (sorted in place for binary search lookup)
+    /// and `unknown_members` (grouped by normalized opened-neighbor bitmask using `cells`,
+    /// `offsets`, and bordered `width`).
     fn new(
         cells: &[Cell],
         offsets: &[i32; 8],
@@ -554,6 +562,11 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         )
     }
 
+    /// Recursive branch-and-bound DFS over `ordered_by_solutions`:
+    /// - `mines`: bitset choosing canonical leading elements within each fixed `UnknownGroup`.
+    /// - `multiplier`: product of `C(group_len, k)` ways indistinguishable choices map to `mines`.
+    ///
+    /// Returns `Break(())` if `steps_remaining` reaches 0 (`LIMITED == true`).
     fn solve_helper<const LIMITED: bool>(
         &mut self,
         mut mines: BitSet<T, UnknownIdx>,
@@ -587,7 +600,9 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
 
             #[cfg(feature = "debug")]
             {
-                eprintln!("Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}");
+                eprintln!(
+                    "Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}"
+                );
             }
             self.opened_locked.set_bit(id);
 
@@ -684,7 +699,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         }
     }
 
-    /// Enumerates mine distributions across multiple unlocked groups for a cell.
+    /// Enumerates mine distributions across multiple unlocked groups for a cell, updating
+    /// `siblings` on each valid branch (`LIMITED` toggles step-budget checks).
     fn solve_multi_group_cell<const LIMITED: bool>(
         &mut self,
         siblings: &[SiblingState],
@@ -720,11 +736,15 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         )
     }
 
-    // Given the <= 8 unlocked groups `[(start_bit, group_len)]` for this clue:
-    // Precompute suffix_cap[g] = 0; suffix_cap[j] = suffix_cap[j + 1] + groups[j].len
+    /// Backtracks all valid distributions of `rem_mines` across `groups[j..]`:
+    /// - `groups`: unlocked sibling groups `(start, len)` for the active clue (`len <= 8`).
+    /// - `suffix_cap`: max mines capacity of `groups[k + 1..]` for suffix pruning.
+    /// - `j`: current group index; when `j == groups.len()`, invokes `on_assignment(cur_set,
+    ///   cur_mult)`.
+    /// - `cur_set` / `cur_mult`: accumulated canonical mine bitset and combinatorial multiplicity.
     fn visit_group_assignments(
-        groups: &[UnknownGroup], // (start_bit, group_len), len <= 8
-        suffix_cap: &[u8],       // remaining max capacity from j..g
+        groups: &[UnknownGroup],
+        suffix_cap: &[u8],
         j: usize,
         rem_mines: u8,
         cur_set: BitSet<T, UnknownIdx>,
@@ -820,6 +840,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         flow
     }
 
+    /// Applies `mines` over `modified_groups` to all `siblings` before recursing into
+    /// `solve_helper`, returning immediately on contradiction (parent calls `restore_siblings`).
     fn process_cell_solution<const LIMITED: bool>(
         &mut self,
         siblings: &[SiblingState],
@@ -856,6 +878,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         self.solve_helper::<LIMITED>(mines, multiplier)
     }
 
+    /// Adds `count` valid assignments matching `mines` into the mine-count tally bucket for
+    /// `mines.len()`.
     fn record_tally(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
         let mine_count = mines.len() as u16;
         #[cfg(feature = "debug")]

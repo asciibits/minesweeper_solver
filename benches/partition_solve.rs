@@ -3,7 +3,7 @@
 extern crate test;
 
 use minesweeper_solver::{CellValue, FieldBuilder, InferredValue, MineField, Point};
-use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
 
@@ -18,9 +18,10 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             y: rng.random_range(0..height),
         };
         let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, |cells| {
-                cells.shuffle(&mut rng)
-            });
+            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
+                rng.next_u64()
+            })
+            .unwrap();
         builder.expand_points([start_pt]);
         if builder.safe_frontier_hint().is_some() {
             boards.push(builder.into_mine_field());
@@ -109,7 +110,8 @@ fn create_random_strip_boards(
             width,
             height,
             candidates[..mine_count as usize].iter().copied(),
-        );
+        )
+        .unwrap();
         // Rows 0 and 1 are mine-free, so expanding (0, 0) reveals the full top strip plus any
         // connected zero pockets extending into rows 2+.
         builder.expand_points([Point { x: 0, y: 0 }]);
@@ -141,13 +143,14 @@ fn create_midgame_dense_boards(
             y: rng.random_range(0..height),
         };
         let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, |cells| {
-                cells.shuffle(&mut rng)
-            });
+            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
+                rng.next_u64()
+            })
+            .unwrap();
         builder.expand_points([start_pt]);
 
         while boards.len() < count {
-            let inferred: Vec<Point> = builder.mine_field().cleared_cells().collect();
+            let inferred: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
             if !inferred.is_empty() {
                 builder.expand_points(inferred);
                 continue;
@@ -160,7 +163,7 @@ fn create_midgame_dense_boards(
             }
 
             builder.mine_field().solve();
-            let partition_safe: Vec<Point> = builder.mine_field().cleared_cells().collect();
+            let partition_safe: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
             if !partition_safe.is_empty() {
                 builder.expand_points(partition_safe);
             } else if let Some(pt) = builder.safe_frontier_hint() {
@@ -264,7 +267,7 @@ fn create_u128_strip_boards(count: usize, width: u32, height: u32) -> Vec<MineFi
             }
         }
 
-        let mut builder = FieldBuilder::from_points(width, height, mines);
+        let mut builder = FieldBuilder::from_points(width, height, mines).unwrap();
         builder.expand_points([Point { x: 0, y: 0 }]);
         boards.push(builder.into_mine_field());
     }
