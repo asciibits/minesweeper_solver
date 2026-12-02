@@ -3,10 +3,12 @@ use cell::{UserCell, UserCellValue};
 use grid::Point;
 use std::{
     cmp::max,
-    collections::HashMap,
     error::Error,
     fmt::{self, Display},
 };
+
+#[cfg(test)]
+use std::collections::HashMap;
 
 #[cfg(test)]
 use crate::solver::cell::{CellFlags, NeighborSets};
@@ -14,12 +16,12 @@ use crate::{
     InferredValue,
     solver::{
         cell::{
-            Cell, CellIdx, CellValue, FastNumberHasherBuilder, FlagMask, GuardedQueue, IndexedCell,
-            IndexedCellValue, UserCellWithInference, UserValueWithInference, cell_idx, coordinates,
+            Cell, CellIdx, CellValue, FlagMask, GuardedQueue, IndexedCell, IndexedCellValue,
+            UserCellWithInference, UserValueWithInference, cell_idx, coordinates,
             create_grid_with_border, reset_grid_with_border,
         },
         metrics::{Activity, Counter, Extremum, Metrics},
-        partition::{Partition, PartitionId, PartitionSolveOutcome},
+        partition::{Partition, PartitionId, PartitionMap, PartitionSolveOutcome},
         probability::populate_exact_probabilities,
     },
 };
@@ -62,9 +64,8 @@ pub struct MineField {
     known_mine_count: u32,
     /// Number of interior cells currently set to `WALL`.
     wall_count: u32,
-    /// Active board partitions, mapping each [`PartitionId`] to its [`Partition`] metadata (seed
-    /// cell and size).
-    partitions: HashMap<PartitionId, Partition, FastNumberHasherBuilder>,
+    /// Active board partitions keyed by [`PartitionId`].
+    partitions: PartitionMap,
     /// Next unique ID to assign to a newly walked partition.
     next_partition_id: PartitionId,
     /// User-supplied cell updates waiting to be applied by [`MineField::index_pending`].
@@ -78,6 +79,8 @@ pub struct MineField {
     /// Reusable BFS buffers used by [`MineField::partition`] to collect partition members.
     partition_opened_buf: Vec<CellIdx>,
     partition_unknown_buf: Vec<CellIdx>,
+    /// Reusable buffer for ordering partitions by size without per-solve heap allocations.
+    partition_order_buf: Vec<(u16, PartitionId)>,
     /// Queue of cells (typically satisfying [`CellValue::is_opened`]) whose neighbors may have
     /// become trivially solvable; non-open cells forwarded from `desolved_queue` are skipped for
     /// solving and forwarded to `pending_partition_queue`.
@@ -91,6 +94,9 @@ pub struct MineField {
     cleared_cells: Vec<CellIdx>,
     /// Deduced mine (`FLAGGED`) cell indices kept up to date across solve passes.
     flagged_cells: Vec<CellIdx>,
+    /// Whether `cleared_cells` / `flagged_cells` contain stale entries awaiting compaction.
+    dirty_cleared: bool,
+    dirty_flagged: bool,
     /// Subset of inferred cells deduced via global `mine_count` rather than local/partition rules.
     global_inferred: Vec<CellIdx>,
     /// Memoized calculated probabilities and frontier ordering for the current board state.
@@ -254,18 +260,21 @@ impl MineField {
             unknown_count: area as u32,
             known_mine_count: 0,
             wall_count: 0,
-            partitions: HashMap::with_capacity_and_hasher(16, FastNumberHasherBuilder),
+            partitions: PartitionMap::with_capacity(16),
             next_partition_id: PartitionId::ONE,
             pending: Vec::with_capacity(area / 4),
             desolved_queue: GuardedQueue::with_capacity(0),
             desolve_buf: Vec::new(),
             partition_opened_buf: Vec::new(),
             partition_unknown_buf: Vec::new(),
+            partition_order_buf: Vec::new(),
             solved_queue: GuardedQueue::with_capacity(perimeter),
             pending_partition_queue: GuardedQueue::with_capacity(area / 4),
             metrics: Metrics::default(),
             cleared_cells: Vec::with_capacity(perimeter / 2),
             flagged_cells: Vec::new(),
+            dirty_cleared: false,
+            dirty_flagged: false,
             global_inferred: Vec::new(),
             probabilities: None,
             invalid_cells: Vec::new(),
@@ -308,11 +317,14 @@ impl MineField {
         self.desolve_buf.clear();
         self.partition_opened_buf.clear();
         self.partition_unknown_buf.clear();
+        self.partition_order_buf.clear();
         self.solved_queue.clear();
         self.pending_partition_queue.clear();
         self.metrics = Metrics::default();
         self.cleared_cells.clear();
         self.flagged_cells.clear();
+        self.dirty_cleared = false;
+        self.dirty_flagged = false;
         self.global_inferred.clear();
         self.probabilities = None;
         self.invalid_cells.clear();
@@ -739,19 +751,23 @@ impl MineField {
         self.invalidate_probabilities();
         self.prepare_partition_solve();
 
-        let mut partitions = std::mem::take(&mut self.partitions);
-        let mut ordered: Vec<(PartitionId, &mut Partition)> = partitions
-            .iter_mut()
-            .filter(|(_, p)| !p.stats().is_some_and(|s| s.is_complete()))
-            .map(|(&pid, p)| (pid, p))
-            .collect();
-        ordered.sort_unstable_by_key(|&(pid, ref p)| (p.len(), pid));
+        let mut ordered = std::mem::take(&mut self.partition_order_buf);
+        ordered.clear();
+        ordered.extend(
+            self.partitions
+                .iter()
+                .filter(|(_, p)| !p.stats().is_some_and(|s| s.is_complete()))
+                .map(|(pid, p)| (p.len(), pid)),
+        );
+        ordered.sort_unstable();
 
+        let mut partitions = std::mem::take(&mut self.partitions);
         let mut remaining_steps = u64::MAX;
         let mut summary = PartitionSolveSummary::default();
         let mut found_cleared = false;
 
-        for (_, p) in ordered {
+        for &(_, pid) in &ordered {
+            let p = partitions.get_mut(&pid).unwrap();
             found_cleared |= self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
             if found_cleared {
                 break;
@@ -759,6 +775,8 @@ impl MineField {
         }
 
         self.partitions = partitions;
+        ordered.clear();
+        self.partition_order_buf = ordered;
 
         if !found_cleared && let Some(total_mines) = self.mine_count {
             let part_unknowns: usize = self
@@ -862,23 +880,30 @@ impl MineField {
 
         self.prepare_partition_solve();
 
-        let mut partitions = std::mem::take(&mut self.partitions);
         let mut remaining_steps = max_steps;
         let mut summary = PartitionSolveSummary::default();
 
-        if max_steps < u64::MAX && partitions.len() > 1 {
-            let mut ordered: Vec<&mut Partition> = partitions.values_mut().collect();
-            ordered.sort_unstable_by_key(|p| p.len());
-            for p in ordered {
+        if max_steps < u64::MAX && self.partitions.len() > 1 {
+            let mut ordered = std::mem::take(&mut self.partition_order_buf);
+            ordered.clear();
+            ordered.extend(self.partitions.iter().map(|(pid, p)| (p.len(), pid)));
+            ordered.sort_unstable();
+
+            let mut partitions = std::mem::take(&mut self.partitions);
+            for &(_, pid) in &ordered {
+                let p = partitions.get_mut(&pid).unwrap();
                 self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
             }
+            self.partitions = partitions;
+            ordered.clear();
+            self.partition_order_buf = ordered;
         } else {
+            let mut partitions = std::mem::take(&mut self.partitions);
             for p in partitions.values_mut() {
                 self.solve_partition_entry(p, &mut remaining_steps, &mut summary);
             }
+            self.partitions = partitions;
         }
-
-        self.partitions = partitions;
 
         let t_prob = self.metrics.start_timer();
         self.populate_global_outcome(normalized_density, Some(summary));
@@ -1130,6 +1155,11 @@ impl MineField {
                 .flags
                 .clear_mask(FlagMask::GLOBAL_INFERRED.mask());
         }
+        if prev_value == CellValue::CLEARED {
+            self.dirty_cleared = true;
+        } else if prev_value == CellValue::FLAGGED {
+            self.dirty_flagged = true;
+        }
         if new_value == CellValue::CLEARED {
             if self.cells[idx].flags.mark_mask(FlagMask::IN_CLEARED.mask()) {
                 self.cleared_cells.push(idx);
@@ -1211,6 +1241,11 @@ impl MineField {
                 .clear_mask(FlagMask::GLOBAL_INFERRED.mask());
             let prev_value = self.cells[idx].value;
             if prev_value.is_inferred() {
+                if prev_value == CellValue::CLEARED {
+                    self.dirty_cleared = true;
+                } else if prev_value == CellValue::FLAGGED {
+                    self.dirty_flagged = true;
+                }
                 self.cells[idx].value = CellValue::UNKNOWN;
                 self.update_value_counts(prev_value, CellValue::UNKNOWN);
                 self.exterior_cursor = self.exterior_cursor.min(idx);
@@ -1225,34 +1260,42 @@ impl MineField {
     }
 
     fn compact_inferred_lists(&mut self) {
-        self.cleared_cells.retain(|&idx| {
-            let keep = self.cells[idx].value == CellValue::CLEARED;
-            if !keep {
-                self.cells[idx]
-                    .flags
-                    .clear_mask(FlagMask::IN_CLEARED.mask());
-            }
-            keep
-        });
-        self.flagged_cells.retain(|&idx| {
-            let keep = self.cells[idx].value == CellValue::FLAGGED;
-            if !keep {
-                self.cells[idx]
-                    .flags
-                    .clear_mask(FlagMask::IN_FLAGGED.mask());
-            }
-            keep
-        });
-        self.invalid_cells.retain(|&idx| {
-            let cell = self.cells[idx];
-            let keep = cell.value.is_opened() && cell.value.is_invalid(cell.neighbors);
-            if !keep {
-                self.cells[idx]
-                    .flags
-                    .clear_mask(FlagMask::IN_INVALID.mask());
-            }
-            keep
-        });
+        if self.dirty_cleared {
+            self.dirty_cleared = false;
+            self.cleared_cells.retain(|&idx| {
+                let keep = self.cells[idx].value == CellValue::CLEARED;
+                if !keep {
+                    self.cells[idx]
+                        .flags
+                        .clear_mask(FlagMask::IN_CLEARED.mask());
+                }
+                keep
+            });
+        }
+        if self.dirty_flagged {
+            self.dirty_flagged = false;
+            self.flagged_cells.retain(|&idx| {
+                let keep = self.cells[idx].value == CellValue::FLAGGED;
+                if !keep {
+                    self.cells[idx]
+                        .flags
+                        .clear_mask(FlagMask::IN_FLAGGED.mask());
+                }
+                keep
+            });
+        }
+        if !self.invalid_cells.is_empty() {
+            self.invalid_cells.retain(|&idx| {
+                let cell = self.cells[idx];
+                let keep = cell.value.is_opened() && cell.value.is_invalid(cell.neighbors);
+                if !keep {
+                    self.cells[idx]
+                        .flags
+                        .clear_mask(FlagMask::IN_INVALID.mask());
+                }
+                keep
+            });
+        }
     }
 
     #[cfg(feature = "debug")]
@@ -1317,13 +1360,11 @@ impl MineField {
     }
 
     pub(super) fn compact_partition(&mut self) {
-        let mut id_map =
-            HashMap::with_capacity_and_hasher(self.partitions.len(), FastNumberHasherBuilder);
-        let mut new_partitions =
-            HashMap::with_capacity_and_hasher(self.partitions.len(), FastNumberHasherBuilder);
+        let mut id_map = vec![PartitionId::ZERO; self.partitions.slots_len()];
+        let mut new_partitions = PartitionMap::with_capacity(self.partitions.len() + 1);
         let mut new_pid = PartitionId::ONE;
         for (old_pid, partition) in self.partitions.drain() {
-            id_map.insert(old_pid, new_pid);
+            id_map[old_pid.val() as usize] = new_pid;
             new_partitions.insert(new_pid, partition);
             new_pid = new_pid.inc();
         }
@@ -1331,7 +1372,7 @@ impl MineField {
         for cell in self.cells.iter_mut() {
             if cell.partition_id > PartitionId::ZERO {
                 cell.partition_id = id_map
-                    .get(&cell.partition_id)
+                    .get(cell.partition_id.val() as usize)
                     .copied()
                     .unwrap_or(PartitionId::ZERO);
             }
@@ -1515,7 +1556,6 @@ impl MineField {
         let offsets = self.neighbor_offsets;
         while let Some(idx) = self.solved_queue.pop_keep_mask() {
             let cell = self.cells[idx];
-            self.pending_partition_queue.push(&mut self.cells, idx);
             if cell.value.is_opened() {
                 let unknown_neighbors = cell.neighbors.unknown();
                 if !unknown_neighbors.is_empty()
@@ -1528,11 +1568,20 @@ impl MineField {
                     }
                 }
                 let updated = self.cells[idx];
+                if !updated.neighbors.unknown().is_empty()
+                    || updated.partition_id != PartitionId::ZERO
+                {
+                    self.pending_partition_queue.push(&mut self.cells, idx);
+                }
                 if updated.value.is_invalid(updated.neighbors)
                     && self.cells[idx].flags.mark_mask(FlagMask::IN_INVALID.mask())
                 {
                     self.invalid_cells.push(idx);
                 }
+            } else if cell.partition_id != PartitionId::ZERO
+                || (cell.value.is_unknown() && !cell.neighbors.opened().is_empty())
+            {
+                self.pending_partition_queue.push(&mut self.cells, idx);
             }
             self.solved_queue.clear_mask(&mut self.cells, idx);
         }
@@ -1818,11 +1867,14 @@ impl MineField {
             desolve_buf: Vec::new(),
             partition_opened_buf: Vec::new(),
             partition_unknown_buf: Vec::new(),
+            partition_order_buf: Vec::new(),
             solved_queue: self.solved_queue.clone(),
             pending_partition_queue: self.pending_partition_queue.clone(),
             metrics: Metrics::default(),
             cleared_cells: Vec::new(),
             flagged_cells: Vec::new(),
+            dirty_cleared: false,
+            dirty_flagged: false,
             global_inferred: Vec::new(),
             probabilities: None,
             invalid_cells: Vec::new(),
@@ -1945,7 +1997,7 @@ mod tests {
                 *partition_sizes.entry(cell.partition_id).or_insert(0) += 1;
             }
         }
-        for (&pid, partition) in &field.partitions {
+        for (pid, partition) in &field.partitions {
             assert_ne!(pid, PartitionId::ZERO);
             assert_eq!(partition_sizes.get(&pid), Some(&partition.len()));
         }

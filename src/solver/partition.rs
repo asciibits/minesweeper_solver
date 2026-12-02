@@ -1,6 +1,6 @@
 use std::{
     fmt::{self, Display, Formatter},
-    ops::{Add, AddAssign, ControlFlow, Mul, Range},
+    ops::{Add, AddAssign, ControlFlow, Index, Mul, Range},
 };
 
 use crate::solver::{
@@ -559,36 +559,47 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         mut mines: BitSet<T, UnknownIdx>,
         multiplier: T,
     ) -> ControlFlow<()> {
-        if LIMITED {
-            if self.steps_remaining == 0 {
-                return ControlFlow::Break(());
+        let mut locked_empty = BitSet::<T, UnsolvedIdx>::ZERO;
+        let (id, solution_count, unsolved, unknown_groups) = loop {
+            if LIMITED {
+                if self.steps_remaining == 0 {
+                    for eid in locked_empty.iter() {
+                        self.ordered_by_solutions.update(eid, 1);
+                        self.opened_locked.clear_bit(eid);
+                    }
+                    return ControlFlow::Break(());
+                }
+                self.steps_remaining -= 1;
+            } else if cfg!(any(debug_assertions, test, feature = "debug")) {
+                self.steps_remaining = self.steps_remaining.saturating_sub(1);
             }
-            self.steps_remaining -= 1;
-        } else if cfg!(any(debug_assertions, test, feature = "debug")) {
-            self.steps_remaining = self.steps_remaining.saturating_sub(1);
-        }
 
-        let Some(IndexedSolutionCount { id, solution_count }) = self.ordered_by_solutions.pop_min()
-        else {
-            self.record_tally(multiplier, mines);
-            return ControlFlow::Continue(());
+            let Some(IndexedSolutionCount { id, solution_count }) =
+                self.ordered_by_solutions.pop_min()
+            else {
+                self.record_tally(multiplier, mines);
+                for eid in locked_empty.iter() {
+                    self.ordered_by_solutions.update(eid, 1);
+                    self.opened_locked.clear_bit(eid);
+                }
+                return ControlFlow::Continue(());
+            };
+
+            #[cfg(feature = "debug")]
+            {
+                eprintln!("Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}");
+            }
+            self.opened_locked.set_bit(id);
+
+            let unsolved = self.unsolved[id];
+            let unknown_groups = unsolved.unknown_groups & !self.groups_locked;
+            if unknown_groups.is_empty() {
+                debug_assert_eq!(solution_count, 1);
+                locked_empty.set_bit(id);
+                continue;
+            }
+            break (id, solution_count, unsolved, unknown_groups);
         };
-
-        #[cfg(feature = "debug")]
-        {
-            eprintln!("Solving - pop opened: id: {id}, multiplier: {multiplier}, mines: {mines}");
-        }
-        self.opened_locked.set_bit(id);
-
-        let unsolved = self.unsolved[id];
-        let unknown_groups = unsolved.unknown_groups & !self.groups_locked;
-        if unknown_groups.is_empty() {
-            // nothing more to do on this path
-            self.solve_helper::<LIMITED>(mines, multiplier)?;
-            self.ordered_by_solutions.update(id, solution_count);
-            self.opened_locked.clear_bit(id);
-            return ControlFlow::Continue(());
-        }
 
         self.groups_locked |= unknown_groups;
 
@@ -604,14 +615,14 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                     mines |= self.unknown_groups[group_idx].as_bitset();
                 }
             }
-            self.process_cell_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)?;
+            self.process_unique_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)?;
         } else if unknown_groups.len() == 1 {
             // single group: directly place the remaining mines into the one group
             let UnknownGroup { start, len } =
                 self.unknown_groups[unknown_groups.min_bit().unwrap()];
             debug_assert!(remaining_mines < len);
             mines |= BitSet::range_mask(start, remaining_mines);
-            self.process_cell_solution::<LIMITED>(
+            self.process_unique_solution::<LIMITED>(
                 siblings,
                 unknown_groups,
                 mines,
@@ -625,12 +636,16 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 mines,
                 multiplier,
             )?;
+            self.restore_siblings(siblings);
         }
 
-        self.restore_siblings(siblings);
         self.groups_locked &= !unknown_groups;
         self.ordered_by_solutions.update(id, solution_count);
         self.opened_locked.clear_bit(id);
+        for eid in locked_empty.iter() {
+            self.ordered_by_solutions.update(eid, 1);
+            self.opened_locked.clear_bit(eid);
+        }
         ControlFlow::Continue(())
     }
 
@@ -760,6 +775,49 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             )?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Applies a single fixed assignment to `siblings`, rolling back only the prefix actually
+    /// mutated before returning (including on early contradiction).
+    fn process_unique_solution<const LIMITED: bool>(
+        &mut self,
+        siblings: &[SiblingState],
+        modified_groups: BitSet<T, GroupIdx>,
+        mines: BitSet<T, UnknownIdx>,
+        multiplier: T,
+    ) -> ControlFlow<()> {
+        let mut applied = 0usize;
+        for &s in siblings.iter() {
+            let sibling = &mut self.unsolved[s.id];
+            let mut rem = s.remaining_mines;
+            let mut unk = s.unknown_count;
+            for unknown_group_idx in (sibling.unknown_groups & modified_groups).iter() {
+                let unknown_group = self.unknown_groups[unknown_group_idx];
+                let group_mine_count = (unknown_group.as_bitset() & mines).len();
+                if group_mine_count > rem {
+                    self.restore_siblings(&siblings[..applied]);
+                    return ControlFlow::Continue(());
+                }
+                rem -= group_mine_count;
+                unk -= unknown_group.len;
+            }
+            if unk < rem {
+                self.restore_siblings(&siblings[..applied]);
+                return ControlFlow::Continue(());
+            }
+
+            sibling.remaining_mines = rem;
+            sibling.unknown_count = unk;
+            let new_solution_count = choose(unk, rem);
+            sibling.solution_count = new_solution_count;
+            if s.solution_count != new_solution_count {
+                self.ordered_by_solutions.update(s.id, new_solution_count);
+            }
+            applied += 1;
+        }
+        let flow = self.solve_helper::<LIMITED>(mines, multiplier);
+        self.restore_siblings(&siblings[..applied]);
+        flow
     }
 
     fn process_cell_solution<const LIMITED: bool>(
@@ -980,9 +1038,137 @@ impl PartitionId {
 
     #[inline]
     #[must_use]
-    #[cfg(any(test, feature = "debug"))]
     pub(super) fn val(&self) -> u16 {
         self.0
+    }
+}
+
+/// Dense slot table of active [`Partition`]s keyed by [`PartitionId`], avoiding hashing and
+/// bucket allocations in partition creation, desolving, and solving.
+#[derive(Debug, Default, Clone)]
+pub(super) struct PartitionMap {
+    slots: Vec<Option<Partition>>,
+    len: usize,
+}
+
+impl PartitionMap {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn slots_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn get(&self, pid: &PartitionId) -> Option<&Partition> {
+        self.slots.get(pid.0 as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, pid: &PartitionId) -> Option<&mut Partition> {
+        self.slots.get_mut(pid.0 as usize)?.as_mut()
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, pid: PartitionId, partition: Partition) {
+        let idx = pid.0 as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        if self.slots[idx].replace(partition).is_none() {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, pid: &PartitionId) -> Option<Partition> {
+        let slot = self.slots.get_mut(pid.0 as usize)?;
+        let removed = slot.take()?;
+        self.len -= 1;
+        Some(removed)
+    }
+
+    #[inline]
+    pub(super) fn values(&self) -> impl Iterator<Item = &Partition> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Partition> {
+        self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    #[inline]
+    #[cfg(any(test, feature = "debug"))]
+    pub(super) fn keys(&self) -> impl Iterator<Item = PartitionId> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|_| PartitionId(i as u16)))
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (PartitionId, &Partition)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|p| (PartitionId(i as u16), p)))
+    }
+
+    #[inline]
+    pub(super) fn drain(&mut self) -> impl Iterator<Item = (PartitionId, Partition)> + '_ {
+        self.len = 0;
+        self.slots
+            .drain(..)
+            .enumerate()
+            .filter_map(|(i, p)| p.map(|p| (PartitionId(i as u16), p)))
+    }
+}
+
+impl Index<&PartitionId> for PartitionMap {
+    type Output = Partition;
+
+    #[inline]
+    fn index(&self, pid: &PartitionId) -> &Self::Output {
+        self.slots[pid.0 as usize]
+            .as_ref()
+            .expect("no Partition entry found for PartitionId")
+    }
+}
+
+impl<'a> IntoIterator for &'a PartitionMap {
+    type Item = (PartitionId, &'a Partition);
+    type IntoIter = std::iter::FilterMap<
+        std::iter::Enumerate<std::slice::Iter<'a, Option<Partition>>>,
+        fn((usize, &'a Option<Partition>)) -> Option<(PartitionId, &'a Partition)>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|p| (PartitionId(i as u16), p)))
     }
 }
 
@@ -1039,7 +1225,7 @@ mod tests {
         assert_eq!(field.cells[9].partition_id.0, 0);
 
         // All active partition members have IDs <= orig_partition_count
-        for &pid in field.partitions.keys() {
+        for pid in field.partitions.keys() {
             assert!(pid.0 <= orig_partition_count as u16);
         }
 
