@@ -253,7 +253,7 @@ impl Display for ColoredMineField<'_> {
             .partitions
             .keys()
             .enumerate()
-            .map(|(i, &pid)| (pid, i))
+            .map(|(i, pid)| (pid, i))
             .collect();
 
         if self.field.height_with_border == 2 {
@@ -353,7 +353,7 @@ impl<'a> Display for DetailMineField<'a> {
             self.0.next_partition_id
         )?;
         write!(f, "{spacer}partitions: [")?;
-        for (&pid, partition) in self.0.partitions.iter() {
+        for (pid, partition) in self.0.partitions.iter() {
             write!(f, "{spacer}  {:3}: {partition},", pid.val())?;
         }
         write!(f, "{spacer}],")?;

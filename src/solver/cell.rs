@@ -4,9 +4,10 @@
 use std::{
     cmp::Ordering,
     fmt::{self, Display, Formatter},
-    hash::{BuildHasher, Hasher},
     ops::{Index, IndexMut},
 };
+#[cfg(test)]
+use std::hash::{BuildHasher, Hasher};
 
 use crate::solver::{
     bitset::BitSetIterator,
@@ -946,9 +947,11 @@ impl<const MASK: u8> GuardedQueue<MASK> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct FastNumberHasher(u32);
 
+#[cfg(test)]
 impl Hasher for FastNumberHasher {
     // This is called sequentially for chunks of bytes in the key
     fn write(&mut self, bytes: &[u8]) {
@@ -979,9 +982,11 @@ impl Hasher for FastNumberHasher {
     }
 }
 
+#[cfg(test)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(super) struct FastNumberHasherBuilder;
 
+#[cfg(test)]
 impl BuildHasher for FastNumberHasherBuilder {
     type Hasher = FastNumberHasher;
 
