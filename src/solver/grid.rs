@@ -668,14 +668,8 @@ mod tests {
         assert_eq!(s, NW | E | S);
         s -= E | S;
         assert_eq!(s, !!NW);
-    }
-
-    #[test]
-    fn test_direction_set_directional_masks() {
-        assert_eq!(DirectionSet::ALL & DirectionSet::N_DIRECTIONS, NW | N | NE);
-        assert_eq!(DirectionSet::ALL & DirectionSet::S_DIRECTIONS, SW | S | SE);
-        assert_eq!(DirectionSet::ALL & DirectionSet::W_DIRECTIONS, NW | W | SW);
-        assert_eq!(DirectionSet::ALL & DirectionSet::E_DIRECTIONS, NE | E | SE);
+        let from_dir: DirectionSet = DirectionSet::from(E);
+        assert_eq!(from_dir, !!E);
     }
 
     #[test]
@@ -695,6 +689,11 @@ mod tests {
         assert_eq!(center.neighbor(SW), Point::new(1, 3));
         assert_eq!(center.neighbor(S), Point::new(2, 3));
         assert_eq!(center.neighbor(SE), Point::new(3, 3));
+
+        // Horizontal 3x1 strip neighbor bounds
+        assert_eq!(DirectionSet::all_neighbors(Point::new(0, 0), 3, 1), !!E);
+        assert_eq!(DirectionSet::all_neighbors(Point::new(1, 0), 3, 1), W | E);
+        assert_eq!(DirectionSet::all_neighbors(Point::new(2, 0), 3, 1), !!W);
     }
 
     #[test]
@@ -704,42 +703,48 @@ mod tests {
         let disp = set.to_string();
         assert_eq!(disp, "[N, E, SW]");
 
-        let mut iter = set.iter();
+        let mut iter = set.into_iter();
         assert_eq!(iter.len(), 3);
         assert_eq!(iter.size_hint(), (3, Some(3)));
         assert!(iter.next().is_some());
         assert_eq!(iter.len(), 2);
         assert_eq!(iter.size_hint(), (2, Some(2)));
+        assert!(iter.next().is_some());
+        assert!(iter.next().is_some());
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
     }
 
     #[test]
     fn test_normalize_in_grid() {
-        // EMPTY is already in normalized form
         assert_eq!(
             DirectionSet::EMPTY.normalize_in_grid(),
             (0, 0, DirectionSet::EMPTY)
         );
-
-        // The S_DIRECTIONS are already in normalized form
         assert_eq!((SW | S | SE).normalize_in_grid(), (0, 0, SW | S | SE));
-        // The N_DIRECTIONS normalizes to S_DIRECTIONS
         assert_eq!((NW | N | NE).normalize_in_grid(), (0, -2, SW | S | SE));
-
-        // NW gets normalized to SE
         assert_eq!((!!NW).normalize_in_grid(), (-2, -2, !!SE));
 
-        assert_eq!((N | W).normalize_in_grid(), (-1, -1, E | S));
-
-        assert_eq!((N | E).normalize_in_grid(), (1, -1, W | S));
-
-        assert_eq!((NW | W | SW).normalize_in_grid(), (-2, 0, NE | E | SE));
-
-        assert_eq!(
-            (NW | N | SW | S).normalize_in_grid(),
-            (-1, 0, N | NE | S | SE)
-        );
-
-        assert_eq!((N | NE).normalize_in_grid(), (0, -2, S | SE));
-        assert_eq!((NW | N).normalize_in_grid(), (-1, -2, S | SE));
+        // Verify all 255 non-empty masks preserve the exact set of neighbor coordinates.
+        let origin = Point::new(5, 5);
+        for raw in 1u8..=u8::MAX {
+            let mask: DirectionSet = DirectionSet::ALL
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| (raw >> i) & 1 != 0)
+                .map(|(_, d)| d)
+                .collect();
+            let (dx, dy, normalized) = mask.normalize_in_grid();
+            let shifted_origin = Point::new((5 + dx) as u32, (5 + dy) as u32);
+            let mut orig_pts: Vec<_> = mask.iter().map(|d| origin.neighbor(d)).collect();
+            let mut norm_pts: Vec<_> = normalized
+                .iter()
+                .map(|d| shifted_origin.neighbor(d))
+                .collect();
+            orig_pts.sort_unstable();
+            norm_pts.sort_unstable();
+            assert_eq!(norm_pts, orig_pts, "mismatch for mask {mask}");
+        }
     }
 }

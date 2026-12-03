@@ -64,6 +64,11 @@ mod tests {
                 assert_eq!(choose(n, k), choose(n, n - k));
             }
         }
+        for n in 2..=8 {
+            for k in 1..n {
+                assert_eq!(choose(n, k), choose(n - 1, k - 1) + choose(n - 1, k));
+            }
+        }
     }
 
     #[test]
@@ -77,5 +82,26 @@ mod tests {
     #[should_panic]
     fn test_choose_out_of_bounds_panics() {
         let _ = choose(9, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_choose_k_out_of_bounds_panics() {
+        let _ = choose(0, 9);
+    }
+
+    #[test]
+    fn test_splitmix64_deterministic_and_distinct() {
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        let mut prev = None;
+        for _ in 0..16 {
+            let a = splitmix64(&mut s1);
+            let b = splitmix64(&mut s2);
+            assert_eq!(a, b);
+            assert_ne!(prev, Some(a));
+            prev = Some(a);
+        }
+        assert_eq!(s1, s2);
     }
 }

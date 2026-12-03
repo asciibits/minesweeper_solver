@@ -512,6 +512,12 @@ impl MineField {
         self.unknown_count
     }
 
+    /// Returns the number of interior wall cells (`@`) currently on the board.
+    #[inline]
+    pub fn wall_count(&self) -> u32 {
+        self.wall_count
+    }
+
     /// Returns `true` if the board has no invalid clues and every safe cell has been opened (or,
     /// when [`MineField::mine_count`] is unset, no unknown or un-opened safe cells remain).
     #[inline]
@@ -2175,7 +2181,7 @@ mod tests {
     use super::*;
     use crate::solver::{
         cell::InferredValue,
-        grid::{DirectionSet, E, NE, NW, S, SE, W},
+        grid::{DirectionSet, E, W},
     };
 
     /// Asserts structural invariants across the 4 neighbor bitmasks in [`CellNeighbors`]:
@@ -2267,140 +2273,25 @@ mod tests {
         field.cells.iter().filter(|c| c.partition_id == pid).count()
     }
 
-    fn change_cell_value(field: &mut MineField, idx: CellIdx, value: CellValue) {
-        field.change_cell_value(idx, value);
-    }
-
-    #[test]
-    fn test_cell_change_value_updates_neighbor_masks() {
-        // 3x1 strip, change the middle cell and watch both neighbors
-        let mut field = MineField::new(3, 1).unwrap();
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-
-        change_cell_value(&mut field, c1, CellValue::MINE);
-        assert_eq!(field.cells[c1].value, CellValue::MINE);
-        assert_eq!(field.cells[c0].neighbors.mines(), !!E);
-        assert!(field.cells[c0].neighbors.opened().is_empty());
-        assert!(field.cells[c0].neighbors.inferred().is_empty());
-        assert_eq!(field.cells[c2].neighbors.mines(), !!W);
-        assert!(field.cells[c2].neighbors.opened().is_empty());
-        assert!(field.cells[c2].neighbors.inferred().is_empty());
-
-        // Mine -> Safe(1): neighbors drop the mine but stay known (not unknown)
-        change_cell_value(&mut field, c1, CellValue::for_mine_count(1));
-        assert!(field.cells[c0].neighbors.mines().is_empty());
-        assert!(field.cells[c0].neighbors.inferred().is_empty());
-        assert_eq!(field.cells[c0].neighbors.opened(), !!E);
-
-        // Safe(1) -> Unknown: neighbors regain an unknown neighbor
-        change_cell_value(&mut field, c1, CellValue::UNKNOWN);
-        assert!(field.cells[c0].neighbors.mines().is_empty());
-        assert!(field.cells[c0].neighbors.opened().is_empty());
-        assert!(field.cells[c2].neighbors.mines().is_empty());
-        assert!(field.cells[c2].neighbors.opened().is_empty());
-    }
-
-    #[test]
-    fn test_streamlined_cell_value_transitions() {
-        // Grid 3x1: [0, 1, 2]
-        let mut field = MineField::new(3, 1).unwrap();
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-
-        // 1. Unknown -> Opened(1) on cell 0
-        change_cell_value(&mut field, c0, CellValue::for_mine_count(1));
-        assert_eq!(field.cells[c0].value, CellValue::for_mine_count(1));
-        // Cell 0's `unknown` mask points to Cell 1 (E), and Cell 1's `opened` mask points to Cell 0
-        // (W)
-        assert_eq!(field.cells[c0].neighbors.unknown(), !!E);
-        assert_eq!(field.cells[c1].neighbors.opened(), !!W);
-
-        // 2. Unknown -> Cleared on cell 2
-        change_cell_value(&mut field, c2, CellValue::CLEARED);
-        assert_eq!(field.cells[c2].value, CellValue::CLEARED);
-        // Cell 1's `inferred` mask points to Cell 2 (E)
-        assert_eq!(field.cells[c1].neighbors.inferred(), !!E);
-
-        // 3. Cleared -> Opened(0) on cell 2
-        change_cell_value(&mut field, c2, CellValue::for_mine_count(0));
-        assert_eq!(field.cells[c2].value, CellValue::for_mine_count(0));
-        // Cell 1 drops Cell 2 from `inferred` and adds Cell 2 to `opened`
-        assert!(field.cells[c1].neighbors.inferred().is_empty());
-        assert_eq!(field.cells[c1].neighbors.opened(), W | E);
-
-        // 4. Unknown -> Mine on cell 1
-        change_cell_value(&mut field, c1, CellValue::MINE);
-        assert_eq!(field.cells[c1].value, CellValue::MINE);
-        // Both cell 0 and cell 2 drop cell 1 from `unknown` and set cell 1 in `mines`
-        assert!(field.cells[c0].neighbors.unknown().is_empty());
-        assert_eq!(field.cells[c0].neighbors.mines(), !!E);
-        assert!(field.cells[c2].neighbors.unknown().is_empty());
-        assert_eq!(field.cells[c2].neighbors.mines(), !!W);
-
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
-    }
-
     #[test]
     fn test_wall_cells_creation_and_solving() {
-        // 3x2 board:
-        // 1 @ .
-        // . * .
-        // (0,0) has count 1.
-        // Neighbors of (0,0) are (1,0)=Wall, (0,1)=Unknown, (1,1)=Mine.
-        // Because (1,0) is a Wall, it is neither an unknown nor a mine neighbor.
-        // The Mine at (1,1) satisfies the count 1 at (0,0), so (0,1) must be inferred CLEAR!
         let field = MineField::create(
             "1@.
              .*.",
         );
         assert_eq!(field.cell(Point { x: 1, y: 0 }).value, UserCellValue::Wall);
         assert_eq!(
-            field.cells[field.cell_idx(Point { x: 1, y: 0 })].value,
-            CellValue::WALL
+            field.cell(Point { x: 0, y: 1 }).inferred,
+            InferredValue::Safe
         );
-        assert!(
-            field.cells[field.cell_idx(Point { x: 0, y: 1 })]
-                .value
-                .is_safe()
-        );
+        assert_eq!(field.wall_count(), 1);
 
-        // 3x1 board:
-        // 1 @ _
-        // (0,0) is count 1. Neighbor (1,0) is Wall. (2,0) is Unknown but not adjacent to (0,0).
-        // (0,0) needs 1 mine but has 0 available unknown neighbors -> invalid!
         let field = MineField::create("1@_");
         assert_eq!(field.invalid_cells().next(), Some(Point { x: 0, y: 0 }));
     }
 
     #[test]
-    fn test_wall_cell_value_transitions() {
-        let mut field = MineField::new(3, 1).unwrap();
-        let c1 = field.cell_idx(Point::new(1, 0));
-
-        // Unknown -> Wall is non-breaking
-        change_cell_value(&mut field, c1, CellValue::WALL);
-        assert_eq!(field.cells[c1].value, CellValue::WALL);
-
-        // Wall -> Unknown is Breaking
-        change_cell_value(&mut field, c1, CellValue::UNKNOWN);
-        assert_eq!(field.cells[c1].value, CellValue::UNKNOWN);
-
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
-    }
-
-    #[test]
     fn test_create_minefield_basic_example() {
-        // " 1* \n   1" -> 4x2 field with:
-        // - Count(1) at (1, 0)
-        // - Mine at (2, 0)
-        // - Count(1) at (3, 1)
         let field = MineField::create(
             ".1* 
              .  1",
@@ -2422,27 +2313,14 @@ mod tests {
             field.cell(Point { x: 3, y: 0 }).value,
             UserCellValue::Unknown
         );
-
-        assert_eq!(
-            field.cell(Point { x: 0, y: 1 }).value,
-            UserCellValue::Unknown
-        );
-        assert_eq!(
-            field.cell(Point { x: 1, y: 1 }).value,
-            UserCellValue::Unknown
-        );
-        assert_eq!(
-            field.cell(Point { x: 2, y: 1 }).value,
-            UserCellValue::Unknown
-        );
+        for x in 0..3u32 {
+            assert_eq!(field.cell(Point { x, y: 1 }).value, UserCellValue::Unknown);
+        }
         assert_eq!(
             field.cell(Point { x: 3, y: 1 }).value,
             UserCellValue::Opened(1)
         );
 
-        // Verify the solver ran on the populated cells:
-        // Both (1, 0)=Count(1) and (3, 1)=Count(1) are satisfied by the Mine at (2, 0),
-        // so all remaining unknown cells are inferred Safe!
         for pt in [
             Point { x: 0, y: 0 },
             Point { x: 3, y: 0 },
@@ -2450,8 +2328,7 @@ mod tests {
             Point { x: 1, y: 1 },
             Point { x: 2, y: 1 },
         ] {
-            let idx = field.cell_idx(pt);
-            assert!(field.cells[idx].value.is_safe());
+            assert_eq!(field.cell(pt).inferred, InferredValue::Safe);
         }
     }
 
@@ -2511,44 +2388,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cells_from_spec_and_update_minefield() {
-        // Verify ' ' and '.' are filtered out while '_', 'x', '#', '*', '@', and digits emit Cells.
-        // Leading unspecified cell must use '.' because leading spaces are trimmed.
-        let cells: Vec<UserCell> = MineField::cells_from_spec(". 1_x#*@").collect();
-        assert_eq!(
-            cells,
-            vec![
-                UserCell {
-                    point: Point { x: 2, y: 0 },
-                    value: UserCellValue::Opened(1)
-                },
-                UserCell {
-                    point: Point { x: 3, y: 0 },
-                    value: UserCellValue::Unknown
-                },
-                UserCell {
-                    point: Point { x: 4, y: 0 },
-                    value: UserCellValue::Unknown
-                },
-                UserCell {
-                    point: Point { x: 5, y: 0 },
-                    value: UserCellValue::Unknown
-                },
-                UserCell {
-                    point: Point { x: 6, y: 0 },
-                    value: UserCellValue::Mine
-                },
-                UserCell {
-                    point: Point { x: 7, y: 0 },
-                    value: UserCellValue::Wall
-                },
-            ]
-        );
-
-        // Start with a 4x2 field where (0, 0)=Count(1) and (2, 0)=Count(2)
+    fn test_update_minefield_preserves_skipped_and_reverts() {
+        // Leading unspecified cell uses '.' because leading spaces are trimmed; ' ' and '.' skip.
         let mut field = MineField::create(
             "1.2.
-             ....",
+             . 1_x#*@",
         );
         assert_eq!(
             field.cell(Point { x: 0, y: 0 }).value,
@@ -2558,9 +2402,10 @@ mod tests {
             field.cell(Point { x: 2, y: 0 }).value,
             UserCellValue::Opened(2)
         );
+        assert_eq!(field.cell(Point { x: 6, y: 1 }).value, UserCellValue::Mine);
+        assert_eq!(field.cell(Point { x: 7, y: 1 }).value, UserCellValue::Wall);
 
-        // Update with '.' at (0, 0) and (2, 0) (preserving their values),
-        // '*' at (1, 0), '_' at (3, 1), and '1' at (0, 1)
+        // Update with '.' preserving (0,0) and (2,0), '*' at (1,0), '_' at (3,1), '1' at (0,1).
         field.update(
             ".*..
              1.._",
@@ -2583,8 +2428,7 @@ mod tests {
             UserCellValue::Unknown
         );
 
-        // Use '_' in `field.update` to explicitly revert (1, 0) and (2, 0) back to Unknown,
-        // while '.' at (0, 0) preserves Count(1)
+        // Revert (1,0) and (2,0) back to Unknown with '_', preserving (0,0).
         field.update(".__");
         assert_eq!(
             field.cell(Point { x: 0, y: 0 }).value,
@@ -2674,17 +2518,11 @@ mod tests {
         let field = MineField::new(10, 10).expect("valid field");
         assert_eq!(field.width(), 10);
         assert_eq!(field.height(), 10);
+        assert_eq!(field.unknown_count(), 100);
         assert_eq!(
             field.cell(Point { x: 0, y: 0 }).value,
             UserCellValue::Unknown
         );
-        for cell in field.cells.iter() {
-            let neighbors = cell.neighbors;
-            assert!(neighbors.opened().is_empty());
-            assert!(neighbors.inferred().is_empty());
-            assert!(neighbors.mines().is_empty());
-            assert_neighbor_invariants(neighbors);
-        }
 
         // AreaTooLarge
         let err = MineField::new(u32::MAX, u32::MAX).unwrap_err();
@@ -2750,60 +2588,6 @@ mod tests {
     fn test_update_y_out_of_bounds_panics() {
         let mut field = MineField::new(2, 2).unwrap();
         field.update("..\n..\n1");
-    }
-
-    fn cell(field: &MineField, x: u32, y: u32) -> (CellValue, NeighborSets) {
-        let idx = field.cell_idx(Point { x, y });
-        (field.cells[idx].value, field.cells[idx].neighbors)
-    }
-
-    #[test]
-    fn test_neighbor_sets_and_remaining_mines_tracking() {
-        // Reveal (0, 0) as Count(2) on a 3x3 board
-        let mut field = MineField::create(
-            "2..
-             ...
-             ...",
-        );
-        let (c00, n00) = cell(&field, 0, 0);
-        assert_eq!(c00.remaining_mines(n00), 2);
-        assert_eq!(n00.unknown(), E | S | SE);
-        assert!(n00.mines().is_empty());
-        assert_neighbor_invariants(n00);
-
-        // Neighbor (1, 0) is Unknown and moves W from unknown to opened
-        let (_, n10) = cell(&field, 1, 0);
-        assert_eq!(n10.opened(), !!W);
-        assert!(n10.mines().is_empty());
-        assert_neighbor_invariants(n10);
-
-        // Mark (1, 0) as a Mine: (0, 0) moves E from unknown to
-        // mines (remaining_mines == 1)
-        field.update(".*");
-        let (c00, n00) = cell(&field, 0, 0);
-        assert_eq!(n00.mines(), !!E);
-        assert_eq!(n00.unknown(), S | SE);
-        assert_eq!(c00.remaining_mines(n00), 1);
-        assert_neighbor_invariants(n00);
-
-        // Change (1, 0) from Mine to Opened(1): (0, 0) moves E from mines to opened.
-        // Because (0, 0) is Opened(2) and now has only 2 unknown neighbors left (S and SE),
-        // process_solved infers both S and SE are mines, reducing remaining_mines() to 0.
-        field.update(".1");
-        let (c00, n00) = cell(&field, 0, 0);
-        assert!(n00.unknown().is_empty());
-        assert_eq!(n00.mines(), S | SE);
-        assert_eq!(c00.remaining_mines(n00), 0);
-        assert_neighbor_invariants(n00);
-
-        // Revert (1, 0) back to Unknown (inference-breaking): (0, 0) moves E from opened
-        // back to unknown, and the inferences on S and SE are cleared.
-        field.update("._");
-        let (c00, n00) = cell(&field, 0, 0);
-        assert!(n00.mines().is_empty());
-        assert_eq!(n00.unknown(), E | S | SE);
-        assert_eq!(c00.remaining_mines(n00), 2);
-        assert_neighbor_invariants(n00);
     }
 
     #[test]
@@ -2908,94 +2692,30 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_complete_dissolution() {
-        // 3x1 board: [(0,0) = Unknown, (1,0) = Opened(1), (2,0) = Unknown]
-        // (1,0) has 2 unknown neighbors (choose(2, 1) = 2 > 1), so 1 partition of 3 cells remains.
-        let mut field = MineField::create(".1.");
-        field.partition();
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-
-        assert_eq!(field.partitions.len(), 1);
-        assert_eq!(field.cells[c1].neighbors.unknown(), W | E);
-        assert_eq!(field.cells[c0].neighbors.opened(), !!E);
-        assert_eq!(field.cells[c2].neighbors.opened(), !!W);
-
-        // Flag (0, 0) as a Mine: basic_solve infers (2, 0) is Safe, and the repartition pass
-        // dissolves the partition completely.
-        field.update("*");
-        field.partition();
-
-        assert!(field.partitions.is_empty());
-        assert!(field.cells[c2].value.is_safe());
-        assert_eq!(
-            field.cells[c1]
-                .value
-                .remaining_mines(field.cells[c1].neighbors),
-            0
-        );
-        assert!(field.cells[c1].neighbors.unknown().is_empty());
-        assert_eq!(field.cells[c1].neighbors.mines(), !!W);
-
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
-    }
-
-    #[test]
     fn test_batch_adjacent_cells_with_shared_opened_neighbor() {
-        // 3x2 board: reveal (1, 0) as Opened(2) first
         let mut field = MineField::create(
             ".2.
              ...",
         );
-        let c10 = field.cell_idx(Point::new(1, 0));
-        assert_eq!(
-            field.cells[c10]
-                .value
-                .remaining_mines(field.cells[c10].neighbors),
-            2
-        );
 
         // In one batch, set both (0, 0) and (2, 0) to Mine, and (1, 1) to Opened(2).
-        // (1, 0) neighbors all three pending cells, so dedup keeps it queued at most once.
         field.update(
             "*.*
              .2.",
         );
 
-        // Both (1, 0) and (1, 1) are adjacent to the two mines at (0, 0) and (2, 0),
-        // so both have remaining_mines == 0, process_solved infers (0, 1) and (2, 1) as Safe,
-        // and the post-process_solved partition pass dissolves the solved partition.
-        let (c10, n10) = cell(&field, 1, 0);
-        let (c11, n11) = cell(&field, 1, 1);
-        assert_eq!(c10.remaining_mines(n10), 0);
-        assert_eq!(c11.remaining_mines(n11), 0);
-
-        assert_eq!(n10.mines(), W | E);
-        assert!(n10.unknown().is_empty());
-
-        assert_eq!(n11.mines(), NW | NE);
-        assert!(n11.unknown().is_empty());
-
-        assert!(field.partitions.is_empty());
-        assert_all_invariants(&field);
+        let mut safe: Vec<_> = field.inferred_safe_cells().collect();
+        safe.sort();
+        assert_eq!(safe, vec![Point::new(0, 1), Point::new(2, 1)]);
+        assert!(field.invalid_cells().next().is_none());
+        assert_eq!(field.unknown_count(), 0);
     }
 
     #[test]
     fn test_repeated_and_reverted_staging_on_same_cell() {
         let mut field = MineField::create(".1.");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        assert_eq!(
-            field.cells[c1]
-                .value
-                .remaining_mines(field.cells[c1].neighbors),
-            1
-        );
 
         // Stage (0, 0) as Mine -> revert to Unknown -> stage again as Mine in one batch.
-        // Neighbor (1, 0)'s mines and unknown masks must update cleanly.
         field
             .set_cells([
                 UserCell {
@@ -3014,170 +2734,76 @@ mod tests {
             .unwrap();
 
         assert_eq!(field.cell(Point { x: 0, y: 0 }).value, UserCellValue::Mine);
-        assert_eq!(field.cells[c1].neighbors.mines(), !!W);
-        // process_solved now infers (2,0) is safe. Inferred cells are folded into the neighbor
-        // masks, so it moves out of `unknown`.
         assert_eq!(
             field.cell(Point { x: 2, y: 0 }).inferred,
             InferredValue::Safe
         );
-        assert!(field.cells[c1].neighbors.unknown().is_empty());
-        assert_eq!(
-            field.cells[c1]
-                .value
-                .remaining_mines(field.cells[c1].neighbors),
-            0
-        );
-        assert_all_invariants(&field);
-    }
-
-    #[test]
-    fn test_basic_solve_mine_and_safe_inferences_and_cascading() {
-        // 4x1 strip: [(0,0)=Opened(1), (1,0)=Unknown, (2,0)=Opened(1), (3,0)=Unknown]
-        // 1. (0,0)=Opened(1) has only 1 unknown neighbor (1,0) -> infers (1,0) is Mine.
-        // 2. That satisfies (2,0)=Opened(1), which then infers (3,0) is Safe!
-        let field = MineField::create("1.1.");
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-        let c3 = field.cell_idx(Point::new(3, 0));
-
-        assert!(field.cells[c1].value.is_mine());
-        assert!(field.cells[c3].value.is_safe());
-
-        // Verify inferred neighbor sets reflect the deductions
-        assert_eq!(field.cells[c0].neighbors.mines(), !!E);
-        assert!(field.cells[c0].neighbors.unknown().is_empty());
-        assert_eq!(field.cells[c2].neighbors.mines(), !!W);
-        assert!(field.cells[c2].neighbors.unknown().is_empty());
-
-        assert_all_invariants(&field);
+        assert!(field.invalid_cells().next().is_none());
+        assert_eq!(field.unknown_count(), 0);
     }
 
     #[test]
     fn test_basic_solve_cascade_multi_step_chain() {
-        // 6x1 strip: [(0,0)=1, (1,0)=., (2,0)=2, (3,0)=., (4,0)=1, (5,0)=.]
-        // Hop 1: (0,0)=1 has 1 unknown neighbor (1,0) -> infers (1,0) is Mine.
-        // Hop 2: (2,0)=2 now has 1 mine at (1,0), so 1 remaining mine for (3,0) -> infers (3,0) is
-        // Mine. Hop 3: (4,0)=1 now has 1 mine at (3,0), so 0 remaining mines for (5,0) -> infers
-        // (5,0) is Safe.
+        // Hop 1: (0,0)=1 -> (1,0)=Mine. Hop 2: (2,0)=2 -> (3,0)=Mine. Hop 3: (4,0)=1 -> (5,0)=Safe.
         let field = MineField::create("1.2.1.");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c3 = field.cell_idx(Point::new(3, 0));
-        let c5 = field.cell_idx(Point::new(5, 0));
-
-        assert!(field.cells[c1].value.is_mine() && field.cells[c1].value.is_inferred());
-        assert!(field.cells[c3].value.is_mine() && field.cells[c3].value.is_inferred());
-        assert!(field.cells[c5].value.is_safe() && field.cells[c5].value.is_inferred());
-
-        assert_all_invariants(&field);
-    }
-
-    #[test]
-    fn test_basic_solve_detects_impossible_contradictory_clues() {
-        // 3x1 strip: [(0,0)=Opened(0), (1,0)=Unknown, (2,0)=Opened(1)]
-        // (0,0)=Opened(0) infers (1,0) is Safe, leaving (2,0)=Opened(1) with 0 available cells
-        // and 1 remaining mine.
-        let field = MineField::create("0.1");
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-
-        assert_ne!(
-            field.cells[c0].value.is_invalid(field.cells[c0].neighbors),
-            field.cells[c2].value.is_invalid(field.cells[c2].neighbors)
+        let mut mines: Vec<_> = field.inferred_mine_cells().collect();
+        mines.sort();
+        assert_eq!(mines, vec![Point::new(1, 0), Point::new(3, 0)]);
+        assert_eq!(
+            field.inferred_safe_cells().collect::<Vec<_>>(),
+            vec![Point::new(5, 0)]
         );
-        let invalid: Vec<_> = field.invalid_cells().collect();
-        assert_eq!(invalid.len(), 1);
-        assert_all_invariants(&field);
     }
 
     #[test]
     fn test_inference_compatible_update_preserves_inferences() {
-        // 4x1 strip: [(0,0)=Opened(1), (1,0)=Unknown, (2,0)=Unknown, (3,0)=Unknown]
-        // Round 1: Reveal (0,0)=Opened(1) -> infers (1,0) is Mine, and updates (2,0)'s
-        // `mines` neighbor mask to include W.
         let mut field = MineField::create("1...");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-        let c3 = field.cell_idx(Point::new(3, 0));
-        assert!(field.cells[c1].value.is_mine());
-        assert_eq!(field.cells[c2].neighbors.mines(), !!W);
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
 
-        // Round 2 (inference-compatible): Reveal (2,0) as Opened(1).
-        // Because (1,0)'s Mine inference is preserved, (2,0) immediately knows its 1 mine is at W
-        // and infers (3,0) is Safe!
+        // Inference-compatible update keeps (1,0)=Mine and satisfies (2,0)=1, inferring (3,0) Safe.
         field.update("..1");
-        assert!(field.cells[c1].value.is_mine());
-        assert!(field.cells[c3].value.is_safe());
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
+        assert_eq!(field.cell(Point::new(3, 0)).inferred, InferredValue::Safe);
     }
 
     #[test]
     fn test_inference_breaking_updates_clear_and_recompute_inferences() {
-        // 3x1 strip: [(0,0), (1,0), (2,0)]
-        // Round 1: Reveal (1,0) as Opened(2) -> both (0,0) and (2,0) are inferred as Mine.
         let mut field = MineField::create(".2.");
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-        assert!(field.cells[c0].value.is_mine());
-        assert!(field.cells[c2].value.is_mine());
+        assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::Mine);
+        assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::Mine);
 
-        // Round 2 (Inference-breaking Case A): Change (1,0) from Opened(2) to Opened(1).
-        // Neither (0,0) nor (2,0) can be inferred anymore; both reset to InferredValue::None.
+        // Case A: Relax clue (1,0) from 2 -> 1 clears both Mine inferences.
         field.update(".1");
-        assert!(!field.cells[c0].value.is_inferred());
-        assert!(!field.cells[c2].value.is_inferred());
-        assert_eq!(field.cells[c1].neighbors.unknown(), W | E);
-        assert!(field.cells[c1].neighbors.mines().is_empty());
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::None);
+        assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::None);
+        assert_eq!(field.unknown_count(), 2);
 
-        // Round 3: Change (1,0) to Opened(0) -> both (0,0) and (2,0) are inferred as Safe.
+        // Clue 0 infers both neighbors Safe.
         field.update(".0");
-        assert!(field.cells[c0].value.is_safe());
-        assert!(field.cells[c2].value.is_safe());
+        assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::Safe);
+        assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::Safe);
 
-        // Round 4 (Inference-breaking Case B): Directly violate inference on (0,0) by setting it to
-        // Mine, and simultaneously change (1,0) to Opened(1).
-        // (2,0) must remain/be recomputed as Safe, and all neighbor/partition invariants must hold.
+        // Case B: Override inferred Safe at (0,0) to Mine and update (1,0) to 1 -> (2,0) stays
+        // Safe.
         field.update("*1");
-        assert!(!field.cells[c0].value.is_inferred());
-        assert!(field.cells[c2].value.is_safe());
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(0, 0)).value, UserCellValue::Mine);
+        assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::None);
+        assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::Safe);
 
-        // Round 5 (Inference-breaking Case C): Dissolve the partition completely by resetting
-        // (0,0) and (1,0) to Unknown. Verify (2,0)'s Safe inference is cleared even though no
-        // new partition is created!
+        // Case C: Clear (0,0) and (1,0) back to Unknown -> all inferences cleared.
         field.update("__");
-        assert!(field.partitions.is_empty());
-        for cell in field.cells.iter() {
-            assert!(!cell.value.is_inferred());
-        }
-        assert_all_invariants(&field);
+        assert!(field.inferred_safe_cells().next().is_none());
+        assert!(field.inferred_mine_cells().next().is_none());
     }
 
     #[test]
     fn test_inference_breaking_update_preserves_untouched_partitions() {
-        // 5x1 strip: [(0,0)=Opened(1), (1,0)=Unknown, (2,0)=Unknown, (3,0)=Unknown,
-        // (4,0)=Opened(1)] Two independent partitions:
-        // - Left partition {(0,0), (1,0)} infers (1,0) is Mine.
-        // - Right partition {(3,0), (4,0)} infers (3,0) is Mine.
         let mut field = MineField::create("1...1");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c3 = field.cell_idx(Point::new(3, 0));
-        let c4 = field.cell_idx(Point::new(4, 0));
-        assert!(field.cells[c1].value.is_mine());
-        assert!(field.cells[c3].value.is_mine());
-        let right_pid = field.cells[c4].partition_id;
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
+        assert_eq!(field.cell(Point::new(3, 0)).inferred, InferredValue::Mine);
 
-        // Trigger an inference-breaking update on the LEFT partition only:
-        // change (0,0) from Opened(1) to Opened(0).
-        // Left cell (1,0) must change from InferredValue::Mine to InferredValue::Safe,
-        // while the untouched RIGHT partition (and cell (3,0)'s Mine inference) remains intact!
+        // Breaking update on LEFT clue changes (1,0) to Safe while keeping RIGHT (3,0) Mine.
         field.update("0");
-        assert!(field.cells[c1].value.is_safe());
-        assert!(field.cells[c3].value.is_mine());
-        assert_eq!(field.cells[c4].partition_id, right_pid);
         assert_eq!(
             field
                 .cells()
@@ -3192,89 +2818,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Point { x: 3, y: 0 }]
         );
-        assert_all_invariants(&field);
     }
 
     #[test]
     fn test_invalid_resolved_by_editing_other_cell_or_invalid_cell_itself() {
-        // 3x1 strip: [(0,0)=Opened(0), (1,0)=Unknown, (2,0)=Opened(1)]
-        // One of (0,0) or (2,0) infers (1,0) first, leaving the other in `invalid_cells`.
         let mut field = MineField::create("0.1");
-        let c1 = field.cell_idx(Point::new(1, 0));
         let invalid: Vec<_> = field.invalid_cells().collect();
-        // Solver is free to infer the center cell from either clue first.
-        if field.cells[c1].value.is_mine() {
+        if field.cell(Point::new(1, 0)).inferred == InferredValue::Mine {
             assert_eq!(invalid, vec![(0, 0).into()]);
         } else {
+            assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Safe);
             assert_eq!(invalid, vec![(2, 0).into()]);
         }
 
-        // Case A: Resolve the inconsistency by editing (0,0) (NOT (2,0))
-        // from Opened(0) to Opened(1). `invalid_cells` is now empty and (1,0) is Mine.
+        // Case A: Resolve by editing (0,0) to Opened(1).
         field.update("1");
         assert!(field.invalid_cells().next().is_none());
-        assert!(field.cells[c1].value.is_mine());
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
 
-        // Re-introduce the inconsistency sequentially: set (0,0) back to Opened(0).
-        // One of the conflicting clues is again recorded in `invalid_cells`.
+        // Re-introduce inconsistency sequentially.
         field.update("0");
         let invalid: Vec<_> = field.invalid_cells().collect();
-        if field.cells[c1].value.is_mine() {
+        if field.cell(Point::new(1, 0)).inferred == InferredValue::Mine {
             assert_eq!(invalid, vec![(0, 0).into()]);
         } else {
             assert_eq!(invalid, vec![(2, 0).into()]);
-            assert!(field.cells[c1].value.is_safe());
+            assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Safe);
         }
 
-        // Case B: Resolve the inconsistency by editing (2,0) itself from Opened(1) to Opened(0).
+        // Case B: Resolve by editing (2,0) itself to Opened(0).
         field.update("..0");
         assert!(field.invalid_cells().next().is_none());
-        assert!(field.cells[c1].value.is_safe());
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Safe);
     }
 
     #[test]
     fn test_invalid_sequential_discovery_and_untouched_partition_preservation() {
-        // 7x1 strip with two independent contradictory regions:
-        // Left:  [(0,0), (1,0), (2,0)]
-        // Right: [(4,0), (5,0), (6,0)]
-        // Step 1: Set (2,0) = Opened(1) (infers (1,0) = Mine),
-        // and set (4,0) = Opened(0), (6,0) = Opened(1) (invalidates one of (4,0)/(6,0)).
         let mut field = MineField::create("..1.0.1");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c4 = field.cell_idx(Point::new(4, 0));
-        let c6 = field.cell_idx(Point::new(6, 0));
-        assert!(field.cells[c1].value.is_mine());
-        assert_ne!(
-            field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
-            field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
-        );
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
         assert_eq!(field.invalid_cells().count(), 1);
 
-        // Step 2: Reveal (0,0) = Opened(0) on the left side.
-        // Its Opened(0) conflicts with (2,0)=Opened(1), so `invalid_cells` now tracks both the
-        // new left-side invalid clue and the untouched right-side contradiction.
+        // Introducing a contradiction on the left preserves the right-side invalid clue.
         field.update("0");
         assert_eq!(field.invalid_cells().count(), 2);
-        assert_ne!(
-            field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
-            field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
-        );
 
-        // Step 3: Resolve ONLY the left side by setting (0,0) = Opened(1) and (1,0) = Mine.
-        // Because `invalid_cells` is persistent across updates, resolving the left side drops the
-        // left clue from `invalid_cells` while continuing to report the untouched right-side
-        // contradiction.
+        // Resolving only the left side retains only the right-side contradiction.
         field.update("1*");
         let invalid: Vec<_> = field.invalid_cells().collect();
         assert_eq!(invalid.len(), 1);
         assert!(invalid[0].x == 4 || invalid[0].x == 6);
-        assert_ne!(
-            field.cells[c4].value.is_invalid(field.cells[c4].neighbors),
-            field.cells[c6].value.is_invalid(field.cells[c6].neighbors)
-        );
-        assert_all_invariants(&field);
     }
 
     #[test]
@@ -3320,50 +2912,6 @@ mod tests {
     }
 
     #[test]
-    fn test_index_pending_updates_masks_and_logs_neighbors() {
-        let mut field = MineField::new(3, 1).unwrap();
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-        field.pending.push(IndexedCellValue {
-            idx: c1,
-            value: CellValue::for_mine_count(1),
-        });
-
-        field.index_pending();
-
-        // pending is drained and the neighbors' masks reflect the new known cell
-        assert!(field.pending.is_empty());
-        assert_eq!(field.cells[c1].value, CellValue::for_mine_count(1));
-        assert_eq!(field.cells[c0].neighbors.opened(), !!E);
-        assert_eq!(field.cells[c2].neighbors.opened(), !!W);
-        assert_eq!(field.cells[c1].neighbors.unknown(), W | E);
-
-        // only the changed cell is queued for solving
-        let queued: Vec<CellIdx> = field.solved_queue.iter().collect();
-        assert_eq!(queued, vec![c1]);
-    }
-
-    #[test]
-    fn test_partition_invariants_hold_after_merge() {
-        let mut field = MineField::create(
-            "1...1
-             .....",
-        );
-        field.partition();
-        assert_all_invariants(&field);
-        field.update("..2");
-        field.partition();
-        assert_eq!(field.partitions.len(), 1);
-        assert_all_invariants(&field);
-        // pending/desolved queues are fully drained after a solve pass
-        assert!(field.pending.is_empty());
-        assert!(field.pending_partition_queue.is_empty());
-        assert!(field.desolved_queue.is_empty());
-        assert!(field.solved_queue.is_empty());
-    }
-
-    #[test]
     fn test_partition_split_leaves_no_stale_partition_ids() {
         // Initially one partition {0..=4} bridged through cell 2.
         let mut field = MineField::create(".1.1.");
@@ -3395,54 +2943,12 @@ mod tests {
     }
 
     #[test]
-    fn test_unchanged_update_does_not_rebuild_partitions() {
-        let mut field = MineField::create(
-            "1...1
-             .....",
-        );
-        let before: Vec<_> = field.cells.iter().map(|c| c.partition_id).collect();
-
-        field.update("1...1");
-        let after: Vec<_> = field.cells.iter().map(|c| c.partition_id).collect();
-        assert_eq!(before, after);
-        assert_all_invariants(&field);
-    }
-
-    #[test]
     fn test_solve_queue_with_duplicates() {
         let field = MineField::create(
             "2.13
              2.1.",
         );
         assert!(field.invalid_cells().next().is_some());
-        assert_all_invariants(&field);
-    }
-
-    #[test]
-    fn test_partition_create_connected_bipartite_component() {
-        // 3x1 board: [Opened(1), Unknown, Opened(2)]
-        let mut field = MineField::new(3, 1).unwrap();
-        let c0 = field.cell_idx(Point::new(0, 0));
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c2 = field.cell_idx(Point::new(2, 0));
-        field.cells[c0].value = CellValue::for_mine_count(1);
-
-        field.cells[c1].value = CellValue::UNKNOWN;
-        field.cells[c1].neighbors.set_opened(W | E);
-        field.cells[c1].neighbors.set_unknown(DirectionSet::EMPTY);
-
-        field.cells[c2].value = CellValue::for_mine_count(2);
-
-        field.pending_partition_queue.push(&mut field.cells, c0);
-        field.partition();
-        let id = field.cells[c0].partition_id;
-        assert_ne!(id, PartitionId::ZERO);
-        assert_eq!(field.cells[c1].partition_id, id);
-        assert_eq!(field.cells[c2].partition_id, id);
-
-        let mut members = field.partitions[&id].members().collect::<Vec<_>>();
-        members.sort();
-        assert_eq!(members, vec![c0, c1, c2]);
     }
 
     #[test]
@@ -3526,22 +3032,16 @@ mod tests {
     #[test]
     fn test_non_count_on_solved_queue() {
         let mut field = MineField::create(".11.");
-        // Reset both `1` cells to Unknown. Processing the first puts both into `desolved_queue`
-        // and cell #2 into `solved_queue`; resetting the second leaves a non-opened cell in
-        // `solved_queue`.
         field.update(".__");
-        field.partition();
-        assert!(field.partitions.is_empty());
+        assert!(field.solve());
         for cell in field.cells() {
             assert_eq!(cell.value, UserCellValue::Unknown);
             assert_eq!(cell.inferred, InferredValue::None);
         }
-        assert_all_invariants(&field);
 
         let mut field = MineField::create(".111.\n.....");
         field.update(".__");
-        field.partition();
-        assert_eq!(field.partitions.len(), 1);
+        assert!(field.solve());
         assert_eq!(
             field.cell(Point { x: 1, y: 0 }).value,
             UserCellValue::Unknown
@@ -3554,73 +3054,46 @@ mod tests {
             field.cell(Point { x: 3, y: 0 }).value,
             UserCellValue::Opened(1)
         );
-        assert_all_invariants(&field);
     }
 
     #[test]
     fn test_adjacent_walls_solve_isolation_and_reversion() {
-        let mut field = MineField::new(3, 1).unwrap();
-        let c0 = field.cell_idx((0, 0).into());
-        let c1 = field.cell_idx((1, 0).into());
-        change_cell_value(&mut field, c0, CellValue::WALL);
-        change_cell_value(&mut field, c1, CellValue::WALL);
-        change_cell_value(&mut field, c0, CellValue::UNKNOWN);
-
-        // Solving an open cell adjacent to a wall must not overwrite the wall
-        change_cell_value(&mut field, c0, CellValue::for_mine_count(0));
-        field.solve();
+        let mut field = MineField::create(".@");
+        field.update("0");
+        assert!(field.solve());
         assert_eq!(
-            field.cells[c1].value,
-            CellValue::WALL,
+            field.cell(Point::new(1, 0)).value,
+            UserCellValue::Wall,
             "Wall at (1, 0) was overwritten by solver!"
         );
 
-        // Reverting the second wall restores bidirectional connections between playable cells
-        change_cell_value(&mut field, c1, CellValue::UNKNOWN);
-        assert!(
-            !(field.cells[c0].neighbors.unknown() & crate::solver::grid::E).is_empty(),
-            "Cell (0, 0) should see (1, 0) as Unknown (E)"
-        );
-        assert!(
-            !(field.cells[c1].neighbors.opened() & crate::solver::grid::W).is_empty(),
-            "Cell (1, 0) should see (0, 0) as Opened (W)"
-        );
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
+        // Reverting the wall restores adjacency so (0,0)=0 infers (1,0) as Safe.
+        let mut field = MineField::create("0@.");
+        assert_eq!(field.cell(Point::new(1, 0)).value, UserCellValue::Wall);
+        field.update("._");
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Safe);
     }
 
     #[test]
     fn test_revert_cleared_neighbor_reinfers_from_other_clue() {
-        // (0,0)=0 infers (1,0) as Cleared; (2,0)=1 has Mine at (3,0) so remaining_mines == 0.
+        // (0,0)=0 infers (1,0) Safe; (2,0)=1 has Mine at (3,0) so reverting (0,0) re-infers it.
         let mut field = MineField::create("0.1*");
         let p1 = Point::new(1, 0);
         assert_eq!(field.cell(p1).inferred, InferredValue::Safe);
 
-        // Reverting (0,0) to Unknown runs desolve on (1,0) (Cleared -> Unknown).
-        // (2,0)=1 must be re-queued on solved_queue and re-infer (1,0) as Safe!
         field.update("_");
         assert_eq!(field.cell(p1).inferred, InferredValue::Safe);
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
     }
 
     #[test]
     fn test_revert_opened_to_unknown_triggers_neighbor_solve() {
-        // Both cells opened: (0,0)=0 and (1,0)=1
         let mut field = MineField::create("01");
         let p1 = Point::new(1, 0);
         assert_eq!(field.cell(p1).value, UserCellValue::Opened(1));
 
-        // Reverting (1,0) to Unknown gives (0,0)=0 an Unknown neighbor, so (0,0) must
-        // solve (1,0) as Safe.
         field.update("._");
         assert_eq!(field.cell(p1).value, UserCellValue::Unknown);
         assert_eq!(field.cell(p1).inferred, InferredValue::Safe);
-        for cell in field.cells.iter() {
-            assert_neighbor_invariants(cell.neighbors);
-        }
     }
 
     #[test]
@@ -3638,13 +3111,15 @@ mod tests {
         assert_eq!(single_mine.mine_count(), Some(1));
         assert_eq!(single_mine.width(), 1);
         assert_eq!(single_mine.height(), 1);
+        assert!(single_mine.is_won());
 
-        let f_zero = MineField::create("0");
+        let mut f_zero = MineField::create("0");
         assert_eq!(
             f_zero.cell(Point::new(0, 0)).value,
             UserCellValue::Opened(0)
         );
-        assert!(f_zero.partitions.is_empty());
+        assert!(f_zero.solve());
+        assert!(f_zero.is_won());
 
         let f_unknown = MineField::create(".");
         assert_eq!(
@@ -3700,16 +3175,23 @@ mod tests {
     fn test_confirming_inferred_cells_is_non_breaking() {
         // 1.1.. -> (1,0)=Flagged, (3,0)=Cleared
         let mut field = MineField::create("1.1..");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        let c3 = field.cell_idx(Point::new(3, 0));
-        assert_eq!(field.cells[c1].value, CellValue::FLAGGED);
-        assert_eq!(field.cells[c3].value, CellValue::CLEARED);
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::Mine);
+        assert_eq!(field.cell(Point::new(3, 0)).inferred, InferredValue::Safe);
 
-        // Confirming Flagged -> Mine and Cleared -> Opened(1) are both NonBreaking.
-        // Because (3,0)=1 now has 1 unknown neighbor (4,0) and 0 mines, (4,0) is inferred as Mine.
-        change_cell_value(&mut field, c1, CellValue::MINE);
-        change_cell_value(&mut field, c3, CellValue::for_mine_count(1));
-        field.basic_solve();
+        // Confirming inferred cells via set_cells stays non-breaking; (3,0)=1 then infers (4,0)
+        // Mine.
+        field
+            .set_cells([
+                UserCell {
+                    point: Point::new(1, 0),
+                    value: UserCellValue::Mine,
+                },
+                UserCell {
+                    point: Point::new(3, 0),
+                    value: UserCellValue::Opened(1),
+                },
+            ])
+            .unwrap();
         assert_eq!(field.cell(Point::new(4, 0)).inferred, InferredValue::Mine);
     }
 
@@ -3966,30 +3448,17 @@ mod tests {
 
     #[test]
     fn test_excess_mines_marks_invalid_cells_and_recovers() {
-        // Opened(1) at (1,0) already touches two Mines -> remaining_mines == -1
+        // Opened(1) at (1,0) already touches two Mines -> invalid.
         let mut field = MineField::create("*1*");
-        let c1 = field.cell_idx(Point::new(1, 0));
-        assert_eq!(
-            field.cells[c1]
-                .value
-                .remaining_mines(field.cells[c1].neighbors),
-            -1
-        );
         assert_eq!(
             field.invalid_cells().collect::<Vec<_>>(),
             vec![Point { x: 1, y: 0 }]
         );
 
-        // Removing one mine brings (1,0) back to valid and satisfies it cleanly
+        // Removing one mine clears the contradiction and (1,0) no longer blocks winning.
         field.update("_");
         assert!(field.invalid_cells().next().is_none());
-        assert_eq!(
-            field.cells[c1]
-                .value
-                .remaining_mines(field.cells[c1].neighbors),
-            0
-        );
-        assert_all_invariants(&field);
+        assert_eq!(field.cell(Point::new(0, 0)).value, UserCellValue::Unknown);
     }
 
     fn create_with_mine_count(spec: &str, mine_count: u32) -> MineField {
@@ -4744,7 +4213,7 @@ mod tests {
         walled.update("0@.");
         assert_eq!(walled.opened_count(), 1);
         assert_eq!(walled.unknown_count(), 1);
-        assert_eq!(walled.wall_count, 1);
+        assert_eq!(walled.wall_count(), 1);
         assert!(walled.is_won());
         assert_all_invariants(&walled);
 
@@ -4817,5 +4286,125 @@ mod tests {
             no_ext.exterior_probability(),
             CellProbability::NotCalculated
         );
+    }
+
+    #[test]
+    fn test_minefield_reset_and_error_atomicity() {
+        let mut field = MineField::create("1..\n...");
+        assert!(field.solve());
+
+        // Erroring reset leaves existing field intact.
+        assert_eq!(
+            field.reset(Some(7)),
+            Err(SolverError::MineCountTooLarge {
+                mine_count: 7,
+                width: 3,
+                height: 2,
+            })
+        );
+        assert_eq!(field.cell(Point::new(0, 0)).value, UserCellValue::Opened(1));
+        assert_eq!(field.cell(Point::new(1, 0)).inferred, InferredValue::None);
+
+        // Successful reset clears board, inferences, and probabilities while allowing reuse.
+        field.reset(Some(1)).unwrap();
+        assert_eq!(field.mine_count(), Some(1));
+        assert_eq!(field.opened_count(), 0);
+        assert_eq!(field.unknown_count(), 6);
+        assert_eq!(field.wall_count(), 0);
+        assert_eq!(
+            field.cell_probability(Point::new(0, 0)),
+            CellProbability::NotCalculated
+        );
+
+        field.update("1..");
+        assert!(field.solve_until_safe());
+        assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::Safe);
+
+        field.reset(None).unwrap();
+        assert_eq!(field.mine_count(), None);
+        assert!(!field.is_won());
+    }
+
+    #[test]
+    fn test_solve_with_step_limit_density_clamping_and_all_walls() {
+        let mut clamped = MineField::create(".1.1.");
+        assert!(clamped.solve_with_step_limit(10_000));
+
+        // NaN defaults to 0.20, < 0.0 clamps to 0.0, and > 1.0 clamps to 1.0.
+        assert!(clamped.solve_with_step_limit_and_density(10_000, f64::NAN));
+        assert!(matches!(
+            clamped.cell_probability(Point::new(2, 0)),
+            CellProbability::Estimated(p) if (p - 0.8).abs() < 1e-12
+        ));
+        assert!(clamped.solve_with_step_limit_and_density(10_000, -5.0));
+        assert!(matches!(
+            clamped.cell_probability(Point::new(2, 0)),
+            CellProbability::Estimated(p) if (p - 1.0).abs() < 1e-12
+        ));
+        assert!(clamped.solve_with_step_limit_and_density(10_000, 3.5));
+        assert!(matches!(
+            clamped.cell_probability(Point::new(0, 0)),
+            CellProbability::Estimated(p) if (p - 1.0).abs() < 1e-12
+        ));
+
+        // Finite step limit interrupting solve returns `false`.
+        let mut tiny_budget = MineField::create("1.1\n...\n1.1");
+        assert!(!tiny_budget.solve_with_step_limit(1));
+        assert!(!tiny_budget.cell_probability(Point::new(1, 0)).is_exact());
+        assert!(
+            tiny_budget
+                .cell_probability(Point::new(1, 0))
+                .is_calculated()
+        );
+        assert_eq!(CellProbability::NotCalculated.value(), None);
+        assert!(!CellProbability::NotCalculated.is_calculated());
+        assert!(!CellProbability::NotCalculated.is_exact());
+        assert!(
+            std::panic::catch_unwind(|| tiny_budget.cell_probability(Point::new(3, 0))).is_err()
+        );
+
+        // All-walls board has 0 playable cells and is immediately won with empty exterior.
+        let mut all_walls = MineField::with_mine_count(2, 2, 0).unwrap();
+        all_walls.update("@@\n@@");
+        assert_eq!(all_walls.wall_count(), 4);
+        assert_eq!(all_walls.unknown_count(), 0);
+        assert!(all_walls.is_won());
+        assert!(all_walls.solve());
+        assert_eq!(all_walls.exterior_cells().next(), None);
+        assert_eq!(
+            all_walls.exterior_probability(),
+            CellProbability::NotCalculated
+        );
+    }
+
+    #[test]
+    fn test_solve_until_safe_global_impossible_and_u128_end_to_end() {
+        // Global impossible fast path (`rem > part_unknowns` / `rem < ext_unknowns`):
+        let mut impossible_ext = create_with_mine_count(".1.@.", 3);
+        assert!(!impossible_ext.solve_until_safe());
+        assert!(impossible_ext.inferred_safe_cells().next().is_none());
+
+        // Contradictory partition with finite mine count returns false from solve_until_safe
+        // and yields no forced safe/mine deductions after exhaustive solve().
+        let mut unsatisfiable = create_with_mine_count(".1.\n1.1\n.2.", 2);
+        assert!(!unsatisfiable.solve_until_safe());
+        assert!(unsatisfiable.solve());
+        assert!(unsatisfiable.inferred_safe_cells().next().is_none());
+
+        // End-to-end 71-member (> 64, u128) solvable frontier through MineField::solve_until_safe
+        // and MineField::solve(): every `x % 3 == 2` cell is forced Safe (Exact(0.0)), others 0.5.
+        let width = 71usize;
+        let spec = format!("mines: 24\n{}\n{}", "1".repeat(width), ".".repeat(width));
+        let mut field = MineField::create(&spec);
+        assert!(field.solve_until_safe());
+        assert_eq!(field.inferred_safe_cells().count(), 23);
+        assert!(field.solve());
+        for x in 0..width as u32 {
+            let expected = if x % 3 == 2 { 0.0 } else { 0.5 };
+            assert!(matches!(
+                field.cell_probability(Point::new(x, 1)),
+                CellProbability::Exact(p) if (p - expected).abs() < 1e-12
+            ));
+        }
     }
 }

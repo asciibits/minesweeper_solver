@@ -338,4 +338,45 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn test_solution_count_queue_edge_cases_and_display() {
+        let empty = SolutionCountQueue::new(&IndexBox::<UnsolvedIdx, UnsolvedCell<u64>>::filled(
+            UnsolvedCell::default(),
+            0,
+        ));
+        assert_eq!(empty.iter().count(), 0);
+        let mut empty_mut = empty.clone();
+        assert_eq!(empty_mut.pop_min(), None);
+        assert!(empty.to_string().contains("non_empty_buckets: []"));
+
+        // Exercise remaining SOLUTION_COUNTS buckets and same-bucket no-op updates.
+        let remaining_counts = [5u8, 7, 15, 20, 21, 35];
+        let mut cells = IndexBox::filled(UnsolvedCell::<u64>::default(), remaining_counts.len());
+        for (i, &cnt) in remaining_counts.iter().enumerate() {
+            cells[idx(i as u8)] = UnsolvedCell::<u64>::with_solution_count(cnt);
+        }
+        let mut queue = SolutionCountQueue::new(&cells);
+        let disp = format!("{queue}");
+        assert!(disp.contains("id_lookup: ["));
+        assert!(format!("{queue:#}").contains("table: ["));
+
+        queue.update(idx(0), 5);
+        for (i, &cnt) in remaining_counts.iter().enumerate() {
+            assert_eq!(
+                queue.pop_min(),
+                Some(IndexedSolutionCount {
+                    id: idx(i as u8),
+                    solution_count: cnt
+                })
+            );
+        }
+        assert_eq!(queue.pop_min(), None);
+
+        #[cfg(debug_assertions)]
+        for bad in [0u8, 9, 71] {
+            let mut q = queue.clone();
+            assert!(std::panic::catch_unwind(move || q.update(idx(0), bad)).is_err());
+        }
+    }
 }

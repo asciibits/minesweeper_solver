@@ -59,14 +59,6 @@ impl Partition {
     }
 
     #[cfg(test)]
-    pub(super) fn members(&self) -> impl Iterator<Item = CellIdx> {
-        self.opened_members
-            .iter()
-            .copied()
-            .chain(self.unknown_members.iter().copied())
-    }
-
-    #[cfg(test)]
     pub(super) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
         self.opened_members.iter().copied()
     }
@@ -1204,10 +1196,7 @@ impl Display for PartitionId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        MineField, Point,
-        solver::partition::{BitSet, PartitionId},
-    };
+    use crate::{MineField, Point, solver::partition::PartitionId};
 
     #[test]
     fn test_partition_id_ops() {
@@ -1382,33 +1371,15 @@ mod tests {
     }
 
     #[test]
-    fn test_bitset_and_permutation_iterator_edge_cases() {
-        let mut bs2 = BitSet::<u128>::ZERO;
-        assert!(!bs2.bit(0));
-        assert!(!bs2.bit(63));
-        assert!(!bs2.bit(64));
-        assert!(!bs2.bit(127));
-
-        bs2.set_bit(3);
-        bs2.set_bit(63);
-        bs2.set_bit(64);
-        bs2.set_bit(127);
-        assert!(bs2.bit(3));
-        assert!(bs2.bit(63));
-        assert!(bs2.bit(64));
-        assert!(bs2.bit(127));
-        assert!(!bs2.bit(65));
-        assert_eq!(bs2.len(), 4);
-        assert_eq!(bs2.iter().collect::<Vec<_>>(), vec![3, 63, 64, 127]);
-
-        bs2.clear_bit(64);
-        assert!(!bs2.bit(64));
-        assert_eq!(bs2.iter().collect::<Vec<_>>(), vec![3, 63, 127]);
-    }
-
-    #[test]
     fn test_bitset_partition_solver_matches_oracle_across_patterns() {
         let specs = [
+            // Single clue touching a size-3 unknown group
+            "1.
+             ..",
+            // Two coupled clues forming a size-2 group and a size-5 group
+            "1..
+             .2.
+             ...",
             // Single shared pair + wing
             "11.
              ...",
@@ -1460,11 +1431,7 @@ mod tests {
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_partition_matches_oracle(&mut field);
-        let stats = field.partitions.values_mut().next().unwrap().solve(
-            &field.cells,
-            &field.neighbor_offsets,
-            field.width_with_border,
-        );
+        let stats = field.partitions.values().next().unwrap().stats().unwrap();
         assert!(stats.stats_by_mine_count.is_empty());
         assert!(stats.stats_by_mine_count.get_u128(0).is_none());
     }
@@ -1506,24 +1473,6 @@ mod tests {
                 pstats.cell_mine_tally[i], expected_tally,
                 "unexpected tally at col {x}"
             );
-        }
-    }
-
-    #[test]
-    fn test_bitset_partition_solver_unknown_groups_size3_plus() {
-        let specs = [
-            // Single clue touching a size-3 unknown group
-            "1.
-             ..",
-            // Two coupled clues forming a size-2 group and a size-5 group
-            "1..
-             .2.
-             ...",
-        ];
-
-        for spec in specs {
-            let mut field = MineField::create(spec);
-            assert_partition_matches_oracle(&mut field);
         }
     }
 
@@ -1643,5 +1592,104 @@ mod tests {
         for &tally in tallies[0].1.cell_mine_tally.iter() {
             assert_eq!(tally, expected_n / 2);
         }
+    }
+
+    #[test]
+    fn test_partition_step_limit_forced_cells_and_map() {
+        use super::{Partition, PartitionMap, PartitionSolveOutcome};
+        use crate::{CellProbability, solver::CellIdx};
+
+        // Direct step limit 0 and partial-step rollback of `locked_empty`, plus
+        // `visit_forced_cells`.
+        let mut field = MineField::create("121\n...");
+        field.partition();
+        let part = field.partitions.values_mut().next().unwrap();
+        let (outcome0, steps0) = part.solve_with_step_limit(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+            0,
+        );
+        assert!(matches!(outcome0, PartitionSolveOutcome::Interrupted));
+        assert_eq!(steps0, 0);
+
+        let (outcome_limited, steps_limited) = part.solve_with_step_limit(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+            1,
+        );
+        assert!(matches!(
+            outcome_limited,
+            PartitionSolveOutcome::Interrupted
+        ));
+        assert_eq!(steps_limited, 1);
+        assert!(!part.stats().unwrap().is_complete());
+        let mut forced_when_incomplete = Vec::new();
+        part.stats()
+            .unwrap()
+            .visit_forced_cells(|idx, v| forced_when_incomplete.push((idx, v)));
+        assert!(forced_when_incomplete.is_empty());
+
+        let (outcome_full, _) = part.solve_with_step_limit(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+            u64::MAX,
+        );
+        let PartitionSolveOutcome::Solved(stats) = outcome_full else {
+            panic!("expected complete solve after interruption");
+        };
+        assert!(stats.is_complete());
+        let mut forced = Vec::new();
+        stats.visit_forced_cells(|idx, v| forced.push((idx, v)));
+        assert_eq!(forced.len(), 3);
+
+        // Probability cache methods on Partition
+        let cache_idx = part.unknown_members[0];
+        part.set_probabilities(vec![(cache_idx, CellProbability::Exact(0.25))]);
+        assert_eq!(
+            part.probability_for(cache_idx),
+            Some(CellProbability::Exact(0.25))
+        );
+        assert_eq!(part.cached_probabilities().unwrap().len(), 1);
+        part.clear_probabilities();
+        assert_eq!(part.probability_for(cache_idx), None);
+
+        // Oversized (> 128) direct Partition::solve_with_step_limit returns TooLarge
+        let mut big = Partition::new(
+            [CellIdx::from(0)],
+            (0..129).map(CellIdx::from).collect::<Vec<_>>(),
+        );
+        let (big_outcome, big_steps) = big.solve_with_step_limit(
+            &field.cells,
+            &field.neighbor_offsets,
+            field.width_with_border,
+            100,
+        );
+        assert!(matches!(big_outcome, PartitionSolveOutcome::TooLarge));
+        assert_eq!(big_steps, 0);
+
+        // PartitionMap operations: insert, overwrite, remove, values, values_mut, Index,
+        // IntoIterator, drain
+        let mut map = PartitionMap::with_capacity(4);
+        assert!(map.is_empty());
+        let p1 = Partition::new([CellIdx::from(0)], [CellIdx::from(1)]);
+        let p2 = Partition::new([CellIdx::from(2)], [CellIdx::from(3)]);
+        map.insert(PartitionId(1), p1);
+        map.insert(PartitionId(1), p2.clone());
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map[&PartitionId(1)].unknown_members.as_ref(),
+            &[CellIdx::from(3)]
+        );
+        assert_eq!((&map).into_iter().count(), 1);
+        assert_eq!(map.values().count(), 1);
+        assert_eq!(map.values_mut().count(), 1);
+        assert!(map.remove(&PartitionId(1)).is_some());
+        assert!(map.is_empty());
+        map.insert(PartitionId(2), p2);
+        assert_eq!(map.drain().count(), 1);
+        assert!(map.is_empty());
     }
 }

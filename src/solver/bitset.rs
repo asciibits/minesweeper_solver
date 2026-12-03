@@ -672,22 +672,72 @@ mod test {
             BitSet::<u128>::range_mask(0, 128),
             BitSet::from_raw(u128::MAX)
         );
+        assert_eq!(BitSet::<u64>::range_mask(64, 0), BitSet::ZERO);
+        assert_eq!(BitSet::<u128>::range_mask(128, 0), BitSet::ZERO);
+        assert_eq!(
+            BitSet::<u128>::range_mask(64, 64),
+            BitSet::from_raw(u128::MAX << 64)
+        );
 
-        assert_eq!(BitSet::<u64, ItemIdx>::range_mask(i1, 0), BitSet::ZERO);
+        let mut filled = IndexBox::<ItemIdx, u8>::filled(7, 3);
+        assert_eq!(filled.len(), 3);
+        assert_eq!(filled.iter().copied().collect::<Vec<_>>(), vec![7, 7, 7]);
+        for (idx, val) in filled.enumerate_idx_mut() {
+            *val = idx.0;
+        }
+        assert_eq!(filled.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+        for val in filled.iter_mut() {
+            *val += 10;
+        }
+        let from_vec = IndexBox::<ItemIdx, u8>::from(vec![10, 11, 12]);
+        assert_eq!(filled, from_vec);
+        assert_eq!(i0.offset(2), i2);
+
+        let def_arr = IndexArray::<ItemIdx, u8, 3>::default();
+        assert_eq!(def_arr.as_array(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn test_bitset_operators_and_small_words() {
+        let a = BitSet::<u8>::from_raw(0b1010_0101);
+        let b = BitSet::<u8>::from_raw(0b0011_1100);
+        assert!(!a.is_empty());
+        assert!(BitSet::<u8>::ZERO.is_empty());
+        assert_eq!(a & b, BitSet::from_raw(0b0010_0100));
+        assert_eq!(a | b, BitSet::from_raw(0b1011_1101));
+        assert_eq!(a ^ b, BitSet::from_raw(0b1001_1001));
+        assert_eq!(!a, BitSet::from_raw(0b0101_1010));
         assert_eq!(
-            BitSet::<u64, ItemIdx>::range_mask(ItemIdx(3), 4)
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![ItemIdx(3), ItemIdx(4), ItemIdx(5), ItemIdx(6)]
-        );
-        assert_eq!(BitSet::<u64>::range_mask(0, 64), BitSet::from_raw(u64::MAX));
-        assert_eq!(
-            BitSet::<u128>::range_mask(62, 4).iter().collect::<Vec<_>>(),
-            vec![62, 63, 64, 65]
+            BitSet::<u8>::from_raw(1) + BitSet::<u8>::from_raw(2),
+            BitSet::from_raw(3)
         );
         assert_eq!(
-            BitSet::<u128>::range_mask(0, 128),
-            BitSet::from_raw(u128::MAX)
+            BitSet::<u8>::from_raw(5) - BitSet::<u8>::from_raw(2),
+            BitSet::from_raw(3)
         );
+
+        let mut x = a;
+        x &= b;
+        assert_eq!(x, a & b);
+        x |= b;
+        assert_eq!(x, (a & b) | b);
+        x ^= BitSet::from_raw(0b0000_1111);
+        assert_eq!(x, ((a & b) | b) ^ BitSet::from_raw(0b0000_1111));
+        x += BitSet::from_raw(1);
+        x -= BitSet::from_raw(1);
+        assert_eq!(x, ((a & b) | b) ^ BitSet::from_raw(0b0000_1111));
+
+        let mut s16 = BitSet::<u16>::ZERO;
+        s16.set_bit(15);
+        assert_eq!(s16.min_bit(), Some(15));
+        let mut s32 = BitSet::<u32>::ZERO;
+        s32.set_bit(31);
+        assert_eq!(s32.min_bit(), Some(31));
+
+        #[cfg(debug_assertions)]
+        {
+            assert!(std::panic::catch_unwind(|| BitSet::<u64>::range_mask(64, 1)).is_err());
+            assert!(std::panic::catch_unwind(|| BitSet::<u128>::range_mask(128, 1)).is_err());
+        }
     }
 }

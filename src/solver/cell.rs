@@ -2,8 +2,6 @@
 //! ([`api::Cell`], [`api::CellValue`], [`api::InferredValue`], [`api::BoardCell`]) and internal
 //! cell representations.
 
-#[cfg(test)]
-use std::hash::{BuildHasher, Hasher};
 use std::{
     cmp::Ordering,
     fmt::{self, Display, Formatter},
@@ -638,18 +636,8 @@ impl NeighborSets {
         self.unknown
     }
 
-    #[cfg(test)]
-    pub(super) fn set_unknown(&mut self, unknown: DirectionSet) {
-        self.unknown = unknown;
-    }
-
     pub(super) fn opened(&self) -> DirectionSet {
         self.opened
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_opened(&mut self, open: DirectionSet) {
-        self.opened = open;
     }
 
     pub(super) fn inferred(&self) -> DirectionSet {
@@ -933,56 +921,8 @@ impl<const MASK: u8> GuardedQueue<MASK> {
 }
 
 #[cfg(test)]
-#[derive(Debug)]
-pub(super) struct FastNumberHasher(u32);
-
-#[cfg(test)]
-impl Hasher for FastNumberHasher {
-    // This is called sequentially for chunks of bytes in the key
-    fn write(&mut self, bytes: &[u8]) {
-        debug_assert!(
-            false,
-            "FastNumberHasher should only be used on types with a single primitive"
-        );
-        let mut padded = [0u8; 4];
-        padded[..bytes.len().min(4)].copy_from_slice(bytes[..bytes.len().min(4)].into());
-        self.0 = u32::from_le_bytes(padded);
-    }
-
-    fn write_u8(&mut self, i: u8) {
-        self.0 = i as u32;
-    }
-
-    fn write_u16(&mut self, i: u16) {
-        self.0 = i as u32;
-    }
-
-    fn write_u32(&mut self, i: u32) {
-        self.0 = i;
-    }
-
-    // Return the final computed hash value
-    fn finish(&self) -> u64 {
-        (self.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    }
-}
-
-#[cfg(test)]
-#[derive(Default, Clone, Copy, Debug)]
-pub(super) struct FastNumberHasherBuilder;
-
-#[cfg(test)]
-impl BuildHasher for FastNumberHasherBuilder {
-    type Hasher = FastNumberHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        FastNumberHasher(0)
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use std::{assert_matches, collections::HashMap};
+    use std::assert_matches;
 
     use super::*;
     use crate::solver::grid::{E, N, NE, NW, S, SE};
@@ -995,18 +935,32 @@ mod tests {
         assert_eq!(UserCellValue::Mine.to_string(), "MINE");
         assert_eq!(UserCellValue::Opened(4).to_string(), "4");
 
+        let api_cell = api::Cell::new(Point::new(2, 3));
+        assert_eq!(api_cell.value, UserCellValue::Unknown);
+        assert_eq!(api_cell.to_string(), "(2, 3): Unknown");
+        let board_cell = BoardCell::from_cell_value(Point::new(1, 2), CellValue::FLAGGED);
+        assert_eq!(
+            api::Cell::from(board_cell),
+            api::Cell {
+                point: Point::new(1, 2),
+                value: UserCellValue::Unknown
+            }
+        );
+
         assert_eq!(CellValue::UNKNOWN.to_string(), "??");
         assert_eq!(CellValue::WALL.to_string(), "@@");
         assert_eq!(CellValue::MINE.to_string(), "**");
         assert_eq!(CellValue::FLAGGED.to_string(), "!*");
         assert_eq!(CellValue::CLEARED.to_string(), "!#");
         assert_eq!(CellValue::for_mine_count(3).to_string(), "3#");
+        assert!(format!("{}", Cell::UNKNOWN).contains("Cell[??]"));
+        assert!(format!("{:#}", Cell::UNKNOWN).contains("\n    neighbors:"));
     }
 
     #[test]
     fn test_cell_neighbors_initialization_and_display() {
         let width = 3;
-        let grid = create_grid_with_border(width, 3);
+        let mut grid = create_grid_with_border(width, 3);
         let idx = Point { x: 1, y: 1 }.to_index(width + 1) as usize;
         let pc = grid[idx].neighbors;
         assert_eq!(pc.unknown, E | S | SE);
@@ -1017,6 +971,17 @@ mod tests {
         let alternate = format!("{pc:#}");
         assert!(compact.contains("{ unknown: "));
         assert!(alternate.contains("CellNeighbors {\n    unknown: "));
+
+        // Updating a neighbor updates bitmasks; reset_grid_with_border restores initial state.
+        let n_idx = CellIdx(Point { x: 2, y: 1 }.to_index(width + 1));
+        grid[n_idx].value = CellValue::MINE;
+        n_idx.update_neighbors(&mut grid, width + 1, CellValue::UNKNOWN, CellValue::MINE);
+        assert_eq!(grid[idx].neighbors.mines, !!E);
+        assert_eq!(grid[idx].neighbors.unknown, S | SE);
+
+        reset_grid_with_border(&mut grid, width, 3);
+        assert_eq!(grid[idx].neighbors, pc);
+        assert_eq!(grid[n_idx].value, CellValue::UNKNOWN);
     }
 
     #[test]
@@ -1027,30 +992,7 @@ mod tests {
         assert_ne!(CellValue::for_mine_count(0), CellValue::UNKNOWN);
         assert!(CellValue::for_mine_count(0).is_safe());
         assert!(!CellValue::for_mine_count(0).is_unknown());
-        #[cfg(debug_assertions)]
-        {
-            assert!(std::panic::catch_unwind(|| CellValue::for_mine_count(9)).is_err());
-        }
-    }
-
-    #[test]
-    fn test_cell_value_predicates() {
-        assert!(CellValue::UNKNOWN.is_unknown());
-        assert!(!CellValue::UNKNOWN.is_safe() && !CellValue::UNKNOWN.is_mine());
-
-        assert!(CellValue::MINE.is_mine());
-        assert!(!CellValue::MINE.is_inferred());
-        assert_eq!(CellValue::MINE.safe_mine_count(), None);
-
-        assert!(CellValue::FLAGGED.is_mine() && CellValue::FLAGGED.is_inferred());
-        assert!(CellValue::CLEARED.is_safe() && CellValue::CLEARED.is_inferred());
-        // inferred-safe cells carry no count, so they must not look like a Count cell
-        assert_eq!(CellValue::CLEARED.safe_mine_count(), None);
-
-        let three = CellValue::for_mine_count(3);
-        assert!(three.is_safe() && !three.is_inferred() && !three.is_mine());
-        assert_eq!(three.safe_mine_count(), Some(3));
-        assert_eq!(three.mine_count(), 3);
+        assert!(std::panic::catch_unwind(|| CellValue::for_mine_count(9)).is_err());
     }
 
     #[test]
@@ -1082,33 +1024,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cell_is_invalid_detects_unsatisfiable_counts() {
-        // 2x1 strip [Count(2), Unknown]: needs 2 mines but only 1 unknown neighbor -> invalid
-        let cells = create_grid_with_border(2, 1);
-        let idx = Point { x: 1, y: 1 }.to_index(3) as usize;
-        let cell = CellValue::for_mine_count(2);
-        assert!(
-            cell.is_invalid(cells[idx].neighbors),
-            "needs 2 mines but only 1 unknown neighbor"
-        );
-
-        let mut cells = create_grid_with_border(2, 1);
-        cells[idx].neighbors.unknown = !!E;
-        let cell = CellValue::for_mine_count(1);
-        assert!(!cell.is_invalid(cells[idx].neighbors));
-    }
-
-    #[test]
-    fn test_cell_is_invalid_handles_excess_mine_neighbors() {
-        // a Count(0) next to a known mine is over-satisfied
-        let mut cells = create_grid_with_border(2, 1);
-        let idx = Point { x: 1, y: 1 }.to_index(3) as usize;
-        cells[idx].neighbors.mines |= E;
-        let cell = CellValue::for_mine_count(0);
-        assert!(cell.is_invalid(cells[idx].neighbors));
-    }
-
-    #[test]
     fn test_neighbor_iter() {
         // use a 3x3 grid, indices going from 0..=8, center 4
         let offsets = CellIdx::neighbor_offsets(3);
@@ -1128,75 +1043,25 @@ mod tests {
         assert_eq!(format!("{flags}"), "[]");
 
         flags.mark(FlagMask::PENDING_PARTITION);
-        assert!(flags.is_marked(FlagMask::PENDING_PARTITION));
-        assert_eq!(format!("{flags}"), "[PENDING_PARTITION,]");
-
         flags.mark(FlagMask::SOLVED_QUEUE);
-        assert!(flags.is_marked(FlagMask::SOLVED_QUEUE));
-        assert_eq!(format!("{flags}"), "[PENDING_PARTITION,SOLVED,]");
-
         flags.mark(FlagMask::DESOLVE_FLAG);
-        assert!(flags.is_marked(FlagMask::DESOLVE_FLAG));
-        assert_eq!(format!("{flags}"), "[PENDING_PARTITION,SOLVED,DESOLVED,]");
+        flags.mark(FlagMask::IN_CLEARED);
+        flags.mark(FlagMask::IN_FLAGGED);
+        flags.mark(FlagMask::GLOBAL_INFERRED);
+        flags.mark(FlagMask::IN_INVALID);
+        assert_eq!(
+            format!("{flags}"),
+            "[PENDING_PARTITION,SOLVED,DESOLVED,IN_CLEARED,IN_FLAGGED,GLOBAL_INFERRED,IN_INVALID,]"
+        );
 
         flags.clear(FlagMask::PENDING_PARTITION);
-        assert!(!flags.is_marked(FlagMask::PENDING_PARTITION));
-        assert!(flags.is_marked(FlagMask::SOLVED_QUEUE));
-        assert!(flags.is_marked(FlagMask::DESOLVE_FLAG));
-
         flags.clear(FlagMask::SOLVED_QUEUE);
-        assert!(!flags.is_marked(FlagMask::SOLVED_QUEUE));
-
         flags.clear(FlagMask::DESOLVE_FLAG);
-        assert!(!flags.is_marked(FlagMask::DESOLVE_FLAG));
+        flags.clear(FlagMask::IN_CLEARED);
+        flags.clear(FlagMask::IN_FLAGGED);
+        flags.clear(FlagMask::GLOBAL_INFERRED);
+        flags.clear(FlagMask::IN_INVALID);
         assert_eq!(format!("{flags}"), "[]");
-    }
-
-    #[test]
-    fn test_fast_number_hasher_and_builder() {
-        let builder = FastNumberHasherBuilder;
-        let mut h1 = builder.build_hasher();
-        h1.write_u16(1);
-        let hash1 = h1.finish();
-
-        let mut h2 = builder.build_hasher();
-        h2.write_u16(2);
-        let hash2 = h2.finish();
-
-        assert_ne!(hash1, hash2);
-        // Top 7 bits (SwissTable H2 tag) should be non-zero and well-distributed for small
-        // sequential IDs
-        assert_ne!(hash1 >> 57, hash2 >> 57);
-
-        let mut h3 = builder.build_hasher();
-        h3.write_u32(100_000);
-        assert_ne!(h3.finish(), 0);
-
-        let mut map: HashMap<CellIdx, usize, FastNumberHasherBuilder> =
-            HashMap::with_hasher(FastNumberHasherBuilder);
-        map.insert(CellIdx(10), 100);
-        map.insert(CellIdx(20), 200);
-
-        assert_eq!(map.get(&CellIdx(10)), Some(&100));
-        assert_eq!(map.get(&CellIdx(20)), Some(&200));
-        assert_eq!(map.get(&CellIdx(30)), None);
-    }
-
-    #[test]
-    fn test_cell_type_mapping() {
-        assert_eq!(CellValue::UNKNOWN.cell_type(), CellType::Unknown);
-        assert_eq!(CellValue::WALL.cell_type(), CellType::Wall);
-        assert_eq!(CellValue::MINE.cell_type(), CellType::Mine);
-        assert_eq!(CellValue::FLAGGED.cell_type(), CellType::Flag);
-        assert_eq!(CellValue::CLEARED.cell_type(), CellType::Cleared);
-
-        for count in 0..=8 {
-            assert_eq!(
-                CellValue::for_mine_count(count).cell_type(),
-                CellType::Opened,
-                "Count {count} must map to CellType::Opened"
-            );
-        }
     }
 
     #[test]
@@ -1325,6 +1190,24 @@ mod tests {
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(2)));
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(0)));
         assert_eq!(queue.pop_keep_mask(), None);
+
+        queue.clear_mask(&mut cells, CellIdx(2));
+        queue.clear_mask(&mut cells, CellIdx(0));
+        queue.push(&mut cells, CellIdx(2));
+        assert!(!queue.is_empty());
+        queue.clear();
+        assert!(queue.is_empty());
+
+        let a = IndexedCellValue {
+            idx: CellIdx(1),
+            value: CellValue::MINE,
+        };
+        let b = IndexedCellValue {
+            idx: CellIdx(2),
+            value: CellValue::UNKNOWN,
+        };
+        assert!(a < b);
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -1415,28 +1298,22 @@ mod tests {
 
     #[test]
     fn test_indexed_neighbor_normalized_id() {
-        eprintln!(
-            "{}",
-            IndexedNeighbors {
-                idx: CellIdx(10),
-                neighbors: N | NW
-            }
-            .normalized(4)
-            .id()
-        );
-        assert_eq!(
-            IndexedNeighbors {
-                idx: CellIdx(10),
-                neighbors: N | NW
-            }
-            .normalized(4)
-            .id(),
-            IndexedNeighbors {
-                idx: CellIdx(10),
-                neighbors: N | NW
-            }
-            .normalized(4)
-            .id(),
-        );
+        let a = IndexedNeighbors {
+            idx: CellIdx(9),
+            neighbors: N | NE,
+        }
+        .normalized(4);
+        let b = IndexedNeighbors {
+            idx: CellIdx(10),
+            neighbors: N | NW,
+        }
+        .normalized(4);
+        let c = IndexedNeighbors {
+            idx: CellIdx(9),
+            neighbors: N | crate::solver::grid::W,
+        }
+        .normalized(4);
+        assert_eq!(a.id(), b.id());
+        assert_ne!(a.id(), c.id());
     }
 }

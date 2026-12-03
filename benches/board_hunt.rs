@@ -11,7 +11,6 @@ const EXPERT_HEIGHT: u32 = 16;
 const EXPERT_MINES: u32 = 99;
 const EXPERT_START: Point = Point::new(15, 8);
 const HUNT_SEED: u64 = 0;
-const TARGET_NO_GUESS_BOARDS: usize = 20;
 
 fn hunt_no_guess_boards(seed: u64, target_boards: usize, config: &HuntConfig) -> (usize, u64) {
     let mut hunter = BoardHunter::new();
@@ -31,19 +30,14 @@ fn hunt_no_guess_boards(seed: u64, target_boards: usize, config: &HuntConfig) ->
 }
 
 #[bench]
-fn bench_hunt_no_guess_expert_20_boards(b: &mut Bencher) {
+fn bench_hunt_no_guess_expert_25_boards(b: &mut Bencher) {
     let config = HuntConfig::no_guess(EXPERT_WIDTH, EXPERT_HEIGHT, EXPERT_MINES, EXPERT_START);
-    let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, TARGET_NO_GUESS_BOARDS, &config);
+    let board_count = 25;
+    let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, board_count, &config);
     let rate = 100.0 * found as f64 / attempts as f64;
     eprintln!(
         "[hunt no-guess expert {EXPERT_WIDTH}x{EXPERT_HEIGHT}/{EXPERT_MINES}] found {found}/{attempts} boards ({rate:.1}%)"
     );
 
-    b.iter(|| {
-        black_box(hunt_no_guess_boards(
-            HUNT_SEED,
-            TARGET_NO_GUESS_BOARDS,
-            &config,
-        ))
-    });
+    b.iter(|| black_box(hunt_no_guess_boards(HUNT_SEED, board_count, &config)));
 }
