@@ -5,18 +5,16 @@
 //! - [`MineField`] represents the current visible state of an in-progress Minesweeper game and
 //!   deduces safe cells, mines, and exact/estimated probabilities.
 //! - [`Game`] pairs a [`Board`] with a [`MineField`] for progressive reveals and replay.
-//! - [`BoardHunter`] searches random boards for layouts satisfying [`HuntConfig`] criteria.
+//! - [`BoardHunter`] searches random boards for layouts satisfying [`HuntCriteria`].
 //!
 //! # Quick Start
 //!
 //! ```
-//! use minesweeper_solver::{BoardHunter, HuntConfig, Point, SolveLevel};
+//! use minesweeper_solver::{BoardHunter, Point, SolveLevel};
 //!
 //! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
-//! let mut hunter = BoardHunter::new();
-//! let hunted = hunter
-//!     .hunt_with_seed(&HuntConfig::no_guess(9, 9, 10, Point::new(4, 4)), 42)
-//!     .unwrap();
+//! let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+//! let hunted = hunter.hunt_with_seed(Point::new(4, 4), 42).unwrap();
 //!
 //! // Replay it on a fresh MineField until won:
 //! let start = hunted.start();
@@ -57,7 +55,7 @@
 mod solver;
 
 pub use solver::{
-    Board, BoardHunter, CellProbability, FrontierCell, HuntConfig, HuntCriteria, HuntedBoard,
+    Board, BoardHunter, CellProbability, FrontierCell, HuntCriteria, HuntOutcome, HuntedBoard,
     MineField, SolveOptions, SolveOutcome, SolverError,
     cell::api::{BoardCell, Cell, CellValue, InferenceStats, InferredValue, SolveLevel},
     game::Game,

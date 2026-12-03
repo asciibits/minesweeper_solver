@@ -249,9 +249,9 @@ impl PartitionStatsByMineCount {
     ///
     /// Postconditions:
     /// - Invokes `visit(idx, prob, is_exact)` once per still-`UNKNOWN` cell in
-    ///   `self.unknown_members` with `prob` clamped to `0.0..=1.0` (skipped when no unknown
-    ///   members remain or `tally_buckets` is empty); `is_exact` is `true` only when
-    ///   `self.is_complete() && exact_if_single_count` and exactly one mine-count bucket exists.
+    ///   `self.unknown_members` with `prob` clamped to `0.0..=1.0` (skipped when no unknown members
+    ///   remain or `tally_buckets` is empty); `is_exact` is `true` only when `self.is_complete() &&
+    ///   exact_if_single_count` and exactly one mine-count bucket exists.
     pub(super) fn visit_density_weighted_probabilities(
         &self,
         cells: &[Cell],

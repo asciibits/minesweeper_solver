@@ -42,7 +42,7 @@ mod probability;
 mod utils;
 
 pub use board::Board;
-pub use hunt::{BoardHunter, HuntConfig, HuntCriteria, HuntedBoard};
+pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
 pub use probability::{CellProbability, FrontierCell};
 
 /// Represents the current visible state of an in-progress Minesweeper game, along with deduced
@@ -54,11 +54,12 @@ pub use probability::{CellProbability, FrontierCell};
 /// indexes the new board state without running solver deductions automatically. Invoke a solver
 /// explicitly depending on your goal:
 ///
-/// - **When probabilities are not needed:** Call [`MineField::solve_until_safe`] (with a target
-///   [`SolveLevel`] budget such as [`SolveLevel::Complete`]), or call [`MineField::solve`] with a
-///   specific [`SolveLevel`] (like [`SolveLevel::Basic`]). These skip calculating probability
-///   distributions and populate [`MineField::inferred_safe_cells`] and
-///   [`MineField::inferred_mine_cells`].
+/// - **When probabilities are not needed:** Call [`MineField::solve_until_safe`] (specifying a
+///   maximum [`SolveLevel`] reasoning depth such as [`SolveLevel::Complete`]), or call
+///   [`MineField::solve`] with a target [`SolveLevel`] (such as [`SolveLevel::Basic`]); use their
+///   `_with_timeout` or `_with_options` variants when bounding wall-clock time or algorithmic work.
+///   These skip calculating probability distributions and populate
+///   [`MineField::inferred_safe_cells`] and [`MineField::inferred_mine_cells`].
 /// - **When probabilities are needed (e.g., to pick the safest guess):** Call
 ///   [`MineField::calculate_probabilities`] (or [`MineField::calculate_probabilities_with_timeout`]
 ///   / [`MineField::calculate_probabilities_with_options`] to bound latency or algorithmic work),
@@ -853,11 +854,11 @@ impl MineField {
     /// Returns an iterator over all currently `Unknown` frontier cells (cells adjacent to at least
     /// one opened clue).
     ///
-    /// When probabilities have been calculated via [`MineField::calculate_probabilities`] (or one of
-    /// its `_with_timeout` / `_with_options` variants), entries are yielded in ascending mine
-    /// probability order (safest first, with ties broken deterministically by grid position). Before
-    /// calculating probabilities or after a board update, entries are yielded in row-major order
-    /// carrying [`CellProbability::NotCalculated`].
+    /// When probabilities have been calculated via [`MineField::calculate_probabilities`] (or one
+    /// of its `_with_timeout` / `_with_options` variants), entries are yielded in ascending mine
+    /// probability order (safest first, with ties broken deterministically by grid position).
+    /// Before calculating probabilities or after a board update, entries are yielded in row-major
+    /// order carrying [`CellProbability::NotCalculated`].
     pub fn frontier_cells(&self) -> impl Iterator<Item = FrontierCell> + use<'_> {
         if let Some(prob_cache) = &self.probabilities {
             FrontierIter::Cached(prob_cache.frontier.iter())
@@ -910,8 +911,8 @@ impl MineField {
     /// (accessible via [`MineField::inferred_safe_cells`]), without calculating marginal
     /// probabilities.
     ///
-    /// Always drains [`SolveLevel::Basic`] first, returning `true` immediately when any safe cell is
-    /// already known or deduced. Higher levels stop early once a safe deduction is found (and
+    /// Always drains [`SolveLevel::Basic`] first, returning `true` immediately when any safe cell
+    /// is already known or deduced. Higher levels stop early once a safe deduction is found (and
     /// re-run `Basic` if an intermediate level makes progress).
     ///
     /// # Examples
@@ -934,9 +935,16 @@ impl MineField {
     /// Like [`MineField::solve_until_safe`], bounding total solver execution to `timeout`.
     ///
     /// Returns `true` if at least one safe cell is known or deduced before `timeout` expires.
-    pub fn solve_until_safe_with_timeout(&mut self, max_level: SolveLevel, timeout: Duration) -> bool {
-        self.solve_until_safe_with_options(max_level, SolveOptions::new().with_max_duration(timeout))
-            .has_safe_cell()
+    pub fn solve_until_safe_with_timeout(
+        &mut self,
+        max_level: SolveLevel,
+        timeout: Duration,
+    ) -> bool {
+        self.solve_until_safe_with_options(
+            max_level,
+            SolveOptions::new().with_max_duration(timeout),
+        )
+        .has_safe_cell()
     }
 
     /// Like [`MineField::solve_until_safe`], governed by `options` and returning a [`SolveOutcome`]
@@ -991,17 +999,45 @@ impl MineField {
     /// Runs logical deductions up to `level` governed by `options`, returning a [`SolveOutcome`]
     /// with completion status, interruption flags, and remaining budget for subsequent calls.
     pub fn solve_with_options(&mut self, level: SolveLevel, options: SolveOptions) -> SolveOutcome {
-        let normalized_options = SolveOptions {
-            fallback_density: normalize_fallback_density(options.fallback_density),
-            ..options
-        };
+        let normalized_options = options.normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
         let pass_opts = SolvePassOptions {
             early_exit_on_safe: normalized_options.return_early,
             fallback_density: normalized_options.fallback_density,
             calculate_probabilities: false,
         };
+        let (complete, interrupted, skipped_too_large, has_safe_cell) =
+            self.solve_with_budget(level, pass_opts, &mut budget);
+        budget.into_outcome(
+            normalized_options,
+            complete,
+            interrupted,
+            skipped_too_large,
+            has_safe_cell,
+        )
+    }
 
+    pub(super) fn solve_until_safe_with_budget(
+        &mut self,
+        max_level: SolveLevel,
+        budget: &mut SolveBudget,
+    ) -> (bool, bool) {
+        let pass_opts = SolvePassOptions {
+            early_exit_on_safe: true,
+            fallback_density: DEFAULT_MINE_DENSITY,
+            calculate_probabilities: false,
+        };
+        let (_, interrupted, _, has_safe_cell) =
+            self.solve_with_budget(max_level, pass_opts, budget);
+        (has_safe_cell, interrupted)
+    }
+
+    fn solve_with_budget(
+        &mut self,
+        level: SolveLevel,
+        pass_opts: SolvePassOptions,
+        budget: &mut SolveBudget,
+    ) -> (bool, bool, bool, bool) {
         if pass_opts.early_exit_on_safe && self.inferred_safe_cells().next().is_some() {
             let complete = if level < SolveLevel::Complete {
                 self.solved_queue.is_empty()
@@ -1010,13 +1046,12 @@ impl MineField {
                     .or_else(|| self.cached_probabilities_summary(None))
                     .is_some_and(|s| s.is_complete())
             };
-            return budget.into_outcome(normalized_options, complete, false, false, true);
+            return (complete, false, false, true);
         }
 
-        let prefix = self.solve_logical_prefix(level, pass_opts, &mut budget);
+        let prefix = self.solve_logical_prefix(level, pass_opts, budget);
         if prefix.interrupted {
-            return budget.into_outcome(
-                normalized_options,
+            return (
                 false,
                 true,
                 false,
@@ -1031,11 +1066,10 @@ impl MineField {
                     .or_else(|| self.cached_probabilities_summary(None))
                     .is_some_and(|s| s.is_complete())
             };
-            return budget.into_outcome(normalized_options, complete, false, false, true);
+            return (complete, false, false, true);
         }
         if level < SolveLevel::Complete {
-            return budget.into_outcome(
-                normalized_options,
+            return (
                 true,
                 false,
                 false,
@@ -1046,8 +1080,7 @@ impl MineField {
             .cached_complete_logical_summary()
             .or_else(|| self.cached_probabilities_summary(None))
         {
-            return budget.into_outcome(
-                normalized_options,
+            return (
                 summary.is_complete(),
                 false,
                 summary.skipped_too_large > 0,
@@ -1055,9 +1088,8 @@ impl MineField {
             );
         }
 
-        let outcome = self.run_level(SolveLevel::Complete, pass_opts, &mut budget);
-        budget.into_outcome(
-            normalized_options,
+        let outcome = self.run_level(SolveLevel::Complete, pass_opts, budget);
+        (
             !outcome.exited_early && outcome.summary.is_complete(),
             outcome.summary.interrupted > 0,
             outcome.summary.skipped_too_large > 0,
@@ -1102,17 +1134,14 @@ impl MineField {
     ///
     /// # Entry Preconditions & Exit Postconditions
     /// - Entry: arbitrary valid/invalid [`MineField`] state after user updates.
-    /// - Exit (prefix interrupted by budget): returns [`SolveOutcome`] with
-    ///   `was_interrupted() == true`; un-evaluated `Basic` clues stay intact and cell
-    ///   probabilities remain [`CellProbability::NotCalculated`].
+    /// - Exit (prefix interrupted by budget): returns [`SolveOutcome`] with `was_interrupted() ==
+    ///   true`; un-evaluated `Basic` clues stay intact and cell probabilities remain
+    ///   [`CellProbability::NotCalculated`].
     /// - Exit (prefix complete): [`SolveLevel::Complete`] runs (reusing any cached region tallies)
     ///   and populates [`MineField::cell_probability`] / [`MineField::frontier_cells`] /
-    ///   [`MineField::exterior_probability`] (with `Estimated` fallback if interrupted or oversized,
-    ///   or `NotCalculated` only if the board is globally unsatisfiable).
-    pub fn calculate_probabilities_with_options(
-        &mut self,
-        options: SolveOptions,
-    ) -> SolveOutcome {
+    ///   [`MineField::exterior_probability`] (with `Estimated` fallback if interrupted or
+    ///   oversized, or `NotCalculated` only if the board is globally unsatisfiable).
+    pub fn calculate_probabilities_with_options(&mut self, options: SolveOptions) -> SolveOutcome {
         let normalized_density = normalize_fallback_density(options.fallback_density);
         let normalized_options = SolveOptions {
             fallback_density: normalized_density,
@@ -1159,10 +1188,7 @@ impl MineField {
     }
 
     #[cfg(test)]
-    fn calculate_probabilities_with_work_summary(
-        &mut self,
-        max_work: u64,
-    ) -> SolveOutcome {
+    fn calculate_probabilities_with_work_summary(&mut self, max_work: u64) -> SolveOutcome {
         self.calculate_probabilities_with_options(SolveOptions::new().with_max_work(max_work))
     }
 
@@ -1239,7 +1265,8 @@ impl MineField {
         }
     }
 
-    /// Runs the logical solver passes below [`SolveLevel::Complete`] (up to `max_level.min(Subset)`).
+    /// Runs the logical solver passes below [`SolveLevel::Complete`] (up to
+    /// `max_level.min(Subset)`).
     ///
     /// # Entry Preconditions
     /// - Any pending edits have already been indexed via [`Self::apply_updates`].
@@ -1334,8 +1361,8 @@ impl MineField {
     /// # Exit Postconditions
     /// - `cleared_cells`, `flagged_cells`, and `exterior_cursor` are compacted and up to date.
     /// - When `interrupted == false && (completed_queue == true)`, `solved_queue` is empty.
-    /// - When interrupted or stopped early on a safe cell, remaining clues remain on
-    ///   `solved_queue` for later resumption.
+    /// - When interrupted or stopped early on a safe cell, remaining clues remain on `solved_queue`
+    ///   for later resumption.
     fn solve_basic_pass(
         &mut self,
         budget: &mut SolveBudget,
@@ -1364,8 +1391,8 @@ impl MineField {
         _budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
         // Placeholder: subset-difference logic will inspect unresolved boundary clues here and
-        // return `made_progress = true` whenever a new inference is produced so `solve_logical_prefix`
-        // cascades `Basic` before escalating.
+        // return `made_progress = true` whenever a new inference is produced so
+        // `solve_logical_prefix` cascades `Basic` before escalating.
         SolvePassOutcome::default()
     }
 
@@ -1410,7 +1437,8 @@ impl MineField {
         while let Some(idx) = self.solved_queue.pop_keep_mask() {
             self.solved_queue.clear_mask(&mut self.cells, idx);
         }
-        while let Some(IndexedCell { idx, .. }) = self.pending_partition_queue.pop(&mut self.cells) {
+        while let Some(IndexedCell { idx, .. }) = self.pending_partition_queue.pop(&mut self.cells)
+        {
             let _ = idx;
         }
         self.compact_inferred_lists();
@@ -1531,8 +1559,9 @@ impl MineField {
         }
     }
 
-    /// Solves partition `p` within `budget`, deducting work units from `budget`, applying any forced
-    /// cells at [`SolveLevel::Complete`], and updating `summary` on interruption or size skip.
+    /// Solves partition `p` within `budget`, deducting work units from `budget`, applying any
+    /// forced cells at [`SolveLevel::Complete`], and updating `summary` on interruption or size
+    /// skip.
     ///
     /// # Entry Preconditions
     /// - Every opened member of `p` is unreduced (`0 < remaining_mines < unknown_count`).
@@ -1786,9 +1815,9 @@ impl MineField {
         }
     }
 
-    /// Updates `self.cells[idx].value` to `new_value`, updates `inferred_levels` / `inference_stats`,
-    /// synchronizes neighbor direction bitmasks, and queues affected cells onto `desolved_queue` and
-    /// `solved_queue`. Returns `false` if the cell already held `new_value`.
+    /// Updates `self.cells[idx].value` to `new_value`, updates `inferred_levels` /
+    /// `inference_stats`, synchronizes neighbor direction bitmasks, and queues affected cells onto
+    /// `desolved_queue` and `solved_queue`. Returns `false` if the cell already held `new_value`.
     fn change_cell_value(
         &mut self,
         idx: CellIdx,
@@ -2730,8 +2759,8 @@ impl SolveOptions {
     }
 
     /// Stops logical solving as soon as at least one safe cell is available (ignored by
-    /// [`MineField::calculate_probabilities_with_options`], which populates probabilities across the
-    /// full board).
+    /// [`MineField::calculate_probabilities_with_options`], which populates probabilities across
+    /// the full board).
     #[inline]
     pub const fn with_return_early(mut self, return_early: bool) -> Self {
         self.return_early = return_early;
@@ -2796,6 +2825,14 @@ impl SolveOptions {
     #[inline]
     pub const fn fallback_density(&self) -> f64 {
         self.fallback_density
+    }
+
+    #[inline]
+    pub(super) fn normalize(self) -> Self {
+        Self {
+            fallback_density: normalize_fallback_density(self.fallback_density),
+            ..self
+        }
     }
 }
 
@@ -2889,7 +2926,7 @@ impl SolveBudget {
         }
     }
 
-    fn from_options(options: SolveOptions) -> Self {
+    pub(super) fn from_options(options: SolveOptions) -> Self {
         let max_work = options.max_work;
         let remaining_work = max_work.unwrap_or(u64::MAX);
         let work_exhausted = remaining_work == 0;
@@ -2955,7 +2992,7 @@ impl SolveBudget {
     }
 
     #[inline]
-    fn consume_work(&mut self, work: u64) {
+    pub(super) fn consume_work(&mut self, work: u64) {
         self.consume_work_only(work);
         if self.deadline.is_some() && !self.timed_out {
             let step = work.min(u64::from(u16::MAX)) as u16;
@@ -2975,6 +3012,15 @@ impl SolveBudget {
     #[inline]
     pub(super) fn mark_timed_out(&mut self) {
         self.timed_out = true;
+    }
+
+    pub(super) fn remaining_options_for(&self, options: SolveOptions) -> SolveOptions {
+        SolveOptions {
+            return_early: options.return_early,
+            max_work: self.max_work.map(|_| self.remaining_work),
+            max_duration: self.remaining_duration_opt(),
+            fallback_density: options.fallback_density,
+        }
     }
 
     fn remaining_duration_opt(&self) -> Option<Duration> {
@@ -2998,21 +3044,15 @@ impl SolveBudget {
         skipped_too_large: bool,
         has_safe_cell: bool,
     ) -> SolveOutcome {
-        let remaining_work = self.max_work.map(|_| self.remaining_work);
-        let remaining_duration = self.remaining_duration_opt();
+        let next_options = self.remaining_options_for(options);
         SolveOutcome {
             complete,
             interrupted,
             skipped_too_large,
             has_safe_cell,
-            remaining_work,
-            remaining_duration,
-            options: SolveOptions {
-                return_early: options.return_early,
-                max_work: remaining_work,
-                max_duration: remaining_duration,
-                fallback_density: options.fallback_density,
-            },
+            remaining_work: next_options.max_work,
+            remaining_duration: next_options.max_duration,
+            options: next_options,
         }
     }
 }
@@ -5497,8 +5537,8 @@ mod tests {
         // Finite work limit interrupting solve returns `is_complete() == false` and
         // `was_interrupted() == true`.
         let mut tiny_budget = MineField::create("1.1\n...\n1.1");
-        let tiny_out = tiny_budget
-            .calculate_probabilities_with_options(SolveOptions::new().with_max_work(1));
+        let tiny_out =
+            tiny_budget.calculate_probabilities_with_options(SolveOptions::new().with_max_work(1));
         assert!(!tiny_out.is_complete());
         assert!(tiny_out.was_interrupted());
         assert_eq!(tiny_out.remaining_work(), Some(0));
@@ -5741,8 +5781,8 @@ mod tests {
         // Basic confirmations are still preserved.
         assert_eq!(capped.inference_stats().safe_count(SolveLevel::Basic), 3);
 
-        // Overwriting a Basic-inferred Mine consistently preserves it; overwriting it inconsistently
-        // as Opened decrements its stat.
+        // Overwriting a Basic-inferred Mine consistently preserves it; overwriting it
+        // inconsistently as Opened decrements its stat.
         let mut overwrite = MineField::create("1.");
         assert!(overwrite.solve(SolveLevel::Basic));
         assert_eq!(overwrite.inference_stats().mine_count(SolveLevel::Basic), 1);
@@ -5771,8 +5811,8 @@ mod tests {
 
     #[test]
     fn test_solve_options_work_budget_timeout_and_reuse() {
-        // 1. `Basic` respects `max_work`, stops cleanly between clues without dropping queued
-        //    work, and prevents `Complete` from running until `solved_queue` finishes draining.
+        // 1. `Basic` respects `max_work`, stops cleanly between clues without dropping queued work,
+        //    and prevents `Complete` from running until `solved_queue` finishes draining.
         let mut basic_chain = MineField::create(
             "0...@121
              ....@...",
@@ -5780,8 +5820,8 @@ mod tests {
         // (0,0)=0 infers 3 neighbors -> with max_work = 1, that single clue finishes its 3
         // neighbors (`work` drops to 0), stops before finishing any additional clues or entering
         // `Complete`.
-        let step1 = basic_chain
-            .solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
+        let step1 =
+            basic_chain.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
         // If solved_queue had more work or zero-budget check fired cleanly: check resumption works.
         assert_eq!(step1.remaining_work(), Some(0));
 
@@ -5792,19 +5832,15 @@ mod tests {
         // `max_work(0)` interrupts immediately before popping any `Basic` clue; `Complete` MUST
         // NOT enter `prepare_partition_solve` / `finish_partition_solve`, keeping `solved_queue`
         // intact so a subsequent call finishes cleanly!
-        let halted = blocked.solve_with_options(
-            SolveLevel::Complete,
-            SolveOptions::new().with_max_work(0),
-        );
+        let halted =
+            blocked.solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(0));
         assert!(!halted.is_complete());
         assert!(halted.was_interrupted());
         assert!(!blocked.solved_queue.is_empty());
         assert!(blocked.partitions.is_empty());
 
-        let finished = blocked.solve_with_options(
-            SolveLevel::Complete,
-            SolveOptions::new().with_max_work(100),
-        );
+        let finished = blocked
+            .solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(100));
         assert!(finished.is_complete());
         assert!(!finished.was_interrupted());
         assert!(finished.has_safe_cell());
@@ -5814,10 +5850,10 @@ mod tests {
             InferredValue::Safe(SolveLevel::Complete)
         );
 
-        // 2. Shared budget reuse across multiple calls via `remaining_options()`:
-        //    `121` (6 cells) solves before the larger `.1..` / `11..` partition so `out1` exits
-        //    early leaving the larger partition unsolved; `out2` (`calculate_probabilities`) then
-        //    finishes the remaining partition using the remaining budget!
+        // 2. Shared budget reuse across multiple calls via `remaining_options()`: `121` (6 cells)
+        //    solves before the larger `.1..` / `11..` partition so `out1` exits early leaving the
+        //    larger partition unsolved; `out2` (`calculate_probabilities`) then finishes the
+        //    remaining partition using the remaining budget!
         let mut p1 = MineField::create(
             "121@.1.1.
              ...@.....",
@@ -5859,15 +5895,16 @@ mod tests {
         assert!(timed.solve_until_safe_with_timeout(SolveLevel::Complete, Duration::from_secs(5)));
         assert!(timed.calculate_probabilities_with_timeout(Duration::from_secs(5)));
 
-        // 4. Multi-clue `Basic` interruption between clues preserves remaining clues in `solved_queue`.
+        // 4. Multi-clue `Basic` interruption between clues preserves remaining clues in
+        //    `solved_queue`.
         let mut two_zeros = MineField::create(
             "0.@0.
              ..@..",
         );
         // Each `0` clue infers 3 neighbors (consumes 3 work); with `max_work(3)`, the first `0`
         // finishes leaving remaining_work == 0, so the second `0` waits in `solved_queue`.
-        let partial = two_zeros
-            .solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(3));
+        let partial =
+            two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(3));
         assert!(!partial.is_complete());
         assert!(partial.was_interrupted());
         assert!(partial.has_safe_cell());

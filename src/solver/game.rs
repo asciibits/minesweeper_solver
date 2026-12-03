@@ -335,68 +335,54 @@ impl Game {
         reset_board: impl FnOnce(&mut Board) -> Result<(), SolverError>,
     ) -> Result<(), SolverError> {
         reset_board(&mut self.board)?;
-        let width = self.board.width();
-        let height = self.board.height();
         let mine_count = self.board.mine_count();
-        if self.field.width() == width && self.field.height() == height {
-            self.field.reset(Some(mine_count))?;
-        } else {
-            self.field = MineField::with_mine_count(width, height, mine_count)?;
-        }
+        self.field.reset(Some(mine_count))?;
         Ok(())
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines drawn
-    /// from `next_u64`, reusing internal allocations when dimensions match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines drawn
+    /// from `next_u64`, reusing internal allocations.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
-    /// left unchanged.
+    /// Returns [`SolverError::MineCountTooLarge`] if `mine_count` exceeds board area. If validation
+    /// fails, `self` is left unchanged.
     pub fn reset_random(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        self.reset_board_with(|board| board.reset_random(width, height, mine_count, next_u64))
+        self.reset_board_with(|board| board.reset_random(mine_count, next_u64))
     }
 
     /// Deterministic variant of [`Game::reset_random`] seeded by `seed`.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
-    /// left unchanged.
+    /// Returns the same validation errors as [`Game::reset_random`], leaving `self` unchanged.
     pub fn reset_random_with_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         seed: u64,
     ) -> Result<(), SolverError> {
-        self.reset_board_with(|board| board.reset_random_with_seed(width, height, mine_count, seed))
+        self.reset_board_with(|board| board.reset_random_with_seed(mine_count, seed))
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines and a
-    /// mine-free 3×3 neighborhood around `start`, reusing internal allocations when dimensions
-    /// match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines and a
+    /// mine-free 3×3 neighborhood around `start`, reusing internal allocations.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_zero_region`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns the same validation errors as [`Board::reset_random_with_zero_region`]. If
+    /// validation fails, `self` is left unchanged.
     pub fn reset_random_with_zero_region(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         start: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
         self.reset_board_with(|board| {
-            board.reset_random_with_zero_region(width, height, mine_count, start, next_u64)
+            board.reset_random_with_zero_region(mine_count, start, next_u64)
         })
     }
 
@@ -404,38 +390,34 @@ impl Game {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_zero_region`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns the same validation errors as [`Game::reset_random_with_zero_region`], leaving
+    /// `self` unchanged.
     pub fn reset_random_with_zero_region_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         start: Point,
         seed: u64,
     ) -> Result<(), SolverError> {
         self.reset_board_with(|board| {
-            board.reset_random_with_zero_region_seed(width, height, mine_count, start, seed)
+            board.reset_random_with_zero_region_seed(mine_count, start, seed)
         })
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines while
-    /// keeping `safe_cell` mine-free, reusing internal allocations when dimensions match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines while
+    /// keeping `safe_cell` mine-free, reusing internal allocations.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
+    /// Returns the same validation errors as [`Board::reset_random_with_safe_cell`]. If validation
     /// fails, `self` is left unchanged.
     pub fn reset_random_with_safe_cell(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         safe_cell: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
         self.reset_board_with(|board| {
-            board.reset_random_with_safe_cell(width, height, mine_count, safe_cell, next_u64)
+            board.reset_random_with_safe_cell(mine_count, safe_cell, next_u64)
         })
     }
 
@@ -443,18 +425,16 @@ impl Game {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns the same validation errors as [`Game::reset_random_with_safe_cell`], leaving `self`
+    /// unchanged.
     pub fn reset_random_with_safe_cell_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         safe_cell: Point,
         seed: u64,
     ) -> Result<(), SolverError> {
         self.reset_board_with(|board| {
-            board.reset_random_with_safe_cell_seed(width, height, mine_count, safe_cell, seed)
+            board.reset_random_with_safe_cell_seed(mine_count, safe_cell, seed)
         })
     }
 
@@ -1549,7 +1529,7 @@ mod tests {
         // solve.
         let start = Point { x: 5, y: 4 };
         builder
-            .reset_random_with_zero_region(10, 8, 20, start, || rng.next_u64())
+            .reset_random_with_zero_region(20, start, || rng.next_u64())
             .unwrap();
         assert_eq!(builder.mine_field().opened_count(), 0);
         assert_eq!(builder.mine_field().mine_count(), Some(20));
@@ -1575,16 +1555,16 @@ mod tests {
         expected_cleared.sort_unstable();
         assert_eq!(actual_cleared, expected_cleared);
 
-        builder.reset_random_with_seed(5, 5, 4, 11).unwrap();
-        assert_eq!(builder.mine_field().width(), 5);
+        builder.reset_random_with_seed(4, 11).unwrap();
+        assert_eq!(builder.mine_field().width(), 10);
         assert_eq!(builder.mine_field().mine_count(), Some(4));
         builder
-            .reset_random_with_safe_cell_seed(5, 5, 24, Point::new(2, 2), 17)
+            .reset_random_with_safe_cell_seed(79, Point::new(2, 2), 17)
             .unwrap();
         assert_ne!(builder.cell_value(Point::new(2, 2)), UserCellValue::Mine);
         let (board_part, field_part) = builder.into_parts();
-        assert_eq!(board_part.width(), 5);
-        assert_eq!(field_part.mine_count(), Some(24));
+        assert_eq!(board_part.width(), 10);
+        assert_eq!(field_part.mine_count(), Some(79));
     }
 
     #[test]
@@ -1641,17 +1621,18 @@ mod tests {
         assert_eq!(game.board(), &board);
         game.expose_points([Point::new(1, 0)]);
 
-        let saved_display = game.to_string();
+        let mut game_4x4 = Game::random_with_seed(4, 4, 2, 1).unwrap();
+        let saved_4x4 = game_4x4.to_string();
         assert_eq!(
-            game.reset_random_with_seed(2, 2, 5, 1),
+            game_4x4.reset_random_with_seed(17, 1),
             Err(SolverError::MineCountTooLarge {
-                mine_count: 5,
-                width: 2,
-                height: 2,
+                mine_count: 17,
+                width: 4,
+                height: 4,
             })
         );
         assert_eq!(
-            game.reset_random_with_zero_region_seed(4, 4, 8, Point::new(1, 1), 1),
+            game_4x4.reset_random_with_zero_region_seed(8, Point::new(1, 1), 1),
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 8,
                 available: 7,
@@ -1660,14 +1641,14 @@ mod tests {
             })
         );
         assert_eq!(
-            game.reset_random_with_safe_cell_seed(3, 3, 1, Point::new(3, 0), 1),
+            game_4x4.reset_random_with_safe_cell_seed(1, Point::new(4, 0), 1),
             Err(SolverError::CoordinatesOutOfBounds {
-                p: Point::new(3, 0),
-                width: 3,
-                height: 3,
+                p: Point::new(4, 0),
+                width: 4,
+                height: 4,
             })
         );
-        assert_eq!(game.to_string(), saved_display);
+        assert_eq!(game_4x4.to_string(), saved_4x4);
 
         let (parts_board, parts_field) = game.into_parts();
         assert_eq!(parts_board, board);
