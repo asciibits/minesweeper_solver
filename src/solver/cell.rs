@@ -289,7 +289,10 @@ impl CellValue {
 
     /// Creates the value of a revealed, user-supplied count cell.
     pub(super) fn for_mine_count(mine_count: u8) -> CellValue {
-        debug_assert!(mine_count <= 8);
+        assert!(
+            mine_count <= 8,
+            "invalid opened mine count {mine_count}: expected 0..=8"
+        );
         CellValue(mine_count)
     }
 
@@ -393,7 +396,7 @@ impl From<UserCellValue> for CellValue {
             UserCellValue::Unknown => Self::UNKNOWN,
             UserCellValue::Wall => Self::WALL,
             UserCellValue::Mine => Self::MINE,
-            UserCellValue::Opened(c) => Self(c),
+            UserCellValue::Opened(c) => Self::for_mine_count(c),
         }
     }
 }

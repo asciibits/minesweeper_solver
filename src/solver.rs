@@ -31,7 +31,7 @@ pub(crate) mod board;
 pub(crate) mod cell;
 #[cfg(any(test, feature = "debug"))]
 mod display;
-pub(crate) mod field_builder;
+pub(crate) mod game;
 pub(crate) mod grid;
 mod hunt;
 mod metrics;
@@ -266,7 +266,8 @@ impl MineField {
     /// # Errors
     ///
     /// * Returns [`SolverError::AreaTooSmall`] if `width == 0` or `height == 0`.
-    /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds `MAX_SIZE`.
+    /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
+    ///   supported grid limit.
     pub fn new(width: u32, height: u32) -> Result<MineField, SolverError> {
         Self::new_helper(width, height, None)
     }
@@ -278,7 +279,8 @@ impl MineField {
     /// # Errors
     ///
     /// * Returns [`SolverError::AreaTooSmall`] if `width == 0` or `height == 0`.
-    /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds `MAX_SIZE`.
+    /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
+    ///   supported grid limit.
     /// * Returns [`SolverError::MineCountTooLarge`] if `mine_count > width * height`.
     pub fn with_mine_count(
         width: u32,
@@ -416,13 +418,14 @@ impl MineField {
     /// initial cells (see the [specification format](crate#specification-format)).
     ///
     /// Dimensions are determined by the maximum `x + 1` and `y + 1` coordinates encountered across
-    /// all rows in `field_spec` (including `'.'` and `' '`).
+    /// all grid rows in `field_spec` (including `'.'` and `' '`). If the first non-empty line is
+    /// `mines: <N>`, the field is configured with total mine count `N`.
     ///
     /// # Examples
     ///
     /// ```
     /// # use minesweeper_solver::{MineField, Point, CellValue};
-    /// // Creates a 4x2 MineField with 1 total mine:
+    /// // Creates a 4x2 MineField without a global mine_count constraint:
     /// // - Opened(1) at (1, 0)
     /// // - Mine at (2, 0)
     /// // - Opened(1) at (3, 1)
@@ -433,25 +436,40 @@ impl MineField {
     /// );
     /// assert_eq!(field.width(), 4);
     /// assert_eq!(field.height(), 2);
+    /// assert_eq!(field.mine_count(), None);
     /// assert_eq!(field.cell(Point { x: 1, y: 0 }).value, CellValue::Opened(1));
     /// assert_eq!(field.cell(Point { x: 2, y: 0 }).value, CellValue::Mine);
     /// assert_eq!(field.cell(Point { x: 3, y: 1 }).value, CellValue::Opened(1));
+    ///
+    /// // Specify total board mines with a `mines: <N>` header line:
+    /// let counted = MineField::create(
+    ///     "mines: 2
+    ///      .1..
+    ///      ....",
+    /// );
+    /// assert_eq!(counted.mine_count(), Some(2));
     /// ```
     ///
     /// # Panics
     ///
     /// Panics if:
+    /// - A `mines:` header cannot be parsed as a `u32`.
     /// - `field_spec` contains any character outside `'0'..='8'`, `'*'`, `'x'`, `'#'`, `'_'`,
     ///   `'@'`, `'.'`, `' '`, or `'\n'`.
-    /// * The parsed board dimensions or `mine_count` fail [`MineField::new`] /
-    ///   [`MineField::with_mine_count`] validation (e.g., an empty spec or `mine_count > width *
+    /// - The parsed board dimensions or `mines:` count fail [`MineField::new`] /
+    ///   [`MineField::with_mine_count`] validation (e.g., an empty grid or `mine_count > width *
     ///   height`).
     #[track_caller]
     pub fn create(field_spec: &str) -> MineField {
-        let (width, height, cell_iter) = Self::cells_and_size_from_spec(field_spec);
+        let (mine_count, grid_spec) = Self::split_spec_mine_count(field_spec);
+        Self::create_helper(mine_count, grid_spec)
+    }
 
-        // TODO: implement mine count into the spec
-        let mut field = MineField::new(width, height).unwrap();
+    #[track_caller]
+    fn create_helper(mine_count: Option<u32>, grid_spec: &str) -> MineField {
+        let (width, height, cell_iter) = Self::cells_and_size_from_spec(grid_spec);
+
+        let mut field = MineField::new_helper(width, height, mine_count).unwrap();
         for cell in cell_iter {
             field.pending.push(IndexedCellValue {
                 idx: field.cell_idx(cell.point),
@@ -514,6 +532,7 @@ impl MineField {
     /// # Panics
     ///
     /// Panics if `p.x >= self.width()` or `p.y >= self.height()`.
+    #[track_caller]
     pub fn cell(&self, p: Point) -> BoardCell {
         assert!(p.x < self.width());
         assert!(p.y < self.height());
@@ -552,11 +571,22 @@ impl MineField {
     /// # Panics
     ///
     /// Panics if:
+    /// - `field_spec` starts with a `mines: <N>` header whose count cannot be parsed or does not
+    ///   match `self.mine_count()`.
     /// - `field_spec` contains an invalid character.
     /// - Any non-skipped coordinate in `field_spec` lies outside `field`'s dimensions.
     #[track_caller]
     pub fn update(&mut self, field_spec: &str) {
-        for cell in Self::cells_from_spec(field_spec) {
+        let (header_mines, grid_spec) = Self::split_spec_mine_count(field_spec);
+        if let Some(n) = header_mines {
+            assert_eq!(
+                self.mine_count,
+                Some(n),
+                "Spec mine count ({n}) does not match field mine count ({:?})",
+                self.mine_count
+            );
+        }
+        for cell in Self::cells_from_spec(grid_spec) {
             assert!(
                 cell.point.x < self.width() && cell.point.y < self.height(),
                 "Coordinates ({}, {}) out of bounds for {}x{} field",
@@ -577,8 +607,10 @@ impl MineField {
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::CoordinatesOutOfBounds`] if `cell.point` is outside the board
-    /// dimensions.
+    /// * Returns [`SolverError::CoordinatesOutOfBounds`] if `cell.point` is outside the board
+    ///   dimensions.
+    /// * Returns [`SolverError::InvalidOpenedCount`] if `cell.value` is `CellValue::Opened(n)` with
+    ///   `n > 8`.
     #[track_caller]
     pub fn set_cell(&mut self, cell: crate::Cell) -> Result<(), SolverError> {
         self.set_cells([cell])
@@ -603,18 +635,33 @@ impl MineField {
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::CoordinatesOutOfBounds`] if any cell in `cells` lies outside the
-    /// board.
+    /// * Returns [`SolverError::CoordinatesOutOfBounds`] if any cell in `cells` lies outside the
+    ///   board.
+    /// * Returns [`SolverError::InvalidOpenedCount`] if any cell in `cells` has
+    ///   `CellValue::Opened(n)` with `n > 8`.
+    ///
+    /// If an error is returned, no cells from `cells` are applied.
     pub fn set_cells(
         &mut self,
         cells: impl IntoIterator<Item = crate::Cell>,
     ) -> Result<(), SolverError> {
+        let prev_len = self.pending.len();
         for cell in cells.into_iter() {
             if cell.point.x >= self.width() || cell.point.y >= self.height() {
+                self.pending.truncate(prev_len);
                 return Err(SolverError::CoordinatesOutOfBounds {
                     p: cell.point,
                     width: self.width(),
                     height: self.height(),
+                });
+            }
+            if let UserCellValue::Opened(count) = cell.value
+                && count > 8
+            {
+                self.pending.truncate(prev_len);
+                return Err(SolverError::InvalidOpenedCount {
+                    p: cell.point,
+                    count,
                 });
             }
             self.pending.push(IndexedCellValue {
@@ -1860,9 +1907,64 @@ impl MineField {
         Point { x: x - 1, y: y - 1 }
     }
 
+    /// Strips an optional `mines: <N>` header line from `spec`, returning `(Some(N), rest)` or
+    /// `(None, spec)`.
+    #[track_caller]
+    pub(super) fn split_spec_mine_count(spec: &str) -> (Option<u32>, &str) {
+        let mut offset = 0;
+        for line in spec.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Some(rest) = trimmed.strip_prefix("mines:") {
+                    let count = rest.trim().parse::<u32>().unwrap_or_else(|e| {
+                        panic!("Invalid mines count in spec header {trimmed:?}: {e}")
+                    });
+                    return (Some(count), &spec[offset + line.len()..]);
+                }
+                break;
+            }
+            offset += line.len();
+        }
+        (None, spec)
+    }
+
+    /// Parses `grid_spec` into trimmed non-empty `(Point, char)` pairs.
+    pub(super) fn spec_coords(grid_spec: &str) -> impl Iterator<Item = (Point, char)> + '_ {
+        grid_spec
+            .split('\n')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .flat_map(|(y, l)| {
+                l.chars().enumerate().map(move |(x, ch)| {
+                    (
+                        Point {
+                            x: x as u32,
+                            y: y as u32,
+                        },
+                        ch,
+                    )
+                })
+            })
+    }
+
+    /// Maps a single [`MineField`]/[`Board`] spec character to its [`UserCellValue`] (or `None`
+    /// for skipped `'.'`/`' '`).
+    #[track_caller]
+    pub(super) fn spec_char_to_value(c: char) -> Option<UserCellValue> {
+        match c {
+            '*' => Some(UserCellValue::Mine),
+            n @ '0'..='8' => Some(UserCellValue::Opened(n as u8 - b'0')),
+            '_' | 'x' | '#' => Some(UserCellValue::Unknown),
+            '@' => Some(UserCellValue::Wall),
+            ' ' | '.' => None,
+            _ => panic!("Invalid field character: {c:?}"),
+        }
+    }
+
     /// Parses `field_spec` into an iterator of [`Cell`] updates, omitting skipped (`'.'` and `' '`)
     /// positions.
-    fn cells_from_spec(field_spec: &str) -> impl Iterator<Item = UserCell> {
+    fn cells_from_spec(field_spec: &str) -> impl Iterator<Item = UserCell> + '_ {
         Self::to_cell_iter(Self::spec_to_iter(field_spec))
     }
 
@@ -1893,42 +1995,16 @@ impl MineField {
 
     /// Parses `field_spec` into `(x, y, Option<CellValue>)` tuples for every character position in
     /// the spec.
-    fn spec_to_iter(field_spec: &str) -> impl Iterator<Item = (Point, Option<UserCellValue>)> {
-        fn char_to_value(c: char) -> Option<UserCellValue> {
-            match c {
-                '*' => Some(UserCellValue::Mine),
-                n @ '0'..='8' => Some(UserCellValue::Opened(n as u8 - b'0')),
-                '_' | 'x' | '#' => Some(UserCellValue::Unknown),
-                '@' => Some(UserCellValue::Wall),
-                ' ' | '.' => None,
-                _ => panic!("Invalid field character: {c:?}"),
-            }
-        }
-
-        field_spec
-            .split("\n")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .enumerate()
-            .flat_map(|(y, l)| {
-                l.chars()
-                    .map(char_to_value)
-                    .enumerate()
-                    .map(move |(x, value)| {
-                        (
-                            Point {
-                                x: x as u32,
-                                y: y as u32,
-                            },
-                            value,
-                        )
-                    })
-            })
+    fn spec_to_iter(field_spec: &str) -> impl Iterator<Item = (Point, Option<UserCellValue>)> + '_ {
+        Self::spec_coords(field_spec).map(|(pt, ch)| (pt, Self::spec_char_to_value(ch)))
     }
 }
 
 impl Display for MineField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(mine_count) = self.mine_count {
+            writeln!(f, "mines: {mine_count}")?;
+        }
         for y in 0..self.height() {
             for x in 0..self.width() {
                 let BoardCell {
@@ -2048,6 +2124,8 @@ pub enum SolverError {
     },
     /// A cell coordinate lies outside the board's `width` and `height`.
     CoordinatesOutOfBounds { p: Point, width: u32, height: u32 },
+    /// An opened cell count exceeds the maximum possible 8 neighbors.
+    InvalidOpenedCount { p: Point, count: u8 },
 }
 
 impl fmt::Display for SolverError {
@@ -2081,6 +2159,10 @@ impl fmt::Display for SolverError {
             SolverError::CoordinatesOutOfBounds { p, width, height } => write!(
                 f,
                 "The provided coordinates {p} are outside the mine field ({width} x {height})."
+            ),
+            SolverError::InvalidOpenedCount { p, count } => write!(
+                f,
+                "The opened cell count ({count}) at {p} must be in 0..=8."
             ),
         }
     }
@@ -3698,6 +3780,44 @@ mod tests {
         assert!(matches!(err, SolverError::CoordinatesOutOfBounds { .. }));
         assert_eq!(field.cells.as_ref(), snapshot.cells.as_ref());
         assert_eq!(field.partitions.len(), snapshot.partitions.len());
+        assert!(field.pending.is_empty());
+
+        // Subsequent valid updates must not apply staged cells from the failed batch.
+        field
+            .set_cell(UserCell {
+                point: Point { x: 2, y: 1 },
+                value: UserCellValue::Opened(0),
+            })
+            .unwrap();
+        assert_eq!(
+            field.cell(Point { x: 2, y: 0 }).value,
+            UserCellValue::Unknown
+        );
+
+        let err = field
+            .set_cells([
+                UserCell {
+                    point: Point { x: 2, y: 0 },
+                    value: UserCellValue::Opened(0),
+                },
+                UserCell {
+                    point: Point { x: 1, y: 1 },
+                    value: UserCellValue::Opened(9),
+                },
+            ])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SolverError::InvalidOpenedCount {
+                p: Point { x: 1, y: 1 },
+                count: 9,
+            }
+        );
+        assert_eq!(
+            field.cell(Point { x: 2, y: 0 }).value,
+            UserCellValue::Unknown
+        );
+        assert!(field.pending.is_empty());
     }
 
     #[test]
@@ -3716,6 +3836,30 @@ mod tests {
             1x@*##\n\
             @@..#0\n";
         assert_eq!(field.to_string(), expected);
+    }
+
+    #[test]
+    fn test_minefield_create_and_display_with_mines_header() {
+        let mut field = MineField::create(
+            "mines: 1
+             1..
+             ...",
+        );
+        assert_eq!(field.mine_count(), Some(1));
+        assert!(field.solve_until_safe());
+        let displayed = field.to_string();
+        assert_eq!(displayed, "mines: 1\n1.#\n..#\n");
+        let reparsed = MineField::create(&displayed);
+        assert_eq!(reparsed.mine_count(), Some(1));
+
+        field.update("mines: 1\n10.\n...");
+        assert_eq!(field.cell(Point::new(1, 0)).value, UserCellValue::Opened(0));
+
+        assert!(std::panic::catch_unwind(|| MineField::create("mines: nope\n..")).is_err());
+        assert!(std::panic::catch_unwind(|| MineField::create("mines: 5\n..")).is_err());
+        assert!(std::panic::catch_unwind(|| MineField::create("+.")).is_err());
+        let mut mismatch = field.clone();
+        assert!(std::panic::catch_unwind(move || mismatch.update("mines: 2\n...")).is_err());
     }
 
     #[test]
@@ -3849,16 +3993,7 @@ mod tests {
     }
 
     fn create_with_mine_count(spec: &str, mine_count: u32) -> MineField {
-        let (width, height, cell_iter) = MineField::cells_and_size_from_spec(spec);
-        let mut field = MineField::with_mine_count(width, height, mine_count).unwrap();
-        for cell in cell_iter {
-            field.pending.push(IndexedCellValue {
-                idx: field.cell_idx(cell.point),
-                value: cell.value.into(),
-            });
-        }
-        field.basic_solve();
-        field
+        MineField::create_helper(Some(mine_count), spec)
     }
 
     #[test]

@@ -1,11 +1,17 @@
-//! Test and replay utilities for stepping a [`MineField`] through a ground-truth [`Board`]
-//! or constructing scenarios from compact ASCII specs (see [`crate#specification-format`]).
+//! Playable Minesweeper [`Game`] utilities for stepping a [`MineField`] through a ground-truth
+//! [`Board`] or constructing scenarios from compact ASCII specs (see
+//! [`crate#specification-format`]).
 
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    MineField, Point,
-    solver::{Board, SolverError, cell::UserCell, cell_idx, grid::DirectionSet},
+    InferredValue, MineField, Point,
+    solver::{
+        Board, SolverError,
+        cell::{UserCell, UserCellValue},
+        cell_idx,
+        grid::DirectionSet,
+    },
 };
 
 #[derive(Debug, Clone, Default)]
@@ -37,45 +43,55 @@ impl ExpandScratch {
 /// expansion, and replay testing.
 ///
 /// Unlike [`MineField::create`], which directly sets visible cell states without requiring a full
-/// mine layout, `FieldBuilder` holds a complete [`Board`] while keeping the underlying
-/// [`MineField`] cells [`crate::CellValue::Unknown`] until [`Self::expose_points`] or
-/// [`Self::expand_points`] is called.
+/// mine layout, `Game` holds a complete [`Board`] while keeping playable
+/// [`MineField`] cells [`crate::CellValue::Unknown`] (and pre-populating any [`Board`] interior
+/// walls as [`crate::CellValue::Wall`]) until [`Self::expose_points`] or [`Self::expand_points`]
+/// is called.
 ///
 /// # Examples
 ///
 /// ```
-/// # use minesweeper_solver::{CellValue, FieldBuilder, Point};
-/// // Build a 3x3 board with a single mine at the bottom-right corner (2, 2):
-/// let mut builder = FieldBuilder::from_points(3, 3, [Point::new(2, 2)]).unwrap();
+/// # use minesweeper_solver::{CellValue, Game, Point};
+/// // Start a 3x3 game with a single mine at the bottom-right corner (2, 2):
+/// let mut game = Game::from_points(3, 3, [Point::new(2, 2)]).unwrap();
 ///
 /// // Flood-fill from top-left (0, 0), which has Opened(0), automatically exposing
 /// // the connected zero region and its clue boundary:
-/// builder.expand_points([Point::new(0, 0)]);
+/// game.expand_points([Point::new(0, 0)]);
 ///
-/// let field = builder.into_mine_field();
+/// let field = game.into_mine_field();
 /// assert_eq!(field.cell(Point::new(0, 0)).value, CellValue::Opened(0));
 /// assert_eq!(field.cell(Point::new(1, 1)).value, CellValue::Opened(1));
 /// assert_eq!(field.cell(Point::new(2, 2)).value, CellValue::Unknown);
 /// ```
 #[derive(Debug, Clone)]
-pub struct FieldBuilder {
+pub struct Game {
     board: Board,
     field: MineField,
     expand: ExpandScratch,
 }
 
-impl From<Board> for FieldBuilder {
+impl From<Board> for Game {
     fn from(board: Board) -> Self {
         Self::from_board(board)
     }
 }
 
-impl FieldBuilder {
-    /// Creates a [`FieldBuilder`] wrapping an existing ground-truth [`Board`] with an all-unknown
-    /// [`MineField`].
+impl Game {
+    /// Creates a [`Game`] wrapping an existing ground-truth [`Board`] with playable cells
+    /// initialized to [`crate::CellValue::Unknown`] and any walls pre-populated as
+    /// [`crate::CellValue::Wall`].
     pub fn from_board(board: Board) -> Self {
-        let field =
+        let mut field =
             MineField::with_mine_count(board.width(), board.height(), board.mine_count()).unwrap();
+        if board.wall_count() > 0 {
+            field
+                .set_cells(board.walls().map(|point| UserCell {
+                    point,
+                    value: UserCellValue::Wall,
+                }))
+                .unwrap();
+        }
         Self {
             board,
             field,
@@ -83,7 +99,7 @@ impl FieldBuilder {
         }
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with mines placed at `mines`.
+    /// Creates a [`Game`] of dimensions `width` × `height` with mines placed at `mines`.
     ///
     /// All cells in the underlying [`MineField`] start as [`crate::CellValue::Unknown`].
     ///
@@ -98,40 +114,58 @@ impl FieldBuilder {
         Board::from_points(width, height, mines).map(Self::from_board)
     }
 
-    /// Creates a [`FieldBuilder`] from a single ground-truth `spec` or a two-part spec separated by
-    /// a line of `'='` characters (`<board spec>\n===\n<visible MineField spec>`), matching
-    /// [`Display::fmt`](Self#impl-Display-for-FieldBuilder).
+    /// Creates a [`Game`] of dimensions `width` × `height` with mines placed at `mines`
+    /// and interior walls placed at `walls`. If a coordinate appears in both iterators, `walls`
+    /// takes precedence.
     ///
-    /// See the [specification format](crate#specification-format) for supported characters.
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Board::from_points_with_walls`].
+    pub fn from_points_with_walls(
+        width: u32,
+        height: u32,
+        mines: impl IntoIterator<Item = Point>,
+        walls: impl IntoIterator<Item = Point>,
+    ) -> Result<Self, SolverError> {
+        Board::from_points_with_walls(width, height, mines, walls).map(Self::from_board)
+    }
+
+    /// Creates a [`Game`] from a single ground-truth `spec` or a two-part spec separated by
+    /// a line of `'='` characters (`<board spec>\n===\n<visible MineField spec>`), matching
+    /// [`Display::fmt`](Self#impl-Display-for-Game).
+    ///
+    /// In the second (`MineField`) section, `'+'` reveals the ground-truth value computed from the
+    /// [`Board`] without having to manually specify the clue digit. See the
+    /// [specification format](crate#specification-format) for all supported characters.
     ///
     /// # Examples
     ///
     /// ```
-    /// # use minesweeper_solver::{CellValue, FieldBuilder, Point};
-    /// let mut builder = FieldBuilder::from_spec(
+    /// # use minesweeper_solver::{CellValue, Game, Point};
+    /// let mut game = Game::from_spec(
     ///     "*..
     ///      ...
     ///      ===
-    ///      .1.
+    ///      .+.
     ///      ...",
     /// );
     ///
-    /// assert_eq!(builder.mine_field().width(), 3);
-    /// assert_eq!(builder.mine_field().height(), 2);
+    /// assert_eq!(game.mine_field().width(), 3);
+    /// assert_eq!(game.mine_field().height(), 2);
     /// assert_eq!(
-    ///     builder.mine_field().cell(Point::new(1, 0)).value,
+    ///     game.mine_field().cell(Point::new(1, 0)).value,
     ///     CellValue::Opened(1)
     /// );
     /// assert_eq!(
-    ///     builder.mine_field().cell(Point::new(0, 0)).value,
+    ///     game.mine_field().cell(Point::new(0, 0)).value,
     ///     CellValue::Unknown
     /// );
     /// ```
     ///
     /// # Panics
     ///
-    /// Panics if `spec` contains invalid characters, mismatched clue counts, or invalid board
-    /// dimensions.
+    /// Panics if `spec` contains invalid characters, mismatched clue counts or `mines:` headers,
+    /// or invalid board dimensions.
     #[track_caller]
     pub fn from_spec(spec: &str) -> Self {
         let mut offset = 0;
@@ -151,14 +185,46 @@ impl FieldBuilder {
         };
 
         let board = Board::from_spec(mine_spec);
-        let mut builder = Self::from_board(board);
+        let mut game = Self::from_board(board);
         if !field_spec.trim().is_empty() {
-            builder.field.update(field_spec);
+            let (header_mines, grid_spec) = MineField::split_spec_mine_count(field_spec);
+            if let Some(n) = header_mines {
+                assert_eq!(
+                    game.board.mine_count(),
+                    n,
+                    "Spec mine count ({n}) does not match board mine count ({})",
+                    game.board.mine_count()
+                );
+            }
+            let width = game.board.width();
+            let height = game.board.height();
+            let mut updates = Vec::new();
+            for (point, ch) in MineField::spec_coords(grid_spec) {
+                assert!(
+                    point.x < width && point.y < height,
+                    "Coordinates ({}, {}) out of bounds for {}x{} field",
+                    point.x,
+                    point.y,
+                    width,
+                    height
+                );
+                let value = match ch {
+                    '+' => {
+                        let idx = cell_idx(point, width) as usize;
+                        Some(game.board.cell_at_mut(idx).into())
+                    }
+                    _ => MineField::spec_char_to_value(ch),
+                };
+                if let Some(value) = value {
+                    updates.push(UserCell { point, value });
+                }
+            }
+            game.field.set_cells(updates).unwrap();
         }
-        builder
+        game
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
+    /// Creates a [`Game`] of dimensions `width` × `height` with `mine_count` randomly
     /// placed mines drawn from `next_u64`.
     ///
     /// # Errors
@@ -173,7 +239,7 @@ impl FieldBuilder {
         Board::random(width, height, mine_count, next_u64).map(Self::from_board)
     }
 
-    /// Deterministic variant of [`FieldBuilder::random`] seeded by `seed`.
+    /// Deterministic variant of [`Game::random`] seeded by `seed`.
     ///
     /// # Errors
     ///
@@ -187,7 +253,7 @@ impl FieldBuilder {
         Board::random_with_seed(width, height, mine_count, seed).map(Self::from_board)
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
+    /// Creates a [`Game`] of dimensions `width` × `height` with `mine_count` randomly
     /// placed mines drawn from `next_u64`, keeping `start` and all of its neighbors mine-free so
     /// expanding `start` opens a zero-region.
     ///
@@ -205,16 +271,16 @@ impl FieldBuilder {
             .map(Self::from_board)
     }
 
-    /// Deterministic variant of [`FieldBuilder::random_with_zero_region`] seeded by `seed`.
+    /// Deterministic variant of [`Game::random_with_zero_region`] seeded by `seed`.
     ///
     /// # Examples
     ///
     /// ```
-    /// # use minesweeper_solver::{CellValue, FieldBuilder, Point};
+    /// # use minesweeper_solver::{CellValue, Game, Point};
     /// let start = Point::new(2, 2);
-    /// let mut builder = FieldBuilder::random_with_zero_region_seed(5, 5, 3, start, 1).unwrap();
-    /// builder.expand_points([start]);
-    /// assert_eq!(builder.into_mine_field().cell(start).value, CellValue::Opened(0));
+    /// let mut game = Game::random_with_zero_region_seed(5, 5, 3, start, 1).unwrap();
+    /// game.expand_points([start]);
+    /// assert_eq!(game.into_mine_field().cell(start).value, CellValue::Opened(0));
     /// ```
     ///
     /// # Errors
@@ -231,7 +297,7 @@ impl FieldBuilder {
             .map(Self::from_board)
     }
 
-    /// Creates a [`FieldBuilder`] of dimensions `width` × `height` with `mine_count` randomly
+    /// Creates a [`Game`] of dimensions `width` × `height` with `mine_count` randomly
     /// placed mines drawn from `next_u64`, keeping `safe_cell` mine-free.
     ///
     /// # Errors
@@ -248,7 +314,7 @@ impl FieldBuilder {
             .map(Self::from_board)
     }
 
-    /// Deterministic variant of [`FieldBuilder::random_with_safe_cell`] seeded by `seed`.
+    /// Deterministic variant of [`Game::random_with_safe_cell`] seeded by `seed`.
     ///
     /// # Errors
     ///
@@ -262,6 +328,55 @@ impl FieldBuilder {
     ) -> Result<Self, SolverError> {
         Board::random_with_safe_cell_seed(width, height, mine_count, safe_cell, seed)
             .map(Self::from_board)
+    }
+
+    fn reset_board_with(
+        &mut self,
+        reset_board: impl FnOnce(&mut Board) -> Result<(), SolverError>,
+    ) -> Result<(), SolverError> {
+        reset_board(&mut self.board)?;
+        let width = self.board.width();
+        let height = self.board.height();
+        let mine_count = self.board.mine_count();
+        if self.field.width() == width && self.field.height() == height {
+            self.field.reset(Some(mine_count))?;
+        } else {
+            self.field = MineField::with_mine_count(width, height, mine_count)?;
+        }
+        Ok(())
+    }
+
+    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines drawn
+    /// from `next_u64`, reusing internal allocations when dimensions match.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
+    /// left unchanged.
+    pub fn reset_random(
+        &mut self,
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        next_u64: impl FnMut() -> u64,
+    ) -> Result<(), SolverError> {
+        self.reset_board_with(|board| board.reset_random(width, height, mine_count, next_u64))
+    }
+
+    /// Deterministic variant of [`Game::reset_random`] seeded by `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
+    /// left unchanged.
+    pub fn reset_random_with_seed(
+        &mut self,
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        seed: u64,
+    ) -> Result<(), SolverError> {
+        self.reset_board_with(|board| board.reset_random_with_seed(width, height, mine_count, seed))
     }
 
     /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines and a
@@ -280,17 +395,12 @@ impl FieldBuilder {
         start: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        self.board
-            .reset_random_with_zero_region(width, height, mine_count, start, next_u64)?;
-        if self.field.width() == width && self.field.height() == height {
-            self.field.reset(Some(mine_count))?;
-        } else {
-            self.field = MineField::with_mine_count(width, height, mine_count)?;
-        }
-        Ok(())
+        self.reset_board_with(|board| {
+            board.reset_random_with_zero_region(width, height, mine_count, start, next_u64)
+        })
     }
 
-    /// Deterministic variant of [`FieldBuilder::reset_random_with_zero_region`] seeded by `seed`.
+    /// Deterministic variant of [`Game::reset_random_with_zero_region`] seeded by `seed`.
     ///
     /// # Errors
     ///
@@ -304,9 +414,47 @@ impl FieldBuilder {
         start: Point,
         seed: u64,
     ) -> Result<(), SolverError> {
-        let mut state = seed;
-        self.reset_random_with_zero_region(width, height, mine_count, start, || {
-            super::utils::splitmix64(&mut state)
+        self.reset_board_with(|board| {
+            board.reset_random_with_zero_region_seed(width, height, mine_count, start, seed)
+        })
+    }
+
+    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines while
+    /// keeping `safe_cell` mine-free, reusing internal allocations when dimensions match.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
+    /// fails, `self` is left unchanged.
+    pub fn reset_random_with_safe_cell(
+        &mut self,
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        safe_cell: Point,
+        next_u64: impl FnMut() -> u64,
+    ) -> Result<(), SolverError> {
+        self.reset_board_with(|board| {
+            board.reset_random_with_safe_cell(width, height, mine_count, safe_cell, next_u64)
+        })
+    }
+
+    /// Deterministic variant of [`Game::reset_random_with_safe_cell`] seeded by `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
+    /// fails, `self` is left unchanged.
+    pub fn reset_random_with_safe_cell_seed(
+        &mut self,
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        safe_cell: Point,
+        seed: u64,
+    ) -> Result<(), SolverError> {
+        self.reset_board_with(|board| {
+            board.reset_random_with_safe_cell_seed(width, height, mine_count, safe_cell, seed)
         })
     }
 
@@ -332,6 +480,12 @@ impl FieldBuilder {
     #[inline]
     pub fn into_mine_field(self) -> MineField {
         self.field
+    }
+
+    /// Consumes the builder and returns both the ground-truth [`Board`] and the [`MineField`].
+    #[inline]
+    pub fn into_parts(self) -> (Board, MineField) {
+        (self.board, self.field)
     }
 
     /// Returns the ground-truth [`crate::CellValue`] at `point`.
@@ -402,9 +556,12 @@ impl FieldBuilder {
             let idx = cell_idx(pt, width) as usize;
             if self.expand.visited_epoch[idx] != epoch {
                 self.expand.visited_epoch[idx] = epoch;
-                self.expand.all_pts.push(pt);
-                if self.board.cell_at_mut(idx).count() == 0 {
-                    self.expand.zero_queue.push(pt);
+                let val = self.board.cell_at_mut(idx);
+                if !val.is_wall() {
+                    self.expand.all_pts.push(pt);
+                    if val.count() == 0 {
+                        self.expand.zero_queue.push(pt);
+                    }
                 }
             }
         }
@@ -414,9 +571,12 @@ impl FieldBuilder {
                 let n_idx = cell_idx(n_pt, width) as usize;
                 if self.expand.visited_epoch[n_idx] != epoch {
                     self.expand.visited_epoch[n_idx] = epoch;
-                    self.expand.all_pts.push(n_pt);
-                    if self.board.cell_at_mut(n_idx).count() == 0 {
-                        self.expand.zero_queue.push(n_pt);
+                    let val = self.board.cell_at_mut(n_idx);
+                    if !val.is_wall() {
+                        self.expand.all_pts.push(n_pt);
+                        if val.count() == 0 {
+                            self.expand.zero_queue.push(n_pt);
+                        }
                     }
                 }
             }
@@ -427,12 +587,14 @@ impl FieldBuilder {
             field,
             expand,
         } = self;
-        field
-            .set_cells(expand.all_pts.iter().map(|&point| UserCell {
-                point,
-                value: board.cell_at(cell_idx(point, width) as usize).into(),
-            }))
-            .unwrap();
+        if !expand.all_pts.is_empty() {
+            field
+                .set_cells(expand.all_pts.iter().map(|&point| UserCell {
+                    point,
+                    value: board.cell_at(cell_idx(point, width) as usize).into(),
+                }))
+                .unwrap();
+        }
         self
     }
 
@@ -448,7 +610,7 @@ impl FieldBuilder {
     }
 }
 
-impl Display for FieldBuilder {
+impl Display for Game {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.board)?;
         for _ in 0..self.board.width() {
@@ -456,26 +618,41 @@ impl Display for FieldBuilder {
         }
         writeln!(f)?;
 
-        Display::fmt(&self.field, f)
+        for y in 0..self.field.height() {
+            for x in 0..self.field.width() {
+                let cell = self.field.cell(Point::new(x, y));
+                let ch = match (cell.value, cell.inferred) {
+                    (UserCellValue::Mine, _) => '*',
+                    (UserCellValue::Wall, _) => '@',
+                    (UserCellValue::Opened(_), _) => '+',
+                    (UserCellValue::Unknown, InferredValue::None) => '.',
+                    (UserCellValue::Unknown, InferredValue::Safe) => '#',
+                    (UserCellValue::Unknown, InferredValue::Mine) => 'x',
+                };
+                write!(f, "{ch}")?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::CellValue;
     use crate::solver::board::MineOrCount;
     use crate::solver::cell::CellType;
     #[cfg(any(debug_assertions, feature = "debug-playthrough"))]
     use crate::solver::display::ColoredMineField;
     use crate::solver::metrics::{AggregatedMetrics, Counter, GameOutcome};
-    use crate::solver::{CellValue, cell::UserCellValue};
     use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
     #[test]
-    fn test_field_builder_from_points_and_expose_cells() {
+    fn test_game_from_points_and_expose_cells() {
         // 3x2 board with mines at (0, 0) and (2, 1)
         let mut builder =
-            FieldBuilder::from_points(3, 2, [Point { x: 0, y: 0 }, Point { x: 2, y: 1 }]).unwrap();
+            Game::from_points(3, 2, [Point { x: 0, y: 0 }, Point { x: 2, y: 1 }]).unwrap();
         assert_eq!(builder.mine_field().width(), 3);
         assert_eq!(builder.mine_field().height(), 2);
         assert_eq!(builder.mine_field().mine_count(), Some(2));
@@ -505,9 +682,9 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_from_spec_and_high_counts() {
+    fn test_game_from_spec_and_high_counts() {
         // 3x3 board with 8 mines surrounding center (1, 1), verifying '8' and mine specifier '*'
-        let mut builder = FieldBuilder::from_spec(
+        let mut builder = Game::from_spec(
             "***
              *8*
              ***",
@@ -523,7 +700,7 @@ mod tests {
         );
 
         // Also test a valid spec with mixed counts (0, 1, 2, 7) and '_'
-        let mut builder7 = FieldBuilder::from_spec(
+        let mut builder7 = Game::from_spec(
             "***
              *7*
              *_*
@@ -557,19 +734,19 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Invalid user provided value: 2 at coordinates (0, 0)")]
-    fn test_field_builder_from_spec_mismatched_count_panics() {
+    fn test_game_from_spec_mismatched_count_panics() {
         // (0, 0) only has 1 adjacent mine at (1, 0), so specifying '2' must panic
-        FieldBuilder::from_spec("2*.");
+        Game::from_spec("2*.");
     }
 
     #[test]
-    fn test_field_builder_expand_cells_flood_fill() {
+    fn test_game_expand_cells_flood_fill() {
         // 4x3 board with a single mine at bottom-right (3, 2):
         // Ground-truth counts:
         // (0,0)=0  (1,0)=0  (2,0)=0  (3,0)=0
         // (0,1)=0  (1,1)=0  (2,1)=1  (3,1)=1
         // (0,2)=0  (1,2)=0  (2,2)=1  (3,2)=*
-        let mut builder = FieldBuilder::from_spec(
+        let mut builder = Game::from_spec(
             "....
              ..11
              ..1*",
@@ -607,9 +784,9 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_random_and_zero_region() {
+    fn test_game_random_and_zero_region() {
         let mut r = rng();
-        let random_builder = FieldBuilder::random(6, 5, 7, || r.next_u64()).unwrap();
+        let random_builder = Game::random(6, 5, 7, || r.next_u64()).unwrap();
         assert_eq!(random_builder.field.width(), 6);
         assert_eq!(random_builder.field.height(), 5);
         assert_eq!(random_builder.field.mine_count(), Some(7));
@@ -623,7 +800,7 @@ mod tests {
 
         let zero_pt = Point { x: 2, y: 2 };
         let mut zero_builder =
-            FieldBuilder::random_with_zero_region(6, 5, 10, zero_pt, || r.next_u64()).unwrap();
+            Game::random_with_zero_region(6, 5, 10, zero_pt, || r.next_u64()).unwrap();
         zero_builder.expand_points([zero_pt]);
         let field = zero_builder.into_mine_field();
         assert_eq!(field.cell(zero_pt).value, UserCellValue::Opened(0));
@@ -638,8 +815,8 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_from_spec_two_part() {
-        let mut builder = FieldBuilder::from_spec(
+    fn test_game_from_spec_two_part() {
+        let mut builder = Game::from_spec(
             "*...
              ....
              ...*
@@ -686,8 +863,8 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_from_spec_display_round_trip() {
-        let mut builder = FieldBuilder::from_spec(
+    fn test_game_from_spec_display_round_trip() {
+        let mut builder = Game::from_spec(
             "*..
              ...
              ..*
@@ -700,11 +877,13 @@ mod tests {
         builder.expand_points([Point { x: 0, y: 1 }]);
 
         let displayed = builder.to_string();
-        // The display output should contain ground-truth mines, the '===' separator, and field
-        // cells
-        assert!(displayed.contains("==="));
+        // The display output should contain ground-truth mines, the '===' separator, and '+'
+        // placeholders for opened cells rather than clue counts.
+        let (_, lower) = displayed.split_once("===\n").unwrap();
+        assert!(lower.contains('+'));
+        assert!(!lower.chars().any(|c| ('0'..='8').contains(&c)));
 
-        let round_tripped = FieldBuilder::from_spec(&displayed);
+        let round_tripped = Game::from_spec(&displayed);
         assert_eq!(round_tripped.field.width(), builder.field.width());
         assert_eq!(round_tripped.field.height(), builder.field.height());
         assert_eq!(round_tripped.field.mine_count(), builder.field.mine_count());
@@ -720,9 +899,9 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_from_spec_various_separators_and_inferred_markers() {
+    fn test_game_from_spec_various_separators_and_inferred_markers() {
         // Test with different separator lengths (e.g. single '=' or long '========')
-        let builder_short_sep = FieldBuilder::from_spec(
+        let builder_short_sep = Game::from_spec(
             "*.*
              ...
              =
@@ -736,7 +915,7 @@ mod tests {
         );
 
         // Test with inferred display characters ('x' and '#') in the lower spec
-        let builder_inferred = FieldBuilder::from_spec(
+        let builder_inferred = Game::from_spec(
             "*..
              ...
              ==========
@@ -756,9 +935,37 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_from_spec_single_part_preserves_unrevealed() {
+    fn test_game_from_spec_plus_reveal_and_mines_header() {
+        let game = Game::from_spec(
+            "mines: 2
+             *..
+             ..@
+             ..*
+             ===
+             mines: 2
+             .+.
+             +@.
+             .+.",
+        );
+        assert_eq!(game.board().mine_count(), 2);
+        assert_eq!(game.cell_value(Point::new(1, 0)), UserCellValue::Opened(1));
+        assert_eq!(game.cell_value(Point::new(0, 1)), UserCellValue::Opened(1));
+        assert_eq!(game.cell_value(Point::new(1, 2)), UserCellValue::Opened(1));
+        assert_eq!(game.to_string(), "*..\n..@\n..*\n===\n.+.\n+@@\n.+.\n");
+        assert_eq!(
+            Game::from_spec(&game.to_string()).to_string(),
+            game.to_string()
+        );
+        assert!(
+            std::panic::catch_unwind(|| Game::from_spec("*..\n...\n===\nmines: 2\n.+.\n..."))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_game_from_spec_single_part_preserves_unrevealed() {
         // Without an '=' separator line, all cells in the underlying MineField remain Unknown
-        let builder = FieldBuilder::from_spec(
+        let builder = Game::from_spec(
             "*..
              .*.
              ..*",
@@ -848,7 +1055,7 @@ mod tests {
         pick_unknown(field, |_| true)
     }
 
-    fn safe_hint(builder: &FieldBuilder) -> Option<Point> {
+    fn safe_hint(builder: &Game) -> Option<Point> {
         pick_unknown(&builder.field, |pt| {
             builder.cell_value(pt) != UserCellValue::Mine
         })
@@ -892,13 +1099,13 @@ mod tests {
     }
 
     #[test]
-    fn test_field_builder_random_zero_and_max_mines() {
-        let zero_mines = FieldBuilder::random_with_seed(4, 4, 0, 1).unwrap();
+    fn test_game_random_zero_and_max_mines() {
+        let zero_mines = Game::random_with_seed(4, 4, 0, 1).unwrap();
         assert_eq!(zero_mines.field.mine_count(), Some(0));
         assert!(zero_mines.board.raw_cells().iter().all(|m| !m.is_mine()));
 
         let max_mines =
-            FieldBuilder::random_with_zero_region_seed(4, 4, 16 - 9, Point::new(1, 1), 2).unwrap();
+            Game::random_with_zero_region_seed(4, 4, 16 - 9, Point::new(1, 1), 2).unwrap();
         assert_eq!(max_mines.field.mine_count(), Some(7));
     }
 
@@ -914,10 +1121,8 @@ mod tests {
                 y: rng.random_range(0..height),
             };
             let mut builder =
-                FieldBuilder::random_with_zero_region(width, height, 22, start_pt, || {
-                    rng.next_u64()
-                })
-                .unwrap();
+                Game::random_with_zero_region(width, height, 22, start_pt, || rng.next_u64())
+                    .unwrap();
             builder.expand_points([start_pt]);
             validate_incremental_field(&builder.field, &mut validation_metrics);
 
@@ -956,7 +1161,7 @@ mod tests {
     #[test]
     fn test_from_points_out_of_bounds_returns_error() {
         assert_eq!(
-            FieldBuilder::from_points(2, 2, [Point::new(2, 0)]).unwrap_err(),
+            Game::from_points(2, 2, [Point::new(2, 0)]).unwrap_err(),
             SolverError::CoordinatesOutOfBounds {
                 p: Point::new(2, 0),
                 width: 2,
@@ -964,7 +1169,7 @@ mod tests {
             }
         );
         assert_eq!(
-            FieldBuilder::from_points(2, 2, [Point::new(0, 2)]).unwrap_err(),
+            Game::from_points(2, 2, [Point::new(0, 2)]).unwrap_err(),
             SolverError::CoordinatesOutOfBounds {
                 p: Point::new(0, 2),
                 width: 2,
@@ -976,7 +1181,7 @@ mod tests {
     #[test]
     fn test_safe_frontier_hint_returns_safe_unknown_in_partition() {
         // 3x2 board with mine at (2, 1), safe unknown frontier at {(0, 1), (1, 1), (2, 0)}
-        let mut builder = FieldBuilder::from_spec(
+        let mut builder = Game::from_spec(
             "...
              ..*",
         );
@@ -990,7 +1195,7 @@ mod tests {
         assert_eq!(builder.field.cell(hint).value, UserCellValue::Unknown);
 
         // Once no partitions remain, safe_frontier_hint returns None
-        let mut solved_builder = FieldBuilder::from_spec("...");
+        let mut solved_builder = Game::from_spec("...");
         solved_builder.expose_points([Point { x: 0, y: 0 }]);
         assert_eq!(solved_builder.safe_frontier_hint(), None);
     }
@@ -1037,16 +1242,14 @@ mod tests {
         };
         let mut builder = match start_mode {
             StartMode::RandomZeroRegion => {
-                FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
+                Game::random_with_zero_region(width, height, mine_count, start_pt, || {
                     rng.next_u64()
                 })
                 .unwrap()
             }
             StartMode::SafeCorner | StartMode::RandomSafeCell => {
-                FieldBuilder::random_with_safe_cell(width, height, mine_count, start_pt, || {
-                    rng.next_u64()
-                })
-                .unwrap()
+                Game::random_with_safe_cell(width, height, mine_count, start_pt, || rng.next_u64())
+                    .unwrap()
             }
         };
         builder.expand_points([start_pt]);
@@ -1188,8 +1391,7 @@ mod tests {
         // Verify `random_with_safe_cell` never places a mine at `safe_cell`, even at max density.
         let safe_corner = Point { x: 0, y: 0 };
         for seed in 0..10u64 {
-            let builder =
-                FieldBuilder::random_with_safe_cell_seed(4, 4, 15, safe_corner, seed).unwrap();
+            let builder = Game::random_with_safe_cell_seed(4, 4, 15, safe_corner, seed).unwrap();
             assert_ne!(builder.cell_value(safe_corner), UserCellValue::Mine);
         }
     }
@@ -1256,10 +1458,8 @@ mod tests {
             y: rng.random_range(0..height),
         };
         let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
-                rng.next_u64()
-            })
-            .unwrap();
+            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
+                .unwrap();
         builder.expand_points([start_pt]);
 
         let max_steps = (width * height) as usize;
@@ -1332,10 +1532,8 @@ mod tests {
     fn test_reset_random_with_zero_region_and_mine_field_reset() {
         let mut rng = StdRng::seed_from_u64(42);
         let mut builder =
-            FieldBuilder::random_with_zero_region(10, 8, 15, Point { x: 0, y: 0 }, || {
-                rng.next_u64()
-            })
-            .unwrap();
+            Game::random_with_zero_region(10, 8, 15, Point { x: 0, y: 0 }, || rng.next_u64())
+                .unwrap();
         builder.expand_points([Point { x: 0, y: 0 }]);
         assert!(builder.mine_field().opened_count() > 0);
 
@@ -1368,5 +1566,63 @@ mod tests {
         actual_cleared.sort_unstable();
         expected_cleared.sort_unstable();
         assert_eq!(actual_cleared, expected_cleared);
+
+        builder.reset_random_with_seed(5, 5, 4, 11).unwrap();
+        assert_eq!(builder.mine_field().width(), 5);
+        assert_eq!(builder.mine_field().mine_count(), Some(4));
+        builder
+            .reset_random_with_safe_cell_seed(5, 5, 24, Point::new(2, 2), 17)
+            .unwrap();
+        assert_ne!(builder.cell_value(Point::new(2, 2)), UserCellValue::Mine);
+        let (board_part, field_part) = builder.into_parts();
+        assert_eq!(board_part.width(), 5);
+        assert_eq!(field_part.mine_count(), Some(24));
+    }
+
+    #[test]
+    fn test_game_walls_prepopulated_and_expand_respects_walls() {
+        let mut builder = Game::from_spec(
+            ".@.
+             .@*
+             ...",
+        );
+        assert_eq!(builder.board().wall_count(), 2);
+        assert_eq!(
+            builder.mine_field().cell(Point::new(1, 0)).value,
+            UserCellValue::Wall
+        );
+        assert_eq!(
+            builder.mine_field().cell(Point::new(1, 1)).value,
+            UserCellValue::Wall
+        );
+
+        // Expanding (0, 0) opens the zero region and clues on the left side, leaving the right side
+        // unknown and preserving walls without treating them as clues.
+        builder.expand_points([Point::new(0, 0)]);
+        assert_eq!(
+            builder.mine_field().cell(Point::new(1, 0)).value,
+            UserCellValue::Wall
+        );
+        assert_eq!(
+            builder.mine_field().cell(Point::new(2, 0)).value,
+            UserCellValue::Unknown
+        );
+
+        // Walls block winning until all non-mine, non-wall cells are opened.
+        assert!(!builder.mine_field().is_won());
+        builder.expand_points([Point::new(2, 0), Point::new(2, 2)]);
+        assert!(builder.mine_field().is_won());
+
+        // Clicking a wall directly in expand_points is a no-op that preserves Wall state.
+        let mut walled =
+            Game::from_points_with_walls(3, 1, [Point::new(2, 0)], [Point::new(1, 0)]).unwrap();
+        walled.expand_points([Point::new(1, 0)]);
+        assert_eq!(
+            walled.mine_field().cell(Point::new(1, 0)).value,
+            UserCellValue::Wall
+        );
+        assert_eq!(walled.mine_field().opened_count(), 0);
+        walled.expand_points([Point::new(0, 0)]);
+        assert!(walled.mine_field().is_won());
     }
 }
