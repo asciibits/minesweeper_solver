@@ -352,11 +352,12 @@ mod tests {
 
     #[test]
     fn test_colored_minefield_display() {
-        let field = MineField::create(
+        let mut field = MineField::create(
             "1.*@@1
              0123@@
              45678.",
         );
+        field.solve();
         let colored = format!("{}", ColoredMineField { field: &field });
 
         // Header contains 1-based column indices (1..=6) and Unicode top border
@@ -372,6 +373,17 @@ mod tests {
             assert!(colored.contains(digit));
         }
 
+        // Partitioned + inferred mine + walls board hits partition coloring and footer walls
+        let mut partitioned = MineField::create("121@.1.\n@@@.@..");
+        partitioned.solve();
+        let part_colored = format!(
+            "{}",
+            ColoredMineField {
+                field: &partitioned
+            }
+        );
+        assert!(part_colored.contains("────"));
+
         // Empty-interior height (0 rows would fail MineField::new, so test minimum 1x1)
         let small = MineField::new(1, 1).unwrap();
         let small_colored = format!("{}", ColoredMineField { field: &small });
@@ -380,10 +392,18 @@ mod tests {
 
     #[test]
     fn test_detail_minefield_display() {
-        let field = MineField::create("1.\n..");
+        let mut field = MineField::create(
+            "mines: 2
+             .1.1.
+             .....",
+        );
+        field.solve();
         let details = format!("{:#}", DetailMineField(&field));
-        assert!(details.contains("MineField (2x2)"));
+        assert!(details.contains("MineField (5x2, 2*)"));
         assert!(details.contains("pending: ["));
-        assert!(details.contains("partitions: ["));
+        assert!(details.contains("Partition {opened_members:"));
+
+        let compact = format!("{}", DetailMineField(&field));
+        assert!(compact.starts_with("MineField (5x2, 2*) {"));
     }
 }

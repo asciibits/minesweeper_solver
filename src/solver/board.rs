@@ -729,11 +729,6 @@ impl Board {
         computed
     }
 
-    #[cfg(test)]
-    pub(super) fn raw_cells(&self) -> &[MineOrCount] {
-        &self.cells
-    }
-
     /// Swaps any reserved coordinates inside `cells[..end_shuffle]` out into the trailing suffix
     /// `cells[end_shuffle..]` so reserved cells never end up containing mines after shuffling.
     ///
@@ -966,5 +961,43 @@ mod tests {
             .reset_random_with_safe_cell_seed(4, 4, 15, Point::new(0, 0), 7)
             .unwrap();
         assert_eq!(reusable, safe);
+
+        // Error paths on reset_random* leave the existing Board untouched.
+        let before = reusable.clone();
+        assert_eq!(
+            reusable.reset_random_with_seed(2, 2, 5, 1),
+            Err(SolverError::MineCountTooLarge {
+                mine_count: 5,
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            reusable.reset_random_with_zero_region_seed(4, 4, 8, Point::new(1, 1), 1),
+            Err(SolverError::TooManyMinesForReservedRegion {
+                mine_count: 8,
+                available: 7,
+                width: 4,
+                height: 4,
+            })
+        );
+        assert_eq!(
+            reusable.reset_random_with_safe_cell_seed(3, 3, 1, Point::new(3, 0), 1),
+            Err(SolverError::CoordinatesOutOfBounds {
+                p: Point::new(3, 0),
+                width: 3,
+                height: 3,
+            })
+        );
+        assert_eq!(reusable, before);
+    }
+
+    #[test]
+    fn test_board_accessors_out_of_bounds_panic() {
+        let board = Board::from_spec("*..\n...");
+        assert!(std::panic::catch_unwind(|| board.cell_value(Point::new(3, 0))).is_err());
+        assert!(std::panic::catch_unwind(|| board.cell_value(Point::new(0, 2))).is_err());
+        assert!(std::panic::catch_unwind(|| board.is_mine(Point::new(3, 0))).is_err());
+        assert!(std::panic::catch_unwind(|| board.is_wall(Point::new(0, 2))).is_err());
     }
 }

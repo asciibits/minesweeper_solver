@@ -443,5 +443,39 @@ mod tests {
                 height: 4,
             })
         );
+
+        // HuntConfig::validate / with_criteria, BoardHunter::hunt, From<HuntedBoard>, and Display
+        let tiny_cfg = HuntConfig::no_guess(3, 3, 1, Point::new(1, 1));
+        assert_eq!(
+            tiny_cfg.validate(),
+            Err(SolverError::TooManyMinesForReservedRegion {
+                mine_count: 1,
+                available: 0,
+                width: 3,
+                height: 3,
+            })
+        );
+
+        let mut rng_state = 12345u64;
+        let mut next = || crate::solver::utils::splitmix64(&mut rng_state);
+        let cfg = HuntConfig::no_guess(9, 9, 10, Point::new(4, 4))
+            .with_criteria(HuntCriteria::no_guess());
+        assert_eq!(cfg.validate(), Ok(()));
+        let hunted = hunter.hunt(&cfg, &mut next).unwrap();
+        assert_eq!(hunted.to_string(), hunted.board().to_string());
+        let expected_board = hunted.board().clone();
+        let converted: Board = hunted.into();
+        assert_eq!(converted, expected_board);
+
+        // Non-zero max_attempts exhaustion returns Ok(None).
+        let hard_cfg = HuntConfig::no_guess(8, 8, 25, Point::new(0, 0));
+        assert_eq!(
+            hunter.hunt_with_seed_and_limit(&hard_cfg, 1, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            hunter.hunt_with_attempt_limit(&hard_cfg, 2, next).unwrap(),
+            None
+        );
     }
 }

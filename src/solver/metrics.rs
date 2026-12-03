@@ -1167,6 +1167,36 @@ mod tests {
         assert_eq!(agg.wins(), 1);
         assert_eq!(agg.losses(), 1);
 
+        let mut agg_empty = AggregatedMetrics::default();
+        let mut incomplete = Metrics::default();
+        incomplete.observe(Extremum::MaxPartitions, 3);
+        agg_empty.apply_metrics(&incomplete);
+        let no_outcome_disp = format!("{agg_empty}");
+        assert!(!no_outcome_disp.contains("Wins"));
+        assert!(no_outcome_disp.contains("Max partition size           :        N/A"));
+
+        let empty_profile = imp::PartitionSizeProfile::default();
+        assert_eq!(empty_profile.linear_correlation(), None);
+        let mut flat = imp::PartitionSizeProfile::default();
+        flat.record(65, Duration::from_millis(2), 5);
+        flat.record(128, Duration::from_millis(2), 5);
+        flat.record(129, Duration::from_millis(2), 5);
+        assert_eq!(flat.bucket_count(65), 2);
+        assert_eq!(flat.bucket_count(129), 1);
+        assert_eq!(flat.linear_correlation(), None);
+        let mut empty_merge = imp::PartitionSizeProfile::default();
+        empty_merge.merge(flat);
+        assert_eq!(empty_merge.bucket_count(129), 1);
+
+        let mut single_m = Metrics::default();
+        single_m.record_elapsed(Activity::BasicSolve, Duration::from_secs(2));
+        single_m.record_elapsed(Activity::Partition, Duration::from_millis(12));
+        single_m.set_outcome(GameOutcome::Won);
+        let single_disp = format!("{single_m}");
+        assert!(single_disp.contains("Won"));
+        assert!(single_disp.contains("12.00ms"));
+        assert!(single_disp.contains("2.00s"));
+
         let disp = format!("{agg}");
         assert!(disp.contains("Metrics {"));
         assert!(disp.contains("Games                        :          2"));
