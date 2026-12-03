@@ -156,8 +156,11 @@ impl Board {
     /// Creates a [`Board`] from an ASCII `spec` (see the
     /// [specification format](crate#specification-format)).
     ///
-    /// Digits `'0'..='8'` are verified against the neighbor mine counts implied by `'*'` cells;
-    /// `'@'` creates interior walls.
+    /// It is recommended to omit clue digits—using only `'*'` (mines), `'@'` (interior walls), and
+    /// `'.'` (safe cells)—and let [`Board`] calculate the adjacent mine counts automatically. Clue
+    /// digits `'0'..='8'` are still supported (and verified against the neighbor mine counts
+    /// implied by `'*'` cells) so formatted output from [`MineField`]'s `Display` works as
+    /// expected.
     ///
     /// # Examples
     ///
@@ -165,8 +168,8 @@ impl Board {
     /// # use minesweeper_solver::{Board, CellValue, Point};
     /// let board = Board::from_spec(
     ///     "*..
-    ///      .2*
-    ///      01.",
+    ///      ..*
+    ///      ...",
     /// );
     /// assert_eq!(board.mine_count(), 2);
     /// assert_eq!(board.cell_value(Point::new(1, 0)), CellValue::Opened(2));
@@ -533,44 +536,35 @@ impl Board {
 
     fn reset_with_reserved(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         reserved_points: &[Point],
         next_u64: impl FnMut() -> u64,
     ) {
-        if self.width == width && self.height == height {
-            Self::populate_random_mines_rng(
-                &mut self.cells,
-                width,
-                mine_count,
-                reserved_points,
-                next_u64,
-            );
-            self.mine_count = mine_count;
-            self.wall_count = 0;
-        } else {
-            *self =
-                Self::random_with_reserved(width, height, mine_count, reserved_points, next_u64);
-        }
+        Self::populate_random_mines_rng(
+            &mut self.cells,
+            self.width,
+            mine_count,
+            reserved_points,
+            next_u64,
+        );
+        self.mine_count = mine_count;
+        self.wall_count = 0;
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines drawn
-    /// from `next_u64`, reusing the internal allocation when dimensions match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines drawn
+    /// from `next_u64`, reusing the existing cell allocation.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
-    /// left unchanged.
+    /// Returns [`SolverError::MineCountTooLarge`] if `mine_count` exceeds `self.width() *
+    /// self.height()`, leaving `self` unchanged.
     pub fn reset_random(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        MineField::validate_config(width, height, Some(mine_count))?;
-        self.reset_with_reserved(width, height, mine_count, &[], next_u64);
+        MineField::validate_config(self.width, self.height, Some(mine_count))?;
+        self.reset_with_reserved(mine_count, &[], next_u64);
         Ok(())
     }
 
@@ -578,37 +572,34 @@ impl Board {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random`]. If validation fails, `self` is
-    /// left unchanged.
+    /// Returns [`SolverError::MineCountTooLarge`] if `mine_count` exceeds `self.width() *
+    /// self.height()`, leaving `self` unchanged.
     pub fn reset_random_with_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         seed: u64,
     ) -> Result<(), SolverError> {
         let mut state = seed;
-        self.reset_random(width, height, mine_count, || splitmix64(&mut state))
+        self.reset_random(mine_count, || splitmix64(&mut state))
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines and a
-    /// mine-free 3×3 neighborhood around `start`, reusing the internal allocation when dimensions
-    /// match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines and a
+    /// mine-free 3×3 neighborhood around `start`, reusing the existing cell allocation.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_zero_region`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] or
+    /// [`SolverError::TooManyMinesForReservedRegion`] if `start` or `mine_count` are invalid for
+    /// `self.width()` × `self.height()`, leaving `self` unchanged.
     pub fn reset_random_with_zero_region(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         start: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        let (reserved, len) = Self::validate_zero_region(width, height, mine_count, start)?;
-        self.reset_with_reserved(width, height, mine_count, &reserved[..len], next_u64);
+        let (reserved, len) =
+            Self::validate_zero_region(self.width, self.height, mine_count, start)?;
+        self.reset_with_reserved(mine_count, &reserved[..len], next_u64);
         Ok(())
     }
 
@@ -616,40 +607,35 @@ impl Board {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_zero_region`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns the same validation errors as [`Board::reset_random_with_zero_region`], leaving
+    /// `self` unchanged.
     pub fn reset_random_with_zero_region_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         start: Point,
         seed: u64,
     ) -> Result<(), SolverError> {
         let mut state = seed;
-        self.reset_random_with_zero_region(width, height, mine_count, start, || {
-            splitmix64(&mut state)
-        })
+        self.reset_random_with_zero_region(mine_count, start, || splitmix64(&mut state))
     }
 
-    /// Reinitializes `self` as a random `width` × `height` board with `mine_count` mines while
-    /// keeping `safe_cell` mine-free, reusing the internal allocation when dimensions match.
+    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines while
+    /// keeping `safe_cell` mine-free, reusing the existing cell allocation.
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] or
+    /// [`SolverError::TooManyMinesForReservedRegion`] if `safe_cell` or `mine_count` are invalid
+    /// for `self.width()` × `self.height()`, leaving `self` unchanged.
     pub fn reset_random_with_safe_cell(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         safe_cell: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        Self::validate_point_config(width, height, mine_count, safe_cell)?;
-        Self::validate_reserved_count(width, height, mine_count, 1)?;
-        self.reset_with_reserved(width, height, mine_count, &[safe_cell], next_u64);
+        Self::validate_point_config(self.width, self.height, mine_count, safe_cell)?;
+        Self::validate_reserved_count(self.width, self.height, mine_count, 1)?;
+        self.reset_with_reserved(mine_count, &[safe_cell], next_u64);
         Ok(())
     }
 
@@ -657,20 +643,16 @@ impl Board {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random_with_safe_cell`]. If validation
-    /// fails, `self` is left unchanged.
+    /// Returns the same validation errors as [`Board::reset_random_with_safe_cell`], leaving
+    /// `self` unchanged.
     pub fn reset_random_with_safe_cell_seed(
         &mut self,
-        width: u32,
-        height: u32,
         mine_count: u32,
         safe_cell: Point,
         seed: u64,
     ) -> Result<(), SolverError> {
         let mut state = seed;
-        self.reset_random_with_safe_cell(width, height, mine_count, safe_cell, || {
-            splitmix64(&mut state)
-        })
+        self.reset_random_with_safe_cell(mine_count, safe_cell, || splitmix64(&mut state))
     }
 
     fn from_vec(width: u32, height: u32, mut cells: Vec<MineOrCount>) -> Self {
@@ -951,29 +933,31 @@ mod tests {
         );
 
         let mut reusable = b1.clone();
-        reusable.reset_random_with_seed(6, 5, 10, 42).unwrap();
-        assert_eq!(reusable, Board::random_with_seed(6, 5, 10, 42).unwrap());
+        reusable.reset_random_with_seed(12, 42).unwrap();
+        assert_eq!(reusable, Board::random_with_seed(6, 5, 12, 42).unwrap());
         reusable
-            .reset_random_with_zero_region_seed(6, 5, 10, Point::new(2, 2), 99)
+            .reset_random_with_zero_region_seed(10, Point::new(2, 2), 99)
             .unwrap();
         assert_eq!(reusable, b1);
-        reusable
-            .reset_random_with_safe_cell_seed(4, 4, 15, Point::new(0, 0), 7)
+
+        let mut reusable_4x4 = Board::random_with_seed(4, 4, 3, 1).unwrap();
+        reusable_4x4
+            .reset_random_with_safe_cell_seed(15, Point::new(0, 0), 7)
             .unwrap();
-        assert_eq!(reusable, safe);
+        assert_eq!(reusable_4x4, safe);
 
         // Error paths on reset_random* leave the existing Board untouched.
-        let before = reusable.clone();
+        let before = reusable_4x4.clone();
         assert_eq!(
-            reusable.reset_random_with_seed(2, 2, 5, 1),
+            reusable_4x4.reset_random_with_seed(17, 1),
             Err(SolverError::MineCountTooLarge {
-                mine_count: 5,
-                width: 2,
-                height: 2,
+                mine_count: 17,
+                width: 4,
+                height: 4,
             })
         );
         assert_eq!(
-            reusable.reset_random_with_zero_region_seed(4, 4, 8, Point::new(1, 1), 1),
+            reusable_4x4.reset_random_with_zero_region_seed(8, Point::new(1, 1), 1),
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 8,
                 available: 7,
@@ -982,14 +966,14 @@ mod tests {
             })
         );
         assert_eq!(
-            reusable.reset_random_with_safe_cell_seed(3, 3, 1, Point::new(3, 0), 1),
+            reusable_4x4.reset_random_with_safe_cell_seed(1, Point::new(4, 0), 1),
             Err(SolverError::CoordinatesOutOfBounds {
-                p: Point::new(3, 0),
-                width: 3,
-                height: 3,
+                p: Point::new(4, 0),
+                width: 4,
+                height: 4,
             })
         );
-        assert_eq!(reusable, before);
+        assert_eq!(reusable_4x4, before);
     }
 
     #[test]

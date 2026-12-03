@@ -1,9 +1,15 @@
 //! Automated board hunting to generate Minesweeper boards satisfying solver criteria.
 
-use std::fmt::{self, Display, Formatter};
+use std::{
+    fmt::{self, Display, Formatter},
+    time::Duration,
+};
 
 use crate::CellValue;
-use crate::solver::{Board, Point, SolveLevel, SolverError, game::Game, utils::splitmix64};
+use crate::solver::{
+    Board, MineField, Point, SolveBudget, SolveLevel, SolveOptions, SolverError, game::Game,
+    utils::splitmix64,
+};
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
@@ -29,58 +35,8 @@ impl Default for HuntCriteria {
     }
 }
 
-/// Configuration for hunting a random Minesweeper board via [`BoardHunter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct HuntConfig {
-    /// Width of the board in cells.
-    pub width: u32,
-    /// Height of the board in cells.
-    pub height: u32,
-    /// Total number of mines placed on the board.
-    pub mine_count: u32,
-    /// Initial cell clicked; its 3×3 neighborhood is kept mine-free so the game opens a zero
-    /// region.
-    pub start: Point,
-    /// Criteria a candidate board must satisfy to be accepted.
-    pub criteria: HuntCriteria,
-}
-
-impl HuntConfig {
-    /// Creates a [`HuntConfig`] targeting a no-guess board of size `width` × `height` with
-    /// `mine_count` mines, opened from a zero-region at `start`.
-    #[inline]
-    pub const fn no_guess(width: u32, height: u32, mine_count: u32, start: Point) -> Self {
-        Self {
-            width,
-            height,
-            mine_count,
-            start,
-            criteria: HuntCriteria::no_guess(),
-        }
-    }
-
-    /// Returns a copy of `self` with `criteria` updated.
-    #[inline]
-    pub const fn with_criteria(mut self, criteria: HuntCriteria) -> Self {
-        self.criteria = criteria;
-        self
-    }
-
-    /// Validates that dimensions, starting position, and mine count can form a valid board.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SolverError`] if dimensions are out of range, `start` is out of bounds, or
-    /// `mine_count` does not fit outside the 3×3 neighborhood around `start`.
-    pub fn validate(&self) -> Result<(), SolverError> {
-        Board::validate_zero_region(self.width, self.height, self.mine_count, self.start)
-            .map(|_| ())
-    }
-}
-
-/// A generated Minesweeper [`Board`] matching a [`HuntConfig`], paired with the hunt metadata
-/// (`start` and `attempts`).
+/// A generated Minesweeper [`Board`] satisfying a [`BoardHunter`]'s criteria, paired with hunt
+/// metadata (`start` and `attempts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntedBoard {
     board: Board,
@@ -186,153 +142,401 @@ impl Display for HuntedBoard {
     }
 }
 
-/// Reusable hunter that searches random Minesweeper boards until a candidate satisfies a
-/// [`HuntConfig`].
+/// Summary and remaining budget returned by [`BoardHunter::hunt_with_options`] and
+/// [`BoardHunter::hunt_with_seed_with_options`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HuntOutcome {
+    board: Option<HuntedBoard>,
+    attempts: u64,
+    interrupted: bool,
+    options: SolveOptions,
+}
+
+impl HuntOutcome {
+    /// Returns the qualifying [`HuntedBoard`], if one was found before the budget expired.
+    #[inline]
+    pub fn board(&self) -> Option<&HuntedBoard> {
+        self.board.as_ref()
+    }
+
+    /// Consumes `self` and returns the qualifying [`HuntedBoard`], if one was found.
+    #[inline]
+    pub fn into_board(self) -> Option<HuntedBoard> {
+        self.board
+    }
+
+    /// Number of candidate boards evaluated during this hunt (including `attempts` prior to
+    /// interruption if no board qualified).
+    #[inline]
+    pub const fn attempts(&self) -> u64 {
+        self.attempts
+    }
+
+    /// Returns `true` if hunting stopped early because `max_work` or `max_duration` expired before
+    /// a qualifying board was found.
+    #[inline]
+    pub const fn was_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Returns remaining work units if `max_work` was configured on [`SolveOptions`], or `None`
+    /// when unlimited.
+    #[inline]
+    pub const fn remaining_work(&self) -> Option<u64> {
+        self.options.max_work()
+    }
+
+    /// Returns remaining wall-clock duration if `max_duration` was configured on [`SolveOptions`],
+    /// or `None` when unlimited.
+    #[inline]
+    pub const fn remaining_duration(&self) -> Option<Duration> {
+        self.options.max_duration()
+    }
+
+    /// Returns a [`SolveOptions`] carrying the remaining work and duration budgets for reuse on a
+    /// subsequent [`BoardHunter`] or [`MineField`](crate::MineField) call.
+    #[inline]
+    pub const fn remaining_options(&self) -> SolveOptions {
+        self.options
+    }
+}
+
+/// Reusable fixed-dimension hunter that searches random Minesweeper boards until a candidate
+/// satisfies its configured [`HuntCriteria`].
 ///
-/// Reusing a single [`BoardHunter`] across multiple calls avoids reallocating internal solver and
-/// flood-fill scratch buffers on every attempt.
+/// Reusing a single [`BoardHunter`] across multiple calls reuses internal [`Board`], [`MineField`],
+/// and flood-fill scratch allocations without reallocating on every attempt.
 ///
 /// # Examples
 ///
 /// ```
-/// use minesweeper_solver::{BoardHunter, CellValue, HuntConfig, Point};
+/// use minesweeper_solver::{BoardHunter, CellValue, Point, SolveOptions};
 ///
-/// let config = HuntConfig::no_guess(9, 9, 10, Point::new(0, 0));
-/// let mut hunter = BoardHunter::new();
-/// let hunted = hunter.hunt_with_seed(&config, 7).unwrap();
+/// let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+/// let hunted = hunter.hunt_with_seed(Point::new(0, 0), 7).unwrap();
 ///
 /// assert_eq!(hunted.cell_value(hunted.start()), CellValue::Opened(0));
 /// assert_eq!(hunted.mines().count(), 10);
+///
+/// // Or bound the hunt deterministically with SolveOptions (or wall-clock timeout):
+/// let outcome = hunter
+///     .hunt_with_seed_with_options(
+///         Point::new(4, 4),
+///         7,
+///         SolveOptions::new().with_max_work(10_000),
+///     )
+///     .unwrap();
+/// assert!(outcome.board().is_some());
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct BoardHunter {
-    game: Option<Game>,
+    width: u32,
+    height: u32,
+    mine_count: u32,
+    criteria: HuntCriteria,
+    game: Game,
     inferred: Vec<Point>,
 }
 
 impl BoardHunter {
-    /// Creates a new [`BoardHunter`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Searches random boards using `next_u64` as the entropy source until one satisfies `config`.
+    /// Creates a new [`BoardHunter`] for `width` × `height` boards with `mine_count` mines matching
+    /// `criteria`.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `config.validate()` fails.
+    /// Returns [`SolverError`] if `width` × `height` fails board validation or `mine_count > width
+    /// * height`.
+    pub fn new(
+        width: u32,
+        height: u32,
+        mine_count: u32,
+        criteria: HuntCriteria,
+    ) -> Result<Self, SolverError> {
+        MineField::validate_config(width, height, Some(mine_count))?;
+        let game = Game::random_with_seed(width, height, 0, 0)?;
+        Ok(Self {
+            width,
+            height,
+            mine_count,
+            criteria,
+            game,
+            inferred: Vec::new(),
+        })
+    }
+
+    /// Creates a new [`BoardHunter`] targeting [`HuntCriteria::no_guess`] boards of size `width` ×
+    /// `height` with `mine_count` mines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if `width` × `height` fails board validation or `mine_count > width
+    /// * height`.
+    #[inline]
+    pub fn no_guess(width: u32, height: u32, mine_count: u32) -> Result<Self, SolverError> {
+        Self::new(width, height, mine_count, HuntCriteria::no_guess())
+    }
+
+    /// Width of candidate boards in cells.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height of candidate boards in cells.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Target mine count for candidate boards.
+    #[inline]
+    pub const fn mine_count(&self) -> u32 {
+        self.mine_count
+    }
+
+    /// Qualification criteria checked for each candidate board.
+    #[inline]
+    pub const fn criteria(&self) -> HuntCriteria {
+        self.criteria
+    }
+
+    /// Updates `mine_count` for future hunts while preserving existing internal allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::MineCountTooLarge`] if `mine_count > self.width() * self.height()`,
+    /// leaving `self` unchanged.
+    pub fn set_mine_count(&mut self, mine_count: u32) -> Result<(), SolverError> {
+        MineField::validate_config(self.width, self.height, Some(mine_count))?;
+        self.mine_count = mine_count;
+        Ok(())
+    }
+
+    /// Updates the qualification criteria checked for future hunts.
+    #[inline]
+    pub fn set_criteria(&mut self, criteria: HuntCriteria) {
+        self.criteria = criteria;
+    }
+
+    /// Searches random boards using `next_u64` as the entropy source until one qualifies from
+    /// starting cell `start`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
     pub fn hunt(
         &mut self,
-        config: &HuntConfig,
+        start: Point,
         next_u64: impl FnMut() -> u64,
     ) -> Result<HuntedBoard, SolverError> {
-        self.hunt_with_attempt_limit(config, u64::MAX, next_u64)
-            .map(|board| board.expect("u64::MAX attempts exhausted"))
+        self.hunt_with_options(start, SolveOptions::new(), next_u64)
+            .map(|outcome| {
+                outcome
+                    .into_board()
+                    .expect("unbounded hunt only stops once a board is found")
+            })
     }
 
-    /// Searches at most `max_attempts` random boards using `next_u64` until one satisfies `config`,
-    /// returning `Ok(None)` if none qualify within the budget.
+    /// Searches random boards using `next_u64` until one qualifies from `start` or `timeout`
+    /// expires, returning `Ok(None)` if timed out.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `config.validate()` fails.
-    pub fn hunt_with_attempt_limit(
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
+    pub fn hunt_with_timeout(
         &mut self,
-        config: &HuntConfig,
-        max_attempts: u64,
-        mut next_u64: impl FnMut() -> u64,
+        start: Point,
+        timeout: Duration,
+        next_u64: impl FnMut() -> u64,
     ) -> Result<Option<HuntedBoard>, SolverError> {
-        config.validate()?;
+        self.hunt_with_options(
+            start,
+            SolveOptions::new().with_max_duration(timeout),
+            next_u64,
+        )
+        .map(HuntOutcome::into_board)
+    }
 
-        let max_steps = (config.width * config.height) as usize;
-        for attempt in 1..=max_attempts {
-            let game = match self.game.as_mut() {
-                Some(game) => {
-                    game.reset_random_with_zero_region(
-                        config.width,
-                        config.height,
-                        config.mine_count,
-                        config.start,
-                        &mut next_u64,
-                    )?;
-                    game
+    /// Searches random boards using `next_u64` until one qualifies from `start` or the `options`
+    /// budget (`max_work` / `max_duration`) expires, returning a [`HuntOutcome`].
+    ///
+    /// Both candidate generation/expansion and solver checks deduct from the shared `max_work` and
+    /// `max_duration` budgets, which can be inspected or carried forward via
+    /// [`HuntOutcome::remaining_options`]. `options.return_early()` and
+    /// `options.fallback_density()` are ignored during hunting and preserved in
+    /// [`HuntOutcome::remaining_options`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
+    pub fn hunt_with_options(
+        &mut self,
+        start: Point,
+        options: SolveOptions,
+        mut next_u64: impl FnMut() -> u64,
+    ) -> Result<HuntOutcome, SolverError> {
+        Board::validate_zero_region(self.width, self.height, self.mine_count, start)?;
+
+        let normalized_options = options.normalize();
+        let mut budget = SolveBudget::from_options(normalized_options);
+        let max_rounds = (self.width * self.height) as usize;
+        let mut attempts = 0u64;
+
+        loop {
+            if budget.check_exhausted() {
+                return Ok(HuntOutcome {
+                    board: None,
+                    attempts,
+                    interrupted: true,
+                    options: budget.remaining_options_for(normalized_options),
+                });
+            }
+            attempts += 1;
+
+            self.game
+                .reset_random_with_zero_region(self.mine_count, start, &mut next_u64)?;
+            // Charge 1 base work unit per candidate attempt for board generation + initial open.
+            budget.consume_work(1);
+
+            match eval_no_guess(
+                &mut self.game,
+                start,
+                max_rounds,
+                &mut self.inferred,
+                &mut budget,
+            ) {
+                CandidateEval::Qualified => {
+                    let board = HuntedBoard {
+                        board: self.game.board().clone(),
+                        start,
+                        attempts,
+                    };
+                    return Ok(HuntOutcome {
+                        board: Some(board),
+                        attempts,
+                        interrupted: false,
+                        options: budget.remaining_options_for(normalized_options),
+                    });
                 }
-                None => self.game.insert(Game::random_with_zero_region(
-                    config.width,
-                    config.height,
-                    config.mine_count,
-                    config.start,
-                    &mut next_u64,
-                )?),
-            };
-
-            if is_no_guess(game, config.start, max_steps, &mut self.inferred) {
-                return Ok(Some(HuntedBoard {
-                    board: game.board().clone(),
-                    start: config.start,
-                    attempts: attempt,
-                }));
+                CandidateEval::Rejected => {}
+                CandidateEval::Interrupted => {
+                    return Ok(HuntOutcome {
+                        board: None,
+                        attempts,
+                        interrupted: true,
+                        options: budget.remaining_options_for(normalized_options),
+                    });
+                }
             }
         }
-
-        Ok(None)
     }
 
-    /// Deterministically searches random boards derived from `seed` until one satisfies `config`.
+    /// Deterministically searches random boards derived from `seed` until one qualifies from
+    /// `start`.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `config.validate()` fails.
-    pub fn hunt_with_seed(
-        &mut self,
-        config: &HuntConfig,
-        seed: u64,
-    ) -> Result<HuntedBoard, SolverError> {
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
+    pub fn hunt_with_seed(&mut self, start: Point, seed: u64) -> Result<HuntedBoard, SolverError> {
         let mut state = seed;
-        self.hunt(config, || splitmix64(&mut state))
+        self.hunt(start, || splitmix64(&mut state))
     }
 
-    /// Deterministically searches at most `max_attempts` random boards derived from `seed`.
+    /// Deterministically searches random boards derived from `seed` until one qualifies from
+    /// `start` or `timeout` expires, returning `Ok(None)` if timed out.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `config.validate()` fails.
-    pub fn hunt_with_seed_and_limit(
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
+    pub fn hunt_with_seed_with_timeout(
         &mut self,
-        config: &HuntConfig,
+        start: Point,
         seed: u64,
-        max_attempts: u64,
+        timeout: Duration,
     ) -> Result<Option<HuntedBoard>, SolverError> {
         let mut state = seed;
-        self.hunt_with_attempt_limit(config, max_attempts, || splitmix64(&mut state))
+        self.hunt_with_timeout(start, timeout, || splitmix64(&mut state))
+    }
+
+    /// Deterministically searches random boards derived from `seed` starting at `start` governed
+    /// by `options`, returning a [`HuntOutcome`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood.
+    pub fn hunt_with_seed_with_options(
+        &mut self,
+        start: Point,
+        seed: u64,
+        options: SolveOptions,
+    ) -> Result<HuntOutcome, SolverError> {
+        let mut state = seed;
+        self.hunt_with_options(start, options, || splitmix64(&mut state))
     }
 }
 
-/// Attempts to open and solve `game` from `start` within `max_steps` flood-fill rounds
-/// using `inferred` as a reusable cleared-cell buffer. Returns `false` if any guess is needed.
-fn is_no_guess(game: &mut Game, start: Point, max_steps: usize, inferred: &mut Vec<Point>) -> bool {
+enum CandidateEval {
+    Qualified,
+    Rejected,
+    Interrupted,
+}
+
+/// Evaluates whether `game` is completely solvable without guessing from `start` within
+/// `max_rounds` flood-fill rounds while deducting work and deadline checks from `budget`.
+///
+/// # Entry Preconditions
+/// - `game` holds a freshly reset [`Board`] with an unrevealed [`MineField`] (`opened_count == 0`).
+/// - `start` has a mine-free 3×3 neighborhood (`Opened(0)`).
+///
+/// # Exit Postconditions
+/// - Returns `Qualified` if `game` reaches `is_won()` using [`SolveLevel::Complete`] without
+///   guessing.
+/// - Returns `Rejected` if the candidate stalls (requires a guess) before `budget` expires.
+/// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
+///   immediately rather than testing more candidates).
+/// - Leaves `inferred` cleared on exit.
+fn eval_no_guess(
+    game: &mut Game,
+    start: Point,
+    max_rounds: usize,
+    inferred: &mut Vec<Point>,
+    budget: &mut SolveBudget,
+) -> CandidateEval {
     game.expand_points([start]);
-    for _ in 0..max_steps {
+    for _ in 0..max_rounds {
         let field = game.mine_field();
         if field.is_won() {
-            return true;
+            inferred.clear();
+            return CandidateEval::Qualified;
         }
 
         inferred.clear();
         inferred.extend(field.inferred_safe_cells());
         if inferred.is_empty() {
-            if !field.solve_until_safe(SolveLevel::Complete) {
-                return false;
+            let (found_safe, interrupted) =
+                field.solve_until_safe_with_budget(SolveLevel::Complete, budget);
+            if interrupted {
+                return CandidateEval::Interrupted;
+            }
+            if !found_safe {
+                return CandidateEval::Rejected;
             }
             inferred.extend(field.inferred_safe_cells());
             if inferred.is_empty() {
-                return false;
+                return CandidateEval::Rejected;
             }
         }
 
         game.expand_points(inferred.drain(..));
     }
-    false
+    inferred.clear();
+    CandidateEval::Rejected
 }
 
 #[cfg(test)]
@@ -367,12 +571,12 @@ mod tests {
 
     #[test]
     fn test_hunt_no_guess_board_is_solvable_and_deterministic() {
-        let mut hunter = BoardHunter::new();
-        let config = HuntConfig::no_guess(16, 16, 40, Point::new(8, 8));
+        let mut hunter = BoardHunter::no_guess(16, 16, 40).unwrap();
+        let start = Point::new(8, 8);
 
-        let board_a = hunter.hunt_with_seed(&config, 123).unwrap();
-        let mut hunter_b = BoardHunter::new();
-        let board_b = hunter_b.hunt_with_seed(&config, 123).unwrap();
+        let board_a = hunter.hunt_with_seed(start, 123).unwrap();
+        let mut hunter_b = BoardHunter::no_guess(16, 16, 40).unwrap();
+        let board_b = hunter_b.hunt_with_seed(start, 123).unwrap();
 
         assert_eq!(board_a, board_b);
         assert_eq!(board_a.board(), board_b.board());
@@ -392,50 +596,80 @@ mod tests {
     }
 
     #[test]
-    fn test_hunt_expert_corner_and_reuse_across_dimensions() {
-        let mut hunter = BoardHunter::new();
-        let corner_cfg = HuntConfig::no_guess(30, 16, 99, Point::new(0, 0));
-        let corner_board = hunter.hunt_with_seed(&corner_cfg, 7).unwrap();
+    fn test_hunt_expert_corner_and_reuse_across_starts_and_mines() {
+        let mut corner_hunter = BoardHunter::no_guess(30, 16, 99).unwrap();
+        let corner_board = corner_hunter.hunt_with_seed(Point::new(0, 0), 7).unwrap();
         verify_no_guess_playable(&corner_board);
 
-        let small_cfg = HuntConfig::no_guess(9, 9, 10, Point::new(4, 4));
-        let small_board = hunter.hunt_with_seed(&small_cfg, 99).unwrap();
+        let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+        let small_board = hunter.hunt_with_seed(Point::new(4, 4), 99).unwrap();
         verify_no_guess_playable(&small_board);
         let small_start = small_board.start();
         assert_eq!(
             small_board.into_game().cell_value(small_start),
             CellValue::Opened(0)
         );
+
+        // Adjusting mine_count and criteria reuses the same hunter without reallocation.
+        hunter.set_mine_count(12).unwrap();
+        hunter.set_criteria(HuntCriteria::default());
+        assert_eq!(hunter.mine_count(), 12);
+        let denser_board = hunter.hunt_with_seed(Point::new(0, 0), 5).unwrap();
+        verify_no_guess_playable(&denser_board);
     }
 
     #[test]
-    fn test_hunt_attempt_limit_and_validation_errors() {
-        let mut hunter = BoardHunter::new();
-        let cfg = HuntConfig::no_guess(9, 9, 10, Point::new(4, 4));
-        assert_eq!(hunter.hunt_with_seed_and_limit(&cfg, 0, 0).unwrap(), None);
+    fn test_hunt_options_timeout_and_validation_errors() {
+        let start = Point::new(4, 4);
+        let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+        assert_eq!(hunter.width(), 9);
+        assert_eq!(hunter.height(), 9);
+        assert_eq!(hunter.mine_count(), 10);
+        assert_eq!(hunter.criteria(), HuntCriteria::no_guess());
+
+        let zero_work = hunter
+            .hunt_with_seed_with_options(start, 0, SolveOptions::new().with_max_work(0))
+            .unwrap();
+        assert_eq!(zero_work.board(), None);
+        assert_eq!(zero_work.attempts(), 0);
+        assert!(zero_work.was_interrupted());
+        assert_eq!(zero_work.remaining_work(), Some(0));
 
         assert_eq!(
-            hunter.hunt_with_seed(&HuntConfig::no_guess(0, 5, 1, Point::new(0, 0)), 0),
-            Err(SolverError::AreaTooSmall)
+            BoardHunter::no_guess(0, 5, 1).unwrap_err(),
+            SolverError::AreaTooSmall
         );
         assert_eq!(
-            hunter.hunt_with_seed(&HuntConfig::no_guess(5, 5, 1, Point::new(5, 0)), 0),
-            Err(SolverError::CoordinatesOutOfBounds {
-                p: Point::new(5, 0),
-                width: 5,
-                height: 5,
-            })
-        );
-        assert_eq!(
-            hunter.hunt_with_seed(&HuntConfig::no_guess(4, 4, 17, Point::new(0, 0)), 0),
-            Err(SolverError::MineCountTooLarge {
+            BoardHunter::no_guess(4, 4, 17).unwrap_err(),
+            SolverError::MineCountTooLarge {
                 mine_count: 17,
                 width: 4,
                 height: 4,
+            }
+        );
+
+        assert_eq!(
+            hunter.hunt_with_seed(Point::new(9, 0), 0),
+            Err(SolverError::CoordinatesOutOfBounds {
+                p: Point::new(9, 0),
+                width: 9,
+                height: 9,
             })
         );
         assert_eq!(
-            hunter.hunt_with_seed(&HuntConfig::no_guess(4, 4, 8, Point::new(1, 1)), 0),
+            hunter.set_mine_count(82),
+            Err(SolverError::MineCountTooLarge {
+                mine_count: 82,
+                width: 9,
+                height: 9,
+            })
+        );
+        assert_eq!(hunter.mine_count(), 10);
+
+        // Corner vs interior reserved region check on a 4x4 hunter:
+        let mut hunter_4x4 = BoardHunter::no_guess(4, 4, 8).unwrap();
+        assert_eq!(
+            hunter_4x4.hunt_with_seed(Point::new(1, 1), 0),
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 8,
                 available: 7,
@@ -444,38 +678,68 @@ mod tests {
             })
         );
 
-        // HuntConfig::validate / with_criteria, BoardHunter::hunt, From<HuntedBoard>, and Display
-        let tiny_cfg = HuntConfig::no_guess(3, 3, 1, Point::new(1, 1));
-        assert_eq!(
-            tiny_cfg.validate(),
-            Err(SolverError::TooManyMinesForReservedRegion {
-                mine_count: 1,
-                available: 0,
-                width: 3,
-                height: 3,
-            })
-        );
-
         let mut rng_state = 12345u64;
         let mut next = || crate::solver::utils::splitmix64(&mut rng_state);
-        let cfg = HuntConfig::no_guess(9, 9, 10, Point::new(4, 4))
-            .with_criteria(HuntCriteria::no_guess());
-        assert_eq!(cfg.validate(), Ok(()));
-        let hunted = hunter.hunt(&cfg, &mut next).unwrap();
+        let hunted = hunter.hunt(start, &mut next).unwrap();
         assert_eq!(hunted.to_string(), hunted.board().to_string());
         let expected_board = hunted.board().clone();
-        let converted: Board = hunted.into();
+        let converted: Board = hunted.clone().into();
         assert_eq!(converted, expected_board);
 
-        // Non-zero max_attempts exhaustion returns Ok(None).
-        let hard_cfg = HuntConfig::no_guess(8, 8, 25, Point::new(0, 0));
+        // Bounded hunt finds the exact same board as `hunt_with_seed` when given ample budget and
+        // preserves remaining work + duration for subsequent calls.
+        let bounded = hunter
+            .hunt_with_seed_with_options(
+                start,
+                7,
+                SolveOptions::new()
+                    .with_max_work(10_000)
+                    .with_max_duration(Duration::from_secs(5)),
+            )
+            .unwrap();
+        let expected_7 = hunter.hunt_with_seed(start, 7).unwrap();
+        assert_eq!(bounded.board(), Some(&expected_7));
+        assert!(!bounded.was_interrupted());
+        assert_eq!(bounded.attempts(), expected_7.attempts());
+        let rem_work = bounded.remaining_work().unwrap();
+        assert!(rem_work < 10_000);
+        assert!(bounded.remaining_duration().is_some());
+
+        // Chaining `remaining_options()` to a second hunt consumes further work from `rem_work`.
+        let chained = hunter
+            .hunt_with_seed_with_options(start, 8, bounded.remaining_options())
+            .unwrap();
+        assert!(chained.board().is_some());
+        assert!(chained.remaining_work().unwrap() < rem_work);
+
+        // Immediate timeout and tight work budget on a dense board return interrupted `None`.
+        let mut hard_hunter = BoardHunter::no_guess(8, 8, 25).unwrap();
         assert_eq!(
-            hunter.hunt_with_seed_and_limit(&hard_cfg, 1, 1).unwrap(),
+            hard_hunter
+                .hunt_with_seed_with_timeout(Point::new(0, 0), 1, Duration::ZERO)
+                .unwrap(),
             None
         );
         assert_eq!(
-            hunter.hunt_with_attempt_limit(&hard_cfg, 2, next).unwrap(),
+            hard_hunter
+                .hunt_with_timeout(Point::new(0, 0), Duration::ZERO, &mut next)
+                .unwrap(),
             None
+        );
+        let tiny_hard = hard_hunter
+            .hunt_with_seed_with_options(Point::new(0, 0), 1, SolveOptions::new().with_max_work(5))
+            .unwrap();
+        assert_eq!(tiny_hard.board(), None);
+        assert!(tiny_hard.was_interrupted());
+        assert!(tiny_hard.attempts() >= 1);
+        assert_eq!(tiny_hard.remaining_work(), Some(0));
+
+        // Ample timeout returns Some qualifying board.
+        assert!(
+            hunter
+                .hunt_with_seed_with_timeout(start, 7, Duration::from_secs(5))
+                .unwrap()
+                .is_some()
         );
     }
 }
