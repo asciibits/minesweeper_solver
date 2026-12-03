@@ -2,7 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{CellValue, FieldBuilder, InferredValue, MineField, Point};
+use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
@@ -18,10 +18,8 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             y: rng.random_range(0..height),
         };
         let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
-                rng.next_u64()
-            })
-            .unwrap();
+            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
+                .unwrap();
         builder.expand_points([start_pt]);
         if builder.safe_frontier_hint().is_some() {
             boards.push(builder.into_mine_field());
@@ -106,7 +104,7 @@ fn create_random_strip_boards(
         let mut rng = StdRng::seed_from_u64(seed);
         seed += 1;
         candidates.shuffle(&mut rng);
-        let mut builder = FieldBuilder::from_points(
+        let mut builder = Game::from_points(
             width,
             height,
             candidates[..mine_count as usize].iter().copied(),
@@ -143,10 +141,8 @@ fn create_midgame_dense_boards(
             y: rng.random_range(0..height),
         };
         let mut builder =
-            FieldBuilder::random_with_zero_region(width, height, mine_count, start_pt, || {
-                rng.next_u64()
-            })
-            .unwrap();
+            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
+                .unwrap();
         builder.expand_points([start_pt]);
 
         while boards.len() < count {
@@ -267,7 +263,7 @@ fn create_u128_strip_boards(count: usize, width: u32, height: u32) -> Vec<MineFi
             }
         }
 
-        let mut builder = FieldBuilder::from_points(width, height, mines).unwrap();
+        let mut builder = Game::from_points(width, height, mines).unwrap();
         builder.expand_points([Point { x: 0, y: 0 }]);
         boards.push(builder.into_mine_field());
     }

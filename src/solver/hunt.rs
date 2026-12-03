@@ -3,7 +3,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::CellValue;
-use crate::solver::{Board, Point, SolverError, field_builder::FieldBuilder, utils::splitmix64};
+use crate::solver::{Board, Point, SolverError, game::Game, utils::splitmix64};
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
@@ -165,11 +165,18 @@ impl HuntedBoard {
         self.board.mines()
     }
 
-    /// Converts this board into a [`FieldBuilder`] initialized to all unknown cells (ready for
+    /// Converts this board into a [`Game`] initialized with playable cells unknown (ready for
     /// `expand_points([board.start()])` or step-by-step replay).
     #[inline]
-    pub fn to_field_builder(&self) -> FieldBuilder {
-        self.board.to_field_builder()
+    pub fn to_game(&self) -> Game {
+        self.board.to_game()
+    }
+
+    /// Consumes `self` and converts the underlying [`Board`] into a [`Game`] initialized with
+    /// playable cells unknown without cloning.
+    #[inline]
+    pub fn into_game(self) -> Game {
+        self.board.into_game()
     }
 }
 
@@ -199,7 +206,7 @@ impl Display for HuntedBoard {
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct BoardHunter {
-    builder: Option<FieldBuilder>,
+    game: Option<Game>,
     inferred: Vec<Point>,
 }
 
@@ -239,18 +246,18 @@ impl BoardHunter {
 
         let max_steps = (config.width * config.height) as usize;
         for attempt in 1..=max_attempts {
-            let b = match self.builder.as_mut() {
-                Some(b) => {
-                    b.reset_random_with_zero_region(
+            let game = match self.game.as_mut() {
+                Some(game) => {
+                    game.reset_random_with_zero_region(
                         config.width,
                         config.height,
                         config.mine_count,
                         config.start,
                         &mut next_u64,
                     )?;
-                    b
+                    game
                 }
-                None => self.builder.insert(FieldBuilder::random_with_zero_region(
+                None => self.game.insert(Game::random_with_zero_region(
                     config.width,
                     config.height,
                     config.mine_count,
@@ -259,9 +266,9 @@ impl BoardHunter {
                 )?),
             };
 
-            if is_no_guess(b, config.start, max_steps, &mut self.inferred) {
+            if is_no_guess(game, config.start, max_steps, &mut self.inferred) {
                 return Ok(Some(HuntedBoard {
-                    board: b.board().clone(),
+                    board: game.board().clone(),
                     start: config.start,
                     attempts: attempt,
                 }));
@@ -301,17 +308,12 @@ impl BoardHunter {
     }
 }
 
-/// Attempts to open and solve `builder` from `start` within `max_steps` flood-fill rounds
+/// Attempts to open and solve `game` from `start` within `max_steps` flood-fill rounds
 /// using `inferred` as a reusable cleared-cell buffer. Returns `false` if any guess is needed.
-fn is_no_guess(
-    builder: &mut FieldBuilder,
-    start: Point,
-    max_steps: usize,
-    inferred: &mut Vec<Point>,
-) -> bool {
-    builder.expand_points([start]);
+fn is_no_guess(game: &mut Game, start: Point, max_steps: usize, inferred: &mut Vec<Point>) -> bool {
+    game.expand_points([start]);
     for _ in 0..max_steps {
-        let field = builder.mine_field();
+        let field = game.mine_field();
         if field.is_won() {
             return true;
         }
@@ -328,7 +330,7 @@ fn is_no_guess(
             }
         }
 
-        builder.expand_points(inferred.drain(..));
+        game.expand_points(inferred.drain(..));
     }
     false
 }
@@ -341,25 +343,25 @@ mod tests {
         assert_eq!(board.cell_value(board.start()), CellValue::Opened(0));
         assert_eq!(board.mines().count(), board.mine_count() as usize);
 
-        let mut builder = board.to_field_builder();
-        builder.expand_points([board.start()]);
+        let mut game = board.to_game();
+        game.expand_points([board.start()]);
         loop {
-            if builder.mine_field().is_won() {
+            if game.mine_field().is_won() {
                 break;
             }
-            let mut safe: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
+            let mut safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
             if safe.is_empty() {
                 assert!(
-                    builder.mine_field().solve_until_safe(),
+                    game.mine_field().solve_until_safe(),
                     "hunted board stalled and required a guess"
                 );
-                safe = builder.mine_field().inferred_safe_cells().collect();
+                safe = game.mine_field().inferred_safe_cells().collect();
             }
             assert!(!safe.is_empty());
             for &pt in &safe {
                 assert!(!board.is_mine(pt));
             }
-            builder.expand_points(safe);
+            game.expand_points(safe);
         }
     }
 
@@ -377,14 +379,14 @@ mod tests {
         assert!(board_a.attempts() >= 1);
         verify_no_guess_playable(&board_a);
 
-        // Display output should round-trip via Board::from_spec and FieldBuilder::from_spec.
+        // Display output should round-trip via Board::from_spec and Game::from_spec.
         let reparsed = Board::from_spec(&board_a.to_string());
         assert_eq!(&reparsed, board_a.board());
-        let reparsed_builder = FieldBuilder::from_spec(&board_a.to_string());
+        let reparsed_game = Game::from_spec(&board_a.to_string());
         for y in 0..board_a.height() {
             for x in 0..board_a.width() {
                 let pt = Point::new(x, y);
-                assert_eq!(reparsed_builder.cell_value(pt), board_a.cell_value(pt));
+                assert_eq!(reparsed_game.cell_value(pt), board_a.cell_value(pt));
             }
         }
     }
@@ -399,6 +401,11 @@ mod tests {
         let small_cfg = HuntConfig::no_guess(9, 9, 10, Point::new(4, 4));
         let small_board = hunter.hunt_with_seed(&small_cfg, 99).unwrap();
         verify_no_guess_playable(&small_board);
+        let small_start = small_board.start();
+        assert_eq!(
+            small_board.into_game().cell_value(small_start),
+            CellValue::Opened(0)
+        );
     }
 
     #[test]
