@@ -82,15 +82,123 @@ pub(crate) mod api {
         }
     }
 
-    /// What the solver has deduced about a [`CellValue::Unknown`] cell.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// Reasoning depth required by [`MineField`](crate::MineField) to deduce an inference.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u8)]
+    #[non_exhaustive]
+    pub enum SolveLevel {
+        /// Fast single-clue deductions where all remaining unknown neighbors are forced mines or
+        /// safe.
+        Basic = 1,
+        /// Constraint-subset deductions across overlapping clues.
+        ///
+        /// Currently a placeholder that produces no additional deductions beyond
+        /// [`SolveLevel::Basic`].
+        Subset = 2,
+        /// Exhaustive constraint solving across connected frontier regions and global mine counts
+        /// (without computing marginal probabilities).
+        Complete = 3,
+    }
+
+    impl SolveLevel {
+        pub(crate) const COUNT: usize = 3;
+
+        #[inline]
+        pub(crate) const fn index(self) -> usize {
+            (self as u8 - 1) as usize
+        }
+    }
+
+    /// Per-[`SolveLevel`] accounting of deductions made over a [`MineField`](crate::MineField)'s
+    /// lifetime.
+    ///
+    /// Counts are recorded when unknown cells are newly inferred, preserved when confirmed by user
+    /// reveals, and decremented if stale inferences are invalidated by inconsistent edits.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct InferenceStats {
+        pub(super) safe_by_level: [u32; SolveLevel::COUNT],
+        pub(super) mine_by_level: [u32; SolveLevel::COUNT],
+    }
+
+    impl InferenceStats {
+        /// Number of safe cell inferences made at `level`.
+        #[inline]
+        pub const fn safe_count(&self, level: SolveLevel) -> u32 {
+            self.safe_by_level[level.index()]
+        }
+
+        /// Number of mine inferences made at `level`.
+        #[inline]
+        pub const fn mine_count(&self, level: SolveLevel) -> u32 {
+            self.mine_by_level[level.index()]
+        }
+
+        /// Total inferences (safe + mine) made at `level`.
+        #[inline]
+        pub const fn count(&self, level: SolveLevel) -> u32 {
+            self.safe_by_level[level.index()] + self.mine_by_level[level.index()]
+        }
+
+        /// Total safe cell inferences across all solve levels.
+        #[inline]
+        pub fn total_safe(&self) -> u32 {
+            self.safe_by_level.iter().sum()
+        }
+
+        /// Total mine inferences across all solve levels.
+        #[inline]
+        pub fn total_mines(&self) -> u32 {
+            self.mine_by_level.iter().sum()
+        }
+
+        /// Total inferences across all solve levels.
+        #[inline]
+        pub fn total(&self) -> u32 {
+            self.total_safe() + self.total_mines()
+        }
+    }
+
+    /// What the solver has deduced about a [`CellValue::Unknown`] cell, along with the
+    /// [`SolveLevel`] that produced it.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub enum InferredValue {
         /// Nothing has been deduced.
+        #[default]
         None,
-        /// The cell is certainly not a mine.
-        Safe,
-        /// The cell is certainly a mine.
-        Mine,
+        /// The cell is certainly not a mine, deduced at the given [`SolveLevel`].
+        Safe(SolveLevel),
+        /// The cell is certainly a mine, deduced at the given [`SolveLevel`].
+        Mine(SolveLevel),
+    }
+
+    impl InferredValue {
+        /// Returns `true` if nothing has been deduced.
+        #[inline]
+        pub const fn is_none(self) -> bool {
+            matches!(self, Self::None)
+        }
+
+        /// Returns `true` if the cell is deduced safe at any [`SolveLevel`].
+        #[inline]
+        pub const fn is_safe(self) -> bool {
+            matches!(self, Self::Safe(_))
+        }
+
+        /// Returns `true` if the cell is deduced to be a mine at any [`SolveLevel`].
+        #[inline]
+        pub const fn is_mine(self) -> bool {
+            matches!(self, Self::Mine(_))
+        }
+
+        /// Returns the [`SolveLevel`] that produced this inference, or `None` for
+        /// [`InferredValue::None`].
+        #[inline]
+        pub const fn level(self) -> Option<SolveLevel> {
+            match self {
+                Self::None => None,
+                Self::Safe(level) | Self::Mine(level) => Some(level),
+            }
+        }
     }
 
     /// A cell on the Minesweeper board paired with what the solver has inferred about it.
@@ -118,12 +226,41 @@ pub(crate) mod api {
     }
 }
 
-pub(super) use api::{BoardCell, Cell as UserCell, CellValue as UserCellValue, InferredValue};
+pub(super) use api::{
+    BoardCell, Cell as UserCell, CellValue as UserCellValue, InferenceStats, InferredValue,
+    SolveLevel,
+};
+
+impl InferenceStats {
+    #[inline]
+    pub(super) fn record(&mut self, value: CellValue, level: SolveLevel) {
+        if value == CellValue::CLEARED {
+            self.safe_by_level[level.index()] += 1;
+        } else if value == CellValue::FLAGGED {
+            self.mine_by_level[level.index()] += 1;
+        } else {
+            debug_assert!(false, "unexpected inferred CellValue {value}");
+        }
+    }
+
+    #[inline]
+    pub(super) fn unrecord(&mut self, value: CellValue, level: SolveLevel) {
+        if value == CellValue::CLEARED {
+            self.safe_by_level[level.index()] = self.safe_by_level[level.index()].saturating_sub(1);
+        } else if value == CellValue::FLAGGED {
+            self.mine_by_level[level.index()] = self.mine_by_level[level.index()].saturating_sub(1);
+        }
+    }
+}
 
 impl BoardCell {
     #[inline]
-    pub(super) fn from_cell_value(point: Point, value: CellValue) -> Self {
-        let (value, inferred) = value.into_user_state();
+    pub(super) fn from_cell_state(
+        point: Point,
+        value: CellValue,
+        inferred_level: Option<SolveLevel>,
+    ) -> Self {
+        let (value, inferred) = value.into_user_state(inferred_level);
         Self {
             point,
             value,
@@ -404,8 +541,8 @@ impl From<BoardCell> for CellValue {
         match (cell.value, cell.inferred) {
             (UserCellValue::Mine, InferredValue::None) => CellValue::MINE,
             (UserCellValue::Wall, InferredValue::None) => CellValue::WALL,
-            (UserCellValue::Unknown, InferredValue::Mine) => CellValue::FLAGGED,
-            (UserCellValue::Unknown, InferredValue::Safe) => CellValue::CLEARED,
+            (UserCellValue::Unknown, InferredValue::Mine(_)) => CellValue::FLAGGED,
+            (UserCellValue::Unknown, InferredValue::Safe(_)) => CellValue::CLEARED,
             (UserCellValue::Unknown, InferredValue::None) => CellValue::UNKNOWN,
             (UserCellValue::Opened(c), _) => CellValue::for_mine_count(c),
             _ => unreachable!(),
@@ -415,12 +552,21 @@ impl From<BoardCell> for CellValue {
 
 impl CellValue {
     #[inline]
-    pub(super) fn into_user_state(self) -> (UserCellValue, InferredValue) {
+    pub(super) fn into_user_state(
+        self,
+        inferred_level: Option<SolveLevel>,
+    ) -> (UserCellValue, InferredValue) {
         match self {
             CellValue::MINE => (UserCellValue::Mine, InferredValue::None),
             CellValue::WALL => (UserCellValue::Wall, InferredValue::None),
-            CellValue::FLAGGED => (UserCellValue::Unknown, InferredValue::Mine),
-            CellValue::CLEARED => (UserCellValue::Unknown, InferredValue::Safe),
+            CellValue::FLAGGED => (
+                UserCellValue::Unknown,
+                InferredValue::Mine(inferred_level.unwrap_or(SolveLevel::Basic)),
+            ),
+            CellValue::CLEARED => (
+                UserCellValue::Unknown,
+                InferredValue::Safe(inferred_level.unwrap_or(SolveLevel::Basic)),
+            ),
             CellValue::UNKNOWN => (UserCellValue::Unknown, InferredValue::None),
             c => (UserCellValue::Opened(c.0 & 0xf), InferredValue::None),
         }
@@ -938,7 +1084,7 @@ mod tests {
         let api_cell = api::Cell::new(Point::new(2, 3));
         assert_eq!(api_cell.value, UserCellValue::Unknown);
         assert_eq!(api_cell.to_string(), "(2, 3): Unknown");
-        let board_cell = BoardCell::from_cell_value(Point::new(1, 2), CellValue::FLAGGED);
+        let board_cell = BoardCell::from_cell_state(Point::new(1, 2), CellValue::FLAGGED, None);
         assert_eq!(
             api::Cell::from(board_cell),
             api::Cell {
@@ -1006,21 +1152,36 @@ mod tests {
             UserCellValue::Opened(8),
         ] {
             let internal: CellValue = user_value.into();
-            let with_inference = BoardCell::from_cell_value(Point::default(), internal);
+            let with_inference = BoardCell::from_cell_state(Point::default(), internal, None);
             assert_eq!(with_inference.value, user_value);
             assert_eq!(with_inference.inferred, InferredValue::None);
             assert_eq!(CellValue::from(with_inference), internal);
         }
 
-        let inferred_mine = BoardCell::from_cell_value(Point::default(), CellValue::FLAGGED);
+        let inferred_mine = BoardCell::from_cell_state(
+            Point::default(),
+            CellValue::FLAGGED,
+            Some(SolveLevel::Subset),
+        );
         assert_eq!(inferred_mine.value, UserCellValue::Unknown);
-        assert_eq!(inferred_mine.inferred, InferredValue::Mine);
+        assert_eq!(
+            inferred_mine.inferred,
+            InferredValue::Mine(SolveLevel::Subset)
+        );
         assert_eq!(CellValue::from(inferred_mine), CellValue::FLAGGED);
 
-        let inferred_safe = BoardCell::from_cell_value(Point::default(), CellValue::CLEARED);
+        let inferred_safe = BoardCell::from_cell_state(
+            Point::default(),
+            CellValue::CLEARED,
+            Some(SolveLevel::Complete),
+        );
         assert_eq!(inferred_safe.value, UserCellValue::Unknown);
-        assert_eq!(inferred_safe.inferred, InferredValue::Safe);
+        assert_eq!(
+            inferred_safe.inferred,
+            InferredValue::Safe(SolveLevel::Complete)
+        );
         assert_eq!(CellValue::from(inferred_safe), CellValue::CLEARED);
+        assert_eq!(std::mem::size_of::<Option<SolveLevel>>(), 1);
     }
 
     #[test]

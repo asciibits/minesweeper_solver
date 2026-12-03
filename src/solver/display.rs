@@ -53,11 +53,11 @@ impl<'a> ColoredMineField<'a> {
                 write!(f, "{}", "  ".on_white())?;
             }
             let cell = self.field.cells[idx].value;
-            let (user_value, inferred) = cell.into_user_state();
+            let (user_value, inferred) = cell.into_user_state(None);
             let printable = match (user_value, inferred) {
                 (UserCellValue::Unknown, InferredValue::None) => " ".on_bright_black(),
-                (UserCellValue::Unknown, InferredValue::Mine) => " ".on_bright_red(),
-                (UserCellValue::Unknown, InferredValue::Safe) => " ".on_green(),
+                (UserCellValue::Unknown, InferredValue::Mine(_)) => " ".on_bright_red(),
+                (UserCellValue::Unknown, InferredValue::Safe(_)) => " ".on_green(),
                 (UserCellValue::Mine, _) => " ".on_bright_red(),
                 (UserCellValue::Wall, _) => " ".on_white(),
                 (UserCellValue::Opened(c), _) => match c {
@@ -73,7 +73,7 @@ impl<'a> ColoredMineField<'a> {
                 },
             };
 
-            let printable = if inferred == InferredValue::None
+            let printable = if inferred.is_none()
                 && let Some(&i) = partition_ids.get(&self.field.cells[idx].partition_id)
             {
                 match i % 3 {
@@ -357,7 +357,7 @@ mod tests {
              0123@@
              45678.",
         );
-        field.solve();
+        field.calculate_probabilities();
         let colored = format!("{}", ColoredMineField { field: &field });
 
         // Header contains 1-based column indices (1..=6) and Unicode top border
@@ -375,7 +375,7 @@ mod tests {
 
         // Partitioned + inferred mine + walls board hits partition coloring and footer walls
         let mut partitioned = MineField::create("121@.1.\n@@@.@..");
-        partitioned.solve();
+        partitioned.calculate_probabilities();
         let part_colored = format!(
             "{}",
             ColoredMineField {
@@ -397,7 +397,7 @@ mod tests {
              .1.1.
              .....",
         );
-        field.solve();
+        field.calculate_probabilities();
         let details = format!("{:#}", DetailMineField(&field));
         assert!(details.contains("MineField (5x2, 2*)"));
         assert!(details.contains("pending: ["));

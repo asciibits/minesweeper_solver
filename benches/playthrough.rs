@@ -2,7 +2,9 @@
 
 extern crate test;
 
-use minesweeper_solver::{Board, Cell, CellValue, InferredValue, MineField, Point};
+use minesweeper_solver::{
+    Board, Cell, CellValue, InferredValue, MineField, Point, SolveLevel, SolveOptions,
+};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::hint::black_box;
 use test::Bencher;
@@ -19,7 +21,7 @@ const LARGE_EXPERT_DENSITY_MINES: u32 = 1700;
 
 // Large enough to cover all observed practical Expert / 100x100 games while bounding pathological
 // constraint snakes.
-const SOLVE_STEP_LIMIT: u64 = 500_000;
+const SOLVE_WORK_LIMIT: u64 = 500_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GameOutcome {
@@ -233,7 +235,7 @@ fn play_board(
 
         scratch.inferred.clear();
         scratch.inferred.extend(field.inferred_safe_cells());
-        if scratch.inferred.is_empty() && field.solve_until_safe() {
+        if scratch.inferred.is_empty() && field.solve_until_safe(SolveLevel::Complete) {
             scratch.inferred.extend(field.inferred_safe_cells());
         }
 
@@ -244,7 +246,9 @@ fn play_board(
             continue;
         }
 
-        field.solve_with_step_limit(SOLVE_STEP_LIMIT);
+        field.calculate_probabilities_with_options(
+            SolveOptions::new().with_max_work(SOLVE_WORK_LIMIT),
+        );
         scratch.inferred.extend(field.inferred_safe_cells());
         if !scratch.inferred.is_empty() {
             if scratch.expand_and_reveal(field, &board.values, true, None, &mut remaining_safe) {
