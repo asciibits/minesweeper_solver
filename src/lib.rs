@@ -10,7 +10,7 @@
 //! # Quick Start
 //!
 //! ```
-//! use minesweeper_solver::{BoardHunter, HuntConfig, Point};
+//! use minesweeper_solver::{BoardHunter, HuntConfig, Point, SolveLevel};
 //!
 //! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
 //! let mut hunter = BoardHunter::new();
@@ -23,7 +23,7 @@
 //! let mut game = hunted.into_game();
 //! game.expand_points([start]);
 //! while !game.mine_field().is_won() {
-//!     assert!(game.mine_field().solve_until_safe());
+//!     assert!(game.mine_field().solve_until_safe(SolveLevel::Complete));
 //!     let safe: Vec<_> = game.mine_field().inferred_safe_cells().collect();
 //!     game.expand_points(safe);
 //! }
@@ -58,8 +58,8 @@ mod solver;
 
 pub use solver::{
     Board, BoardHunter, CellProbability, FrontierCell, HuntConfig, HuntCriteria, HuntedBoard,
-    MineField, SolverError,
-    cell::api::{BoardCell, Cell, CellValue, InferredValue},
+    MineField, SolveOptions, SolveOutcome, SolverError,
+    cell::api::{BoardCell, Cell, CellValue, InferenceStats, InferredValue, SolveLevel},
     game::Game,
     grid::Point,
 };

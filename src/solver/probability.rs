@@ -51,6 +51,16 @@ pub struct FrontierCell {
 }
 
 impl Partition {
+    /// Populates cached per-cell marginal probabilities for `self` using `density` weighting.
+    ///
+    /// Preconditions:
+    /// - `cells` reflects the current visible board state for every member in `self`.
+    ///
+    /// Postconditions:
+    /// - If `self.stats()` is `None`, clears cached probabilities on `self`.
+    /// - Otherwise, stores an entry in `self.probabilities` for each un-inferred unknown member:
+    ///   [`CellProbability::Exact`] when `stats.is_complete()` has a single valid mine count, or
+    ///   [`CellProbability::Estimated`] otherwise (bounded to `0.0..=1.0`).
     pub(super) fn cache_density_probabilities(&mut self, cells: &[Cell], density: f64) {
         let Some(stats) = self.stats() else {
             self.clear_probabilities();
@@ -232,6 +242,16 @@ impl PartitionStatsByMineCount {
     /// Estimates per-cell mine probabilities by weighting each mine-count bucket `m` in
     /// `log2` space using prior `density` (`(p/(1-p))^m * n`), marking results exact only when a
     /// complete partition has a single valid mine count and `exact_if_single_count` is `true`.
+    ///
+    /// Preconditions:
+    /// - `self.stats_by_mine_count` contains non-empty valid mine-count buckets matching
+    ///   `self.unknown_members`.
+    ///
+    /// Postconditions:
+    /// - Invokes `visit(idx, prob, is_exact)` once per still-`UNKNOWN` cell in
+    ///   `self.unknown_members` with `prob` clamped to `0.0..=1.0` (skipped when no unknown
+    ///   members remain or `tally_buckets` is empty); `is_exact` is `true` only when
+    ///   `self.is_complete() && exact_if_single_count` and exactly one mine-count bucket exists.
     pub(super) fn visit_density_weighted_probabilities(
         &self,
         cells: &[Cell],
@@ -508,8 +528,8 @@ pub(super) struct ExactGlobalOutcome {
     pub(super) forced_exterior_value: Option<CellValue>,
 }
 
-/// Computes exact global-mine-count forced deductions across all completed partitions (`parts`),
-/// returning `None` if no valid global mine assignment exists.
+/// Computes exact global-mine-count forced deductions and marginal probabilities across all
+/// completed partitions (`parts`), returning `None` if no valid global mine assignment exists.
 ///
 /// - `cells`: backing board slice used to read remaining un-flagged unknown counts.
 /// - `remaining_mines_all_unknowns`: total board mines not yet accounted for by `Mine`/`FLAGGED`.
@@ -517,7 +537,23 @@ pub(super) struct ExactGlobalOutcome {
 /// - `calculate_probabilities`: when `true`, computes and caches exact marginal probabilities on
 ///   each partition as well as the common exterior probability.
 ///
-/// Precondition: every partition in `parts` has `complete == true`.
+/// Preconditions:
+/// - Every partition in `parts` has `stats().is_some_and(|s| s.is_complete())`.
+/// - `exterior_unknowns` equals the count of `UNKNOWN` cells not belonging to any partition.
+///
+/// Postconditions:
+/// - Returns `None` if no global mine assignment is satisfiable across partitions + exterior; in
+///   that case partition probability caches may be partially skipped and the caller is responsible
+///   for clearing cached probabilities on `MineField`.
+/// - Returns `Some(ExactGlobalOutcome)` when satisfiable:
+///   - `forced_partition_cells` / `forced_exterior_value` list every cell guaranteed safe or mine
+///     by global mine-count coupling (already reflected consistently in each `Exact` probability).
+///   - When `calculate_probabilities == true`, every partition in `parts` has up-to-date cached
+///     [`CellProbability::Exact`] entries for its remaining unknown members (empty for solved
+///     partitions), and `exterior_probability` is `Exact` iff `exterior_unknowns > 0` (else
+///     `NotCalculated`).
+///   - When `calculate_probabilities == false`, skips leave-one-out log2 probability weighting and
+///     returns `exterior_probability == CellProbability::NotCalculated`.
 pub(super) fn populate_exact_probabilities<'a>(
     parts: impl IntoIterator<Item = &'a mut Partition>,
     cells: &[Cell],

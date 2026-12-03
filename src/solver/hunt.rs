@@ -3,7 +3,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::CellValue;
-use crate::solver::{Board, Point, SolverError, game::Game, utils::splitmix64};
+use crate::solver::{Board, Point, SolveLevel, SolverError, game::Game, utils::splitmix64};
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
@@ -321,7 +321,7 @@ fn is_no_guess(game: &mut Game, start: Point, max_steps: usize, inferred: &mut V
         inferred.clear();
         inferred.extend(field.inferred_safe_cells());
         if inferred.is_empty() {
-            if !field.solve_until_safe() {
+            if !field.solve_until_safe(SolveLevel::Complete) {
                 return false;
             }
             inferred.extend(field.inferred_safe_cells());
@@ -352,7 +352,7 @@ mod tests {
             let mut safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
             if safe.is_empty() {
                 assert!(
-                    game.mine_field().solve_until_safe(),
+                    game.mine_field().solve_until_safe(SolveLevel::Complete),
                     "hunted board stalled and required a guess"
                 );
                 safe = game.mine_field().inferred_safe_cells().collect();

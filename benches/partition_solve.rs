@@ -2,7 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point};
+use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point, SolveLevel};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
@@ -146,6 +146,7 @@ fn create_midgame_dense_boards(
         builder.expand_points([start_pt]);
 
         while boards.len() < count {
+            builder.mine_field().solve(SolveLevel::Basic);
             let inferred: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
             if !inferred.is_empty() {
                 builder.expand_points(inferred);
@@ -158,7 +159,7 @@ fn create_midgame_dense_boards(
                 boards.push(builder.mine_field().clone());
             }
 
-            builder.mine_field().solve();
+            builder.mine_field().calculate_probabilities();
             let partition_safe: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
             if !partition_safe.is_empty() {
                 builder.expand_points(partition_safe);
@@ -278,7 +279,7 @@ fn bench_partition_solve_30x24_1000_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -291,7 +292,7 @@ fn bench_partition_solve_100x100_100_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -304,7 +305,7 @@ fn bench_partition_solve_midgame_30x24_200_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -317,7 +318,7 @@ fn bench_partition_solve_midgame_30x24_hard_50_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -330,7 +331,7 @@ fn bench_partition_solve_u128_complex_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -344,7 +345,7 @@ fn bench_partition_solve_strip_5x100_200_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });
@@ -359,7 +360,7 @@ fn bench_partition_solve_u128_strip_5x100_100_boards(b: &mut Bencher) {
     b.iter(|| {
         for template in &templates {
             let mut field = template.clone();
-            field.solve();
+            field.calculate_probabilities();
             black_box(field);
         }
     });

@@ -599,7 +599,8 @@ impl Game {
     }
 
     /// Returns the safest unknown, non-mine cell on the active frontier (lowest calculated mine
-    /// probability first when [`MineField::solve`] has been run, or row-major order otherwise).
+    /// probability first when [`MineField::calculate_probabilities`] has been run, or row-major
+    /// order otherwise).
     ///
     /// Returns `None` if no active frontier cells remain.
     pub fn safe_frontier_hint(&self) -> Option<Point> {
@@ -626,8 +627,8 @@ impl Display for Game {
                     (UserCellValue::Wall, _) => '@',
                     (UserCellValue::Opened(_), _) => '+',
                     (UserCellValue::Unknown, InferredValue::None) => '.',
-                    (UserCellValue::Unknown, InferredValue::Safe) => '#',
-                    (UserCellValue::Unknown, InferredValue::Mine) => 'x',
+                    (UserCellValue::Unknown, InferredValue::Safe(_)) => '#',
+                    (UserCellValue::Unknown, InferredValue::Mine(_)) => 'x',
                 };
                 write!(f, "{ch}")?;
             }
@@ -640,6 +641,7 @@ impl Display for Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SolveLevel;
     use crate::solver::CellValue;
     #[cfg(any(debug_assertions, feature = "debug-playthrough"))]
     use crate::solver::display::ColoredMineField;
@@ -762,9 +764,10 @@ mod tests {
         );
 
         // Expanding from (0, 0) flood-fills all 0-cells and their adjacent clue boundary,
-        // leaving only (3, 2) unexposed (and inferred as Mine by the solver!)
+        // leaving only (3, 2) unexposed (and inferred as Mine once the Basic solver runs!)
         builder.expand_points([Point { x: 0, y: 0 }]);
-        let field = builder.into_mine_field();
+        let mut field = builder.into_mine_field();
+        field.solve(SolveLevel::Basic);
         for y in 0..3 {
             for x in 0..4 {
                 let pt = Point { x, y };
@@ -1065,7 +1068,7 @@ mod tests {
         //    unknown.
         let mut frontier_only = MineField::with_mine_count(4, 2, 3).unwrap();
         frontier_only.update(".21.\n....");
-        assert!(frontier_only.solve());
+        assert!(frontier_only.calculate_probabilities());
         assert_eq!(frontier_only.exterior_cells().next(), None);
         assert_ne!(
             frontier_only.frontier_cells().next().map(|f| f.point),
@@ -1080,19 +1083,19 @@ mod tests {
         // Frontier touching (0,0)=2 has 2/3 ≈ 0.67 probability; exterior has 1/4 = 0.25.
         let mut ext_safer = MineField::with_mine_count(4, 2, 3).unwrap();
         ext_safer.update("2");
-        assert!(ext_safer.solve());
+        assert!(ext_safer.calculate_probabilities());
         assert_eq!(best_guess(&ext_safer), Some(Point::new(2, 0)));
 
         // 3) Frontier beats exterior: 4x2 with `1` at (0,0) and 4 mines:
         // Frontier has 1/3 ≈ 0.33 probability; exterior has 3/4 = 0.75.
         let mut frontier_safer = MineField::with_mine_count(4, 2, 4).unwrap();
         frontier_safer.update("1");
-        assert!(frontier_safer.solve());
+        assert!(frontier_safer.calculate_probabilities());
         assert_eq!(best_guess(&frontier_safer), Some(Point::new(1, 0)));
 
         // 4) Empty frontier with exterior remaining: picks first exterior cell.
         let mut empty_frontier = MineField::with_mine_count(3, 1, 1).unwrap();
-        assert!(empty_frontier.solve());
+        assert!(empty_frontier.calculate_probabilities());
         assert_eq!(best_guess(&empty_frontier), Some(Point::new(0, 0)));
     }
 
@@ -1123,6 +1126,7 @@ mod tests {
                 Game::random_with_zero_region(width, height, 22, start_pt, || rng.next_u64())
                     .unwrap();
             builder.expand_points([start_pt]);
+            builder.field.solve(SolveLevel::Basic);
             validate_incremental_field(&builder.field, &mut validation_metrics);
 
             // Step through incremental playthrough, validating against rebuild_from_scratch at each
@@ -1136,6 +1140,7 @@ mod tests {
                 } else {
                     break;
                 }
+                builder.field.solve(SolveLevel::Basic);
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
 
@@ -1152,6 +1157,7 @@ mod tests {
                 .collect();
             if !revert_pts.is_empty() {
                 builder.field.set_cells(revert_pts).unwrap();
+                builder.field.solve(SolveLevel::Basic);
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
         }
@@ -1194,9 +1200,11 @@ mod tests {
         assert!(field.frontier_cells().next().is_some());
         assert_eq!(field.cell(hint).value, UserCellValue::Unknown);
 
-        // Once no partitions remain, safe_frontier_hint returns None
+        // Once Basic solve infers all adjacent unknowns and no partitions remain,
+        // safe_frontier_hint returns None
         let mut solved_builder = Game::from_spec("...");
         solved_builder.expose_points([Point { x: 0, y: 0 }]);
+        solved_builder.mine_field().solve(SolveLevel::Basic);
         assert_eq!(solved_builder.safe_frontier_hint(), None);
     }
 
@@ -1270,10 +1278,10 @@ mod tests {
             }
             let mut inferred: Vec<_> = builder.field.inferred_safe_cells().collect();
             if inferred.is_empty() {
-                if builder.field.solve_until_safe() {
+                if builder.field.solve_until_safe(SolveLevel::Complete) {
                     inferred = builder.field.inferred_safe_cells().collect();
                 } else {
-                    builder.field.solve();
+                    builder.field.calculate_probabilities();
                     inferred = builder.field.inferred_safe_cells().collect();
                 }
                 #[cfg(feature = "debug-playthrough")]
@@ -1471,7 +1479,7 @@ mod tests {
             }
 
             let mut inferred: Vec<_> = builder.field.inferred_safe_cells().collect();
-            if inferred.is_empty() && builder.field.solve_until_safe() {
+            if inferred.is_empty() && builder.field.solve_until_safe(SolveLevel::Complete) {
                 inferred = builder.field.inferred_safe_cells().collect();
             }
             if inferred.is_empty() {
@@ -1558,8 +1566,8 @@ mod tests {
             .map(UserCell::from)
             .collect();
         fresh.set_cells(revealed).unwrap();
-        fresh.solve_until_safe();
-        builder.mine_field().solve_until_safe();
+        fresh.solve_until_safe(SolveLevel::Complete);
+        builder.mine_field().solve_until_safe(SolveLevel::Complete);
 
         let mut actual_cleared: Vec<_> = builder.mine_field().inferred_safe_cells().collect();
         let mut expected_cleared: Vec<_> = fresh.inferred_safe_cells().collect();

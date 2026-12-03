@@ -1,10 +1,11 @@
 use std::{
     fmt::{self, Display, Formatter},
     ops::{Add, AddAssign, ControlFlow, Index, Mul, Range},
+    time::Instant,
 };
 
 use crate::solver::{
-    Cell, CellIdx, CellProbability, CellValue,
+    Cell, CellIdx, CellProbability, CellValue, SolveBudget,
     bitset::{BitIndex, BitSet, BitWord, IndexBox, define_u8_idx},
     cell::IndexedNeighbors,
     partition::MineCountTallies::{U64, U128},
@@ -84,17 +85,24 @@ impl Partition {
             .count()
     }
 
-    /// Solves this partition up to `max_steps` DFS pops using `cells`, `offsets`, and bordered
-    /// `width`, caching the resulting stats and returning `(outcome, steps_used)`.
+    /// Solves this partition within `budget` (both deterministic work units and optional
+    /// wall-clock deadline) using `cells`, `offsets`, and bordered `width`, caching the resulting
+    /// stats and returning `(outcome, work_used)`.
     ///
-    /// Returns cached results immediately if already solved completely, or `TooLarge` when members
-    /// exceed `128`.
-    pub(super) fn solve_with_step_limit(
+    /// Preconditions:
+    /// - Every opened member is unreduced (`0 < remaining < unknown_count`).
+    ///
+    /// Postconditions:
+    /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` work.
+    /// - If members exceed `128`, returns `TooLarge` with `0` work.
+    /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts `work_used`
+    ///   (and any timeout flag) from `budget`, and caches partial tallies if any search occurred.
+    pub(super) fn solve_with_budget(
         &mut self,
         cells: &[Cell],
         offsets: &[i32; 8],
         width: u32,
-        max_steps: u64,
+        budget: &mut SolveBudget,
     ) -> (PartitionSolveOutcome<'_>, u64) {
         if self.stats.as_ref().is_some_and(|s| s.complete) {
             return (
@@ -105,11 +113,12 @@ impl Partition {
         if self.opened_members.len() > 128 || self.unknown_members.len() > 128 {
             return (PartitionSolveOutcome::TooLarge, 0);
         }
-        if max_steps == 0 {
+        if budget.check_exhausted() {
             return (PartitionSolveOutcome::Interrupted, 0);
         }
 
-        let (stats, steps_used) =
+        let is_limited = budget.is_limited();
+        let (stats, work_used, timed_out) =
             if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
                 let solver = BitSetPartitionSolver::<u64>::new(
                     cells,
@@ -118,10 +127,10 @@ impl Partition {
                     &mut self.opened_members,
                     &self.unknown_members,
                 );
-                if max_steps == u64::MAX {
-                    solver.solve_partition::<false>(max_steps)
+                if !is_limited {
+                    solver.solve_partition::<false>(budget.remaining_work_limit(), budget.deadline)
                 } else {
-                    solver.solve_partition::<true>(max_steps)
+                    solver.solve_partition::<true>(budget.remaining_work_limit(), budget.deadline)
                 }
             } else {
                 let solver = BitSetPartitionSolver::<u128>::new(
@@ -131,12 +140,16 @@ impl Partition {
                     &mut self.opened_members,
                     &self.unknown_members,
                 );
-                if max_steps == u64::MAX {
-                    solver.solve_partition::<false>(max_steps)
+                if !is_limited {
+                    solver.solve_partition::<false>(budget.remaining_work_limit(), budget.deadline)
                 } else {
-                    solver.solve_partition::<true>(max_steps)
+                    solver.solve_partition::<true>(budget.remaining_work_limit(), budget.deadline)
                 }
             };
+        budget.consume_work_only(work_used);
+        if timed_out {
+            budget.mark_timed_out();
+        }
         let is_complete = stats.complete;
         let stats_ref = self.stats.insert(stats);
         let outcome = if is_complete {
@@ -144,7 +157,7 @@ impl Partition {
         } else {
             PartitionSolveOutcome::Interrupted
         };
-        (outcome, steps_used)
+        (outcome, work_used)
     }
 
     #[cfg(test)]
@@ -154,10 +167,11 @@ impl Partition {
         offsets: &[i32; 8],
         width: u32,
     ) -> &PartitionStatsByMineCount {
-        match self.solve_with_step_limit(cells, offsets, width, u64::MAX) {
+        let mut budget = SolveBudget::unlimited();
+        match self.solve_with_budget(cells, offsets, width, &mut budget) {
             (PartitionSolveOutcome::Solved(stats), _) => stats,
             (PartitionSolveOutcome::Interrupted, _) => {
-                unreachable!("unlimited step budget cannot interrupt")
+                unreachable!("unlimited budget cannot interrupt")
             }
             (PartitionSolveOutcome::TooLarge, _) => unimplemented!(),
         }
@@ -350,7 +364,12 @@ struct BitSetPartitionSolver<T> {
     unknown_groups: IndexBox<GroupIdx, UnknownGroup>,
     ordered_by_solutions: SolutionCountQueue<T>,
     solution_tallies: Vec<(u16, PartitionStats<T>)>,
-    steps_remaining: u64,
+    work_limit: u64,
+    deadline: Option<Instant>,
+    work_done: u64,
+    chunk_size: u64,
+    budget_until_check: u64,
+    timed_out: bool,
 }
 
 trait FixedStackBuf {
@@ -494,15 +513,60 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             unknown_groups,
             solution_tallies: Vec::with_capacity(5),
             ordered_by_solutions,
-            steps_remaining: u64::MAX,
+            work_limit: u64::MAX,
+            deadline: None,
+            work_done: 0,
+            chunk_size: 0,
+            budget_until_check: 0,
+            timed_out: false,
         }
+    }
+
+    /// Number of DFS pops batched before checking an optional wall-clock deadline.
+    const CLOCK_CHECK_INTERVAL: u64 = 1024;
+
+    /// Refills the chunked hot-loop counter (`budget_until_check`) from `work_limit` and checks
+    /// `deadline`. Returns `false` if work or time is exhausted.
+    #[cold]
+    #[inline(never)]
+    fn refill_budget(&mut self) -> bool {
+        let elapsed_chunk = self.chunk_size - self.budget_until_check;
+        self.work_done += elapsed_chunk;
+        self.work_limit -= elapsed_chunk;
+        if self.work_limit == 0 {
+            self.chunk_size = 0;
+            self.budget_until_check = 0;
+            return false;
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            self.chunk_size = 0;
+            self.budget_until_check = 0;
+            self.timed_out = true;
+            return false;
+        }
+        let next_chunk = if self.deadline.is_some() {
+            self.work_limit.min(Self::CLOCK_CHECK_INTERVAL)
+        } else {
+            self.work_limit
+        };
+        self.chunk_size = next_chunk;
+        self.budget_until_check = next_chunk;
+        true
     }
 
     fn solve_partition<const LIMITED: bool>(
         mut self,
-        max_steps: u64,
-    ) -> (PartitionStatsByMineCount, u64) {
-        self.steps_remaining = max_steps;
+        work_limit: u64,
+        deadline: Option<Instant>,
+    ) -> (PartitionStatsByMineCount, u64, bool) {
+        self.work_limit = work_limit;
+        self.deadline = deadline;
+        self.work_done = 0;
+        self.chunk_size = 0;
+        self.budget_until_check = 0;
+        self.timed_out = false;
         #[cfg(feature = "debug")]
         {
             eprintln!("Solving partition:\n{self:#}");
@@ -510,14 +574,14 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let complete = self
             .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
             .is_continue();
-        let steps_used = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
-            max_steps - self.steps_remaining
+        let work_used = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
+            self.work_done + (self.chunk_size - self.budget_until_check)
         } else {
             0
         };
         #[cfg(feature = "debug")]
         {
-            eprintln!("Solved partition (complete={complete}, steps_used={steps_used}):\n{self:#}");
+            eprintln!("Solved partition (complete={complete}, work_used={work_used}):\n{self:#}");
         }
 
         // distribute unknown_group mines
@@ -550,7 +614,8 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 stats_by_mine_count: T::into_mine_count_tallies(self.solution_tallies),
                 complete,
             },
-            steps_used,
+            work_used,
+            self.timed_out,
         )
     }
 
@@ -558,7 +623,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
     /// - `mines`: bitset choosing canonical leading elements within each fixed `UnknownGroup`.
     /// - `multiplier`: product of `C(group_len, k)` ways indistinguishable choices map to `mines`.
     ///
-    /// Returns `Break(())` if `steps_remaining` reaches 0 (`LIMITED == true`).
+    /// Returns `Break(())` if the budget (`work_limit` or `deadline`) expires (`LIMITED == true`).
     fn solve_helper<const LIMITED: bool>(
         &mut self,
         mut mines: BitSet<T, UnknownIdx>,
@@ -567,16 +632,16 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let mut locked_empty = BitSet::<T, UnsolvedIdx>::ZERO;
         let (id, solution_count, unsolved, unknown_groups) = loop {
             if LIMITED {
-                if self.steps_remaining == 0 {
+                if self.budget_until_check == 0 && !self.refill_budget() {
                     for eid in locked_empty.iter() {
                         self.ordered_by_solutions.update(eid, 1);
                         self.opened_locked.clear_bit(eid);
                     }
                     return ControlFlow::Break(());
                 }
-                self.steps_remaining -= 1;
+                self.budget_until_check -= 1;
             } else if cfg!(any(debug_assertions, test, feature = "debug")) {
-                self.steps_remaining = self.steps_remaining.saturating_sub(1);
+                self.work_done += 1;
             }
 
             let Some(IndexedSolutionCount { id, solution_count }) =
@@ -1319,6 +1384,7 @@ mod tests {
     fn assert_partition_matches_oracle(field: &mut MineField) {
         use std::collections::{BTreeMap, HashSet};
 
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         let mut partitions = std::mem::take(&mut field.partitions);
         assert!(
@@ -1597,33 +1663,40 @@ mod tests {
     #[test]
     fn test_partition_step_limit_forced_cells_and_map() {
         use super::{Partition, PartitionMap, PartitionSolveOutcome};
-        use crate::{CellProbability, solver::CellIdx};
+        use crate::{
+            CellProbability,
+            solver::{CellIdx, SolveBudget},
+        };
 
-        // Direct step limit 0 and partial-step rollback of `locked_empty`, plus
+        // Direct work limit 0 and partial-work rollback of `locked_empty`, plus
         // `visit_forced_cells`.
         let mut field = MineField::create("121\n...");
         field.partition();
         let part = field.partitions.values_mut().next().unwrap();
-        let (outcome0, steps0) = part.solve_with_step_limit(
+        let mut budget0 = SolveBudget::from_work(0);
+        let (outcome0, steps0) = part.solve_with_budget(
             &field.cells,
             &field.neighbor_offsets,
             field.width_with_border,
-            0,
+            &mut budget0,
         );
         assert!(matches!(outcome0, PartitionSolveOutcome::Interrupted));
         assert_eq!(steps0, 0);
 
-        let (outcome_limited, steps_limited) = part.solve_with_step_limit(
+        let mut budget1 = SolveBudget::from_work(1);
+        let (outcome_limited, steps_limited) = part.solve_with_budget(
             &field.cells,
             &field.neighbor_offsets,
             field.width_with_border,
-            1,
+            &mut budget1,
         );
         assert!(matches!(
             outcome_limited,
             PartitionSolveOutcome::Interrupted
         ));
         assert_eq!(steps_limited, 1);
+        assert!(budget1.work_exhausted);
+        assert_eq!(budget1.remaining_work_limit(), 0);
         assert!(!part.stats().unwrap().is_complete());
         let mut forced_when_incomplete = Vec::new();
         part.stats()
@@ -1631,11 +1704,12 @@ mod tests {
             .visit_forced_cells(|idx, v| forced_when_incomplete.push((idx, v)));
         assert!(forced_when_incomplete.is_empty());
 
-        let (outcome_full, _) = part.solve_with_step_limit(
+        let mut budget_full = SolveBudget::unlimited();
+        let (outcome_full, _) = part.solve_with_budget(
             &field.cells,
             &field.neighbor_offsets,
             field.width_with_border,
-            u64::MAX,
+            &mut budget_full,
         );
         let PartitionSolveOutcome::Solved(stats) = outcome_full else {
             panic!("expected complete solve after interruption");
@@ -1656,16 +1730,17 @@ mod tests {
         part.clear_probabilities();
         assert_eq!(part.probability_for(cache_idx), None);
 
-        // Oversized (> 128) direct Partition::solve_with_step_limit returns TooLarge
+        // Oversized (> 128) direct Partition::solve_with_budget returns TooLarge
         let mut big = Partition::new(
             [CellIdx::from(0)],
             (0..129).map(CellIdx::from).collect::<Vec<_>>(),
         );
-        let (big_outcome, big_steps) = big.solve_with_step_limit(
+        let mut big_budget = SolveBudget::from_work(100);
+        let (big_outcome, big_steps) = big.solve_with_budget(
             &field.cells,
             &field.neighbor_offsets,
             field.width_with_border,
-            100,
+            &mut big_budget,
         );
         assert!(matches!(big_outcome, PartitionSolveOutcome::TooLarge));
         assert_eq!(big_steps, 0);
