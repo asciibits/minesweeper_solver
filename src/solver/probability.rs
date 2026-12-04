@@ -706,10 +706,10 @@ pub(super) fn populate_exact_probabilities<'a>(
             }
         }
         if !max_total_log2.is_finite() {
-            match forced_exterior_value {
-                Some(CellValue::CLEARED) => CellProbability::Exact(0.0),
-                Some(CellValue::FLAGGED) => CellProbability::Exact(1.0),
-                _ => CellProbability::Exact(0.0),
+            if forced_exterior_value == Some(CellValue::FLAGGED) {
+                CellProbability::Exact(1.0)
+            } else {
+                CellProbability::Exact(0.0)
             }
         } else {
             let mut sum_w = 0.0f64;

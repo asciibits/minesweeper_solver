@@ -1962,6 +1962,7 @@ impl MineField {
         }
         if new_value.is_opened() {
             self.solved_queue.push(&mut self.cells, idx);
+        self.cells[idx].value.reset_solve_level();
         } else if prev_value.is_opened()
             || self.cells[idx].partition_id != PartitionId::ZERO
             || (new_value.is_unknown() && !self.cells[idx].neighbors.opened().is_empty())
@@ -1989,6 +1990,7 @@ impl MineField {
                     self.desolved_queue.push(&mut self.cells, n_idx);
                 }
                 self.solved_queue.push(&mut self.cells, n_idx);
+                self.cells[n_idx].value.reset_solve_level();
             }
         }
         true
@@ -2038,6 +2040,13 @@ impl MineField {
                     prev_value,
                     CellValue::UNKNOWN,
                 );
+                let neighbors = self.cells[idx].neighbors;
+                if !neighbors.opened().is_empty() {
+                    let offsets = self.neighbor_offsets;
+                    for n_idx in idx.neighbor_iter(&offsets, neighbors.opened()) {
+                        self.cells[n_idx].value.reset_solve_level();
+                    }
+                }
             }
         }
     }
@@ -2283,6 +2292,7 @@ impl MineField {
         }
 
         self.solved_queue.push(&mut self.cells, idx);
+        self.cells[idx].value.reset_solve_level();
 
         self.metrics.add(
             Counter::NeighborVisits,
@@ -2401,6 +2411,7 @@ impl MineField {
                     self.pending_partition_queue.push(&mut self.cells, idx);
                 }
                 self.mark_invalid_if_needed(idx);
+                self.cells[idx].value.advance_solve_level(SolveLevel::Basic);
             } else if cell.partition_id != PartitionId::ZERO
                 || (cell.value.is_unknown() && !cell.neighbors.opened().is_empty())
             {
@@ -6091,5 +6102,31 @@ mod tests {
         );
         assert!(cached_prob.is_complete());
         assert!(!cached_prob.was_interrupted());
+    }
+
+    #[test]
+    fn test_opened_cell_solve_level_lifecycle() {
+        let mut field = MineField::create("121\n...");
+        let c0 = field.cell_idx(Point::new(0, 0));
+        let c1 = field.cell_idx(Point::new(1, 0));
+        assert_eq!(field.cells[c0].value.solve_level(), None);
+        assert_eq!(field.cells[c1].value.solve_level(), None);
+
+        field.solve(SolveLevel::Basic);
+        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c1].value.solve_level(), Some(SolveLevel::Basic));
+
+        // Re-submitting the same opened mine count must not reset its solved level or re-queue it.
+        field.update("1..\n...");
+        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
+
+        // Reverting an inferred mine neighbor back to unknown resets adjacent opened clues' levels.
+        field.update("...\n*..");
+        assert_eq!(field.cells[c0].value.solve_level(), None);
+        assert_eq!(field.cells[c1].value.solve_level(), None);
+
+        field.solve(SolveLevel::Basic);
+        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c1].value.solve_level(), Some(SolveLevel::Basic));
     }
 }
