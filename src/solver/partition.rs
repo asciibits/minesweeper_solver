@@ -94,7 +94,7 @@ impl Partition {
     ///
     /// Postconditions:
     /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` work.
-    /// - If members exceed `128`, returns `TooLarge` with `0` work.
+    /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0` work.
     /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts `work_used`
     ///   (and any timeout flag) from `budget`, and caches partial tallies if any search occurred.
     pub(super) fn solve_with_budget(
@@ -1286,6 +1286,7 @@ mod tests {
                     .....
                     1...1";
         let mut field = MineField::create(spec);
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         assert!(!field.partitions.is_empty());
         let orig_partition_count = field.partitions.len();
@@ -1316,6 +1317,7 @@ mod tests {
                 value: crate::CellValue::Opened(2),
             })
             .unwrap();
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
@@ -1494,6 +1496,7 @@ mod tests {
              1.1
              .2.",
         );
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_partition_matches_oracle(&mut field);
@@ -1511,6 +1514,7 @@ mod tests {
         let width = 71usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
@@ -1578,6 +1582,7 @@ mod tests {
              .42324.
              *.*.*.*",
         );
+        max_sibling_field.solve(crate::SolveLevel::Basic);
         max_sibling_field.partition();
         assert_eq!(max_sibling_field.partitions.len(), 1);
         let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
@@ -1635,6 +1640,7 @@ mod tests {
             .join("\n");
 
         let mut field = MineField::create(&spec);
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         let partition = field.partitions.values_mut().next().unwrap();
@@ -1671,6 +1677,7 @@ mod tests {
         // Direct work limit 0 and partial-work rollback of `locked_empty`, plus
         // `visit_forced_cells`.
         let mut field = MineField::create("121\n...");
+        field.solve(crate::SolveLevel::Basic);
         field.partition();
         let part = field.partitions.values_mut().next().unwrap();
         let mut budget0 = SolveBudget::from_work(0);

@@ -302,17 +302,7 @@ fn bench_replay(
     mine_count: u32,
 ) {
     let boards: Vec<PreparedBoard> = (0..game_count)
-        .map(|seed| {
-            create_prepared_board(
-                seed * std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64,
-                width,
-                height,
-                mine_count,
-            )
-        })
+        .map(|seed| create_prepared_board(seed, width, height, mine_count))
         .collect();
     let mut scratch = RevealScratch::new(width, height);
 
