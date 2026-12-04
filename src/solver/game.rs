@@ -56,7 +56,7 @@ impl ExpandScratch {
 /// let mut game = Game::from_points(3, 3, [Point::new(2, 2)]).unwrap();
 ///
 /// // Flood-fill from top-left (0, 0), which has Opened(0), automatically exposing
-/// // the connected zero region and its clue boundary:
+/// // the connected zero region and its numbered boundary:
 /// game.expand_points([Point::new(0, 0)]);
 ///
 /// let field = game.into_mine_field();
@@ -135,7 +135,7 @@ impl Game {
     /// [`Display::fmt`](Self#impl-Display-for-Game).
     ///
     /// In the second (`MineField`) section, `'+'` reveals the ground-truth value computed from the
-    /// [`Board`] without having to manually specify the clue digit. See the
+    /// [`Board`] without having to manually specify the count digit. See the
     /// [specification format](crate#specification-format) for all supported characters.
     ///
     /// # Examples
@@ -164,7 +164,7 @@ impl Game {
     ///
     /// # Panics
     ///
-    /// Panics if `spec` contains invalid characters, mismatched clue counts or `mines:` headers,
+    /// Panics if `spec` contains invalid characters, mismatched mine counts or `mines:` headers,
     /// or invalid board dimensions.
     #[track_caller]
     pub fn from_spec(spec: &str) -> Self {
@@ -512,7 +512,7 @@ impl Game {
     }
 
     /// Reveals `points` on the underlying [`MineField`] and recursively flood-fills any revealed
-    /// `0`-count cells to expose their entire connected zero-region and its adjacent clue boundary.
+    /// `0`-count cells to expose their entire connected zero-region and its adjacent count boundary.
     ///
     /// # Panics
     ///
@@ -744,7 +744,7 @@ mod tests {
             UserCellValue::Unknown
         );
 
-        // Expanding from (0, 0) flood-fills all 0-cells and their adjacent clue boundary,
+        // Expanding from (0, 0) flood-fills all 0-cells and their adjacent count boundary,
         // leaving only (3, 2) unexposed (and inferred as Mine once the Basic solver runs!)
         builder.expand_points([Point { x: 0, y: 0 }]);
         let mut field = builder.into_mine_field();
@@ -857,7 +857,7 @@ mod tests {
 
         let displayed = builder.to_string();
         // The display output should contain ground-truth mines, the '===' separator, and '+'
-        // placeholders for opened cells rather than clue counts.
+        // placeholders for opened cells rather than mine count digits.
         let (_, lower) = displayed.split_once("===\n").unwrap();
         assert!(lower.contains('+'));
         assert!(!lower.chars().any(|c| ('0'..='8').contains(&c)));
@@ -1585,8 +1585,8 @@ mod tests {
             UserCellValue::Wall
         );
 
-        // Expanding (0, 0) opens the zero region and clues on the left side, leaving the right side
-        // unknown and preserving walls without treating them as clues.
+        // Expanding (0, 0) opens the zero region and boundary counts on the left side, leaving the
+        // right side unknown and preserving walls without counting them as mines or opened cells.
         builder.expand_points([Point::new(0, 0)]);
         assert_eq!(
             builder.mine_field().cell(Point::new(1, 0)).value,

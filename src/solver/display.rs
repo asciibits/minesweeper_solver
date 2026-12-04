@@ -368,7 +368,7 @@ mod tests {
         assert!(colored.contains("   7 "));
         assert!(colored.contains("  14 "));
         assert!(colored.contains("  21 "));
-        // Clues 1..=8 are present in rendered cells
+        // Adjacent mine counts 1..=8 are present in rendered cells
         for digit in '1'..='8' {
             assert!(colored.contains(digit));
         }

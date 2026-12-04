@@ -179,7 +179,7 @@ fn create_midgame_dense_boards(
 fn create_u128_complex_boards() -> Vec<MineField> {
     let mut boards = Vec::new();
 
-    // 1. Coupled multi-pocket + 1/2-bridge ladders (114 unknowns, 37 opened clues -> u128).
+    // 1. Coupled multi-pocket + 1/2-bridge ladders (114 unknowns, 37 opened cells -> u128).
     for variant in 0..4usize {
         let width = 39usize;
         let mut rows = vec![vec!['@'; width]; 7];
@@ -215,8 +215,8 @@ fn create_u128_complex_boards() -> Vec<MineField> {
         boards.push(field);
     }
 
-    // 2. Coupled 2-edge unknown waves (35..44 clues, 70..88 unknowns > 64 -> u128):
-    // top/bottom unknown rows share clue columns of multi-cell groups with periodic branching.
+    // 2. Coupled 2-edge unknown waves (35..44 opened cells, 70..88 unknowns > 64 -> u128):
+    // top/bottom unknown rows share constraint columns of multi-cell groups with periodic branching.
     for variant in 0..6usize {
         let wave_w = 35 + variant * 2; // 70..=90 unknowns (> 64, <= 128)
         let wave_clues: String = (0..wave_w)

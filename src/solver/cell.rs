@@ -86,10 +86,10 @@ pub(crate) mod api {
     #[repr(u8)]
     #[non_exhaustive]
     pub enum SolveLevel {
-        /// Fast single-clue deductions where all remaining unknown neighbors are forced mines or
+        /// Fast single-cell deductions where all remaining unknown neighbors are forced mines or
         /// safe.
         Basic = 1,
-        /// Constraint-subset deductions across overlapping clues.
+        /// Constraint-subset deductions across overlapping opened cells.
         ///
         /// Currently a placeholder that produces no additional deductions beyond
         /// [`SolveLevel::Basic`].
@@ -303,7 +303,7 @@ impl CellIdx {
         Self(self.0 + 1)
     }
 
-    /// Applies an in-place XOR across all 8 neighbor [`CellNeighbors`] structs using a
+    /// Applies an in-place XOR across all 8 neighbor [`NeighborSets`] structs using a
     /// precomputed 16-entry lookup table indexed by the 4-bit [`CellType`] difference (`prev ^
     /// new`).
     ///
@@ -392,6 +392,17 @@ impl Display for CellIdx {
 /// | `12` | `1100` | Unknown | `false` | `false` | `false` | `false` | [`CellType::Unknown`] |
 /// | `14` | `1110` | User Mine | `false` | `false` | `true` | `false` | [`CellType::Mine`] |
 /// | `15` | `1111` | Inferred Mine (Flag) | `false` | `false` | `true` | `true` | [`CellType::Flag`] |
+///
+/// # Invariants & Predicates
+///
+/// - `is_safe()` (test-only helper): value $\le 9$ (all opened cells `0..=8` and inferred cleared
+///   `9`).
+/// - [`Self::is_opened`]: value $< 9$ (`0..=8`). Use [`Self::mine_count`] or [`Self::is_opened`]
+///   to identify true opened cells.
+/// - [`Self::is_mine`]: value $\ge 14$ (user mine `14` and inferred flag `15`).
+/// - [`Self::is_wall`]: value $== 10$ ([`Self::WALL`]).
+/// - [`Self::is_inferred`]: `value & 0b1001 == 0b1001` (matches only `9` and `15`).
+/// - [`Self::cell_type`]: calculated via `value.saturating_sub(8)` mapped to [`CellType`].
 #[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct CellValue(u8);
@@ -584,6 +595,12 @@ impl Display for CellValue {
 #[repr(C, align(8))]
 pub(super) struct Cell {
     pub(super) value: CellValue,
+    /// Disjoint [`SolveLevel`] metadata keyed by `value`:
+    /// - When `value.is_opened()`: highest monotonic [`SolveLevel`] evaluated on this opened cell
+    ///   since it was opened or its neighborhood changed (`None` = unprocessed).
+    /// - When `value.is_inferred()` (`CLEARED` / `FLAGGED`): the [`SolveLevel`] that deduced this
+    ///   inference.
+    /// - Otherwise (`UNKNOWN`, `WALL`, `MINE`): always `None`.
     pub(super) solve_level: Option<SolveLevel>,
     pub(super) flags: CellFlags,
     pub(super) neighbors: NeighborSets,
@@ -603,15 +620,15 @@ impl Cell {
         neighbors: NeighborSets::all_unknown(),
     };
 
-    /// Returns `true` if this cell has already been processed at or beyond `level`.
+    /// Returns `true` if this opened cell has already been processed at or beyond `level`.
     #[inline]
     #[allow(dead_code)]
     pub(super) fn is_solved_at(&self, level: SolveLevel) -> bool {
-        debug_assert!(self.value.is_opened() || self.solve_level.is_none());
+        debug_assert!(self.value.is_opened());
         self.solve_level.is_some_and(|cur| cur >= level)
     }
 
-    /// Monotonically advances `solve_level` on this opened clue to at least `level`.
+    /// Monotonically advances `solve_level` on this opened cell to at least `level`.
     #[inline]
     pub(super) fn advance_solve_level(&mut self, level: SolveLevel) {
         debug_assert!(self.value.is_opened());
@@ -756,7 +773,7 @@ impl CellType {
 ///
 /// The field order (`unknown`, `opened`, `mines`, `inferred`) and `#[repr(C, align(4))]` layout
 /// match [`CellType::UNKNOWN_MASK`], [`CellType::OPENED_MASK`], [`CellType::MINE_MASK`], and
-/// [`CellType::INFERRED_MASK`] so [`CellValue::update_neighbors`] can toggle all 4 masks in each
+/// [`CellType::INFERRED_MASK`] so [`CellIdx::update_neighbors`] can toggle all 4 masks in each
 /// neighbor with a single precomputed `u32` XOR.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 #[repr(C, align(4))]
@@ -916,6 +933,12 @@ impl IndexedNeighbors {
     }
 }
 
+/// 16-bit per-cell queue membership and state flags packed inside each 8-byte [`Cell`].
+///
+/// Bits `0..=6` track active queue/list memberships (`PENDING_PARTITION`, `SOLVED_QUEUE`,
+/// `DESOLVE_FLAG`, `IN_CLEARED`, `IN_FLAGGED`, `GLOBAL_INFERRED`, `IN_INVALID`), bit `7` caches
+/// non-zero partition membership ([`FlagMask::IN_PARTITION`]), and bits `8..=15` remain free for
+/// additional logic queues/flags.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct CellFlags(u16);
 
@@ -994,17 +1017,28 @@ impl Display for CellFlags {
     }
 }
 
+/// Typed 16-bit mask selecting a flag bit in [`CellFlags`].
 #[derive(Debug, Copy, Clone)]
 pub(super) struct FlagMask(u16);
 
 impl FlagMask {
+    /// Queued in `pending_partition_queue` for partition creation, splitting, or dissolution.
     pub(super) const PENDING_PARTITION: FlagMask = FlagMask(0b1);
+    /// Queued in `solved_queue` for single-cell [`SolveLevel::Basic`] inspection.
     pub(super) const SOLVED_QUEUE: FlagMask = FlagMask(0b10);
+    /// Transiently queued in `desolved_queue`; guaranteed `0` outside `apply_updates` /
+    /// `prepare_partition_solve`.
     pub(super) const DESOLVE_FLAG: FlagMask = FlagMask(0b100);
+    /// Present in `cleared_cells` (pruned lazily via `dirty_cleared` in `compact_inferred_lists`).
     pub(super) const IN_CLEARED: FlagMask = FlagMask(0b1000);
+    /// Present in `flagged_cells` (pruned lazily via `dirty_flagged` in `compact_inferred_lists`).
     pub(super) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
+    /// Deduced via global `mine_count` (`global_inferred`) rather than local/partition rules.
     pub(super) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
+    /// Cached in `invalid_cells` (recorded by `process_solved`, pruned by `compact_inferred_lists`).
     pub(super) const IN_INVALID: FlagMask = FlagMask(0b1000000);
+    /// Cached non-zero `partition_ids[idx] != PartitionId::ZERO` indicator so non-partition passes
+    /// avoid loading `partition_ids`.
     pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
 
     pub(super) const fn mask(&self) -> u16 {
