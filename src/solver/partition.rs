@@ -794,7 +794,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
     }
 
     /// Backtracks all valid distributions of `rem_mines` across `groups[j..]`:
-    /// - `groups`: unlocked sibling groups `(start, len)` for the active clue (`len <= 8`).
+    /// - `groups`: unlocked sibling groups `(start, len)` for the active opened cell (`len <= 8`).
     /// - `suffix_cap`: max mines capacity of `groups[k + 1..]` for suffix pruning.
     /// - `j`: current group index; when `j == groups.len()`, invokes `on_assignment(cur_set,
     ///   cur_mult)`.
@@ -1444,10 +1444,10 @@ mod tests {
     #[test]
     fn test_bitset_partition_solver_matches_oracle_across_patterns() {
         let specs = [
-            // Single clue touching a size-3 unknown group
+            // Single opened cell touching a size-3 unknown group
             "1.
              ..",
-            // Two coupled clues forming a size-2 group and a size-5 group
+            // Two coupled opened cells forming a size-2 group and a size-5 group
             "1..
              .2.
              ...",
@@ -1492,7 +1492,7 @@ mod tests {
 
     #[test]
     fn test_bitset_partition_solver_unsatisfiable_partition_has_no_solutions() {
-        // Every clue is locally consistent (1<3, 1<3, 1<3, 2<3) so basic solving makes no progress,
+        // Every opened cell is locally consistent (1<3, 1<3, 1<3, 2<3) so basic solving makes no progress,
         // yet N+S = 3 != W+E = 2 has zero valid global solutions.
         let mut field = MineField::create(
             ".1.
@@ -1511,7 +1511,7 @@ mod tests {
     #[test]
     fn test_bitset_partition_solver_n2_over_64_members() {
         // 71x2 board with row 0 all '1's and row 1 all unknown:
-        // 71 % 3 == 2 gives 71 opened clues (>64) and 71 unknown cells (>64), forcing
+        // 71 % 3 == 2 gives 71 opened cells (>64) and 71 unknown cells (>64), forcing
         // BitSetPartitionSolver<u128>, with two valid 24-mine solutions: {i % 3 == 0} and {i % 3 ==
         // 1}.
         let width = 71usize;
@@ -1552,7 +1552,7 @@ mod tests {
     #[test]
     fn test_bitset_partition_solver_deep_tree_and_max_siblings() {
         let deep_specs = [
-            // Multi-level branching chain with overlapping clues and backtracks
+            // Multi-level branching chain with overlapping constraints and backtracks
             "12221
              .....",
             // Coupled 4x3 frontier exercising multi-branch sibling restore + group_len == 0
@@ -1601,14 +1601,14 @@ mod tests {
             .unsolved
             .iter()
             .find(|u| u.idx == center_idx)
-            .expect("center clue must be in partition");
+            .expect("center opened cell must be in partition");
         assert_eq!(center_unsolved.opened_siblings.len(), 20);
         assert_partition_matches_oracle(&mut max_sibling_field);
     }
 
     #[test]
     fn test_bitset_partition_solver_u128_exceeds_u64_max() {
-        // 20 alternating 3-pockets (10 top, 10 bottom) connected by 19 '1' bridge clues:
+        // 20 alternating 3-pockets (10 top, 10 bottom) connected by 19 '1' bridge cells:
         // 120 unknown cells and 39 opened cells (uses BitSetPartitionSolver<u128>),
         // with only 2 bridge states yielding 2 * 10^20 total solutions (> u64::MAX).
         let width = 41usize;

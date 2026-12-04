@@ -1,7 +1,7 @@
 //! A Minesweeper [`Board`] representation, [`MineField`] constraint solver, and no-guess
 //! [`BoardHunter`].
 //!
-//! - [`Board`] stores complete ground-truth mine placements and adjacent clue counts.
+//! - [`Board`] stores complete ground-truth mine placements and adjacent mine counts.
 //! - [`MineField`] represents the current visible state of an in-progress Minesweeper game and
 //!   deduces safe cells, mines, and exact/estimated probabilities.
 //! - [`Game`] pairs a [`Board`] with a [`MineField`] for progressive reveals and replay.
@@ -40,8 +40,8 @@
 //! - `'0'..='8'`: [`CellValue::Opened(n)`](CellValue::Opened) (in [`Board::from_spec`] and
 //!   [`Game::from_spec`], asserts that the computed adjacent mine count equals `n`).
 //! - `'+'`: In the [`MineField`] section of [`Game::from_spec`], reveals the cell's value from the
-//!   underlying [`Board`] without having to manually specify the clue digit (also output by
-//!   [`Game`]'s `Display` in place of clue counts).
+//!   underlying [`Board`] without having to manually specify the count digit (also output by
+//!   [`Game`]'s `Display` in place of adjacent mine counts).
 //! - `'*'`: [`CellValue::Mine`].
 //! - `'@'`: [`CellValue::Wall`] (interior wall).
 //! - `'_'`, `'x'`, or `'#'`: Explicit [`CellValue::Unknown`] (e.g., to clear previously set cells

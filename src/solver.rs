@@ -91,14 +91,15 @@ pub use probability::{CellProbability, FrontierCell};
 /// deductions cleanly while preserving unrelated regions. However, it is optimized for normal
 /// progressive gameplay where [`CellValue::Unknown`](crate::CellValue::Unknown) cells transition
 /// consistently with current inferences (`InferredValue::Safe(_)` → `Opened`,
-/// `InferredValue::Mine(_)` → `Mine`); editing opened clues or setting values inconsistent with
+/// `InferredValue::Mine(_)` → `Mine`); editing opened counts or setting values inconsistent with
 /// existing inferences clears cached deductions in that connected component and performs extra
 /// recomputation.
 ///
 /// # Invalid Boards
 ///
-/// Contradictory clues or unsatisfiable mine counts do not error or panic: locally impossible clues
-/// are recorded in [`MineField::invalid_cells`] (causing [`MineField::is_won`] to return `false`),
+/// Contradictory opened cells or unsatisfiable mine counts do not error or panic: locally
+/// impossible opened cells are recorded in [`MineField::invalid_cells`] (causing [`MineField::is_won`]
+/// to return `false`),
 /// and globally unsatisfiable boards leave uncertain cell probabilities as
 /// [`CellProbability::NotCalculated`]. Later edits that resolve the contradiction automatically
 /// clear those entries from [`MineField::invalid_cells`].
@@ -113,7 +114,7 @@ pub use probability::{CellProbability, FrontierCell};
 ///   remaining mine density as [`CellProbability::Estimated`] otherwise), and opening every
 ///   non-mine cell marks the board won ([`MineField::is_won`]).
 /// - **When `mine_count` is omitted (`None`)** (via [`MineField::new`] or [`MineField::create`]):
-///   Deductions rely only on local/connected clue regions, exterior unknowns cannot be deduced, and
+///   Deductions rely only on local/connected constraint regions, exterior unknowns cannot be deduced, and
 ///   probabilities requiring mine-count weighting are returned as [`CellProbability::Estimated`]
 ///   using a fallback mine density prior (`0.20` by default, or the density configured on
 ///   [`SolveOptions::with_fallback_density`] via
@@ -135,7 +136,9 @@ pub struct MineField {
     /// [`SolveLevel`], 16-bit flags, neighbor masks).
     cells: Box<[Cell]>,
     /// Per-cell [`PartitionId`] stored parallel to `cells` so 16-bit queue/state flags fit inside
-    /// the 8-byte `Cell`.
+    /// the 8-byte `Cell`. Kept strictly synchronized with [`FlagMask::IN_PARTITION`] (`!= ZERO` iff
+    /// `IN_PARTITION` is marked); [`Self::process_desolved`] also temporarily uses `next_partition_id`
+    /// as a BFS visited stamp before affected cells are partitioned.
     partition_ids: Box<[PartitionId]>,
     /// Number of interior cells currently in an opened (`0..=8`) state.
     opened_count: u32,
@@ -173,8 +176,6 @@ pub struct MineField {
     metrics: Metrics,
     /// Per-[`SolveLevel`] inference accounting maintained across the lifetime of the game.
     inference_stats: InferenceStats,
-    /// Per-cell [`SolveLevel`] that produced the current inference on `cells[idx]`.
-    inferred_levels: Box<[Option<SolveLevel>]>,
     /// Deduced safe (`CLEARED`) cell indices kept up to date across solve passes.
     cleared_cells: Vec<CellIdx>,
     /// Deduced mine (`FLAGGED`) cell indices kept up to date across solve passes.
@@ -195,7 +196,10 @@ pub struct MineField {
     /// caches: when `None`, queries return `NotCalculated` even if surviving partitions still hold
     /// older boxed slices from a prior solve.
     probabilities: Option<ProbabilityCache>,
-    /// Contradictory opened clue cells currently present on the board.
+    /// Contradictory opened cells cached by [`Self::process_solved`] and pruned by
+    /// [`Self::compact_inferred_lists`] (`IN_INVALID`). Unprocessed contradictions still sitting on
+    /// `solved_queue` before [`SolveLevel::Basic`] runs are checked on demand by
+    /// [`Self::invalid_cells`] and [`Self::is_won`].
     invalid_cells: Vec<CellIdx>,
     /// Monotonic bordered-grid cursor pointing to the first row-major exterior `UNKNOWN` cell
     /// (or `interior_end()` when none remain).
@@ -350,7 +354,6 @@ impl MineField {
 
         let cells = create_grid_with_border(width, height);
         let partition_ids = vec![PartitionId::ZERO; cells.len()].into_boxed_slice();
-        let inferred_levels = vec![None; cells.len()].into_boxed_slice();
 
         let width_with_border = width + 1;
         let field = MineField {
@@ -378,7 +381,6 @@ impl MineField {
             pending_partition_queue: GuardedQueue::with_capacity(area / 4),
             metrics: Metrics::default(),
             inference_stats: InferenceStats::default(),
-            inferred_levels,
             cleared_cells: Vec::with_capacity(perimeter / 2),
             flagged_cells: Vec::new(),
             dirty_cleared: false,
@@ -433,7 +435,6 @@ impl MineField {
         self.pending_partition_queue.clear();
         self.metrics = Metrics::default();
         self.inference_stats = InferenceStats::default();
-        self.inferred_levels.fill(None);
         self.cleared_cells.clear();
         self.flagged_cells.clear();
         self.dirty_cleared = false;
@@ -532,7 +533,7 @@ impl MineField {
         self.mine_count
     }
 
-    /// Returns the number of currently opened clue cells on the board.
+    /// Returns the number of currently opened cells on the board.
     #[inline]
     pub fn opened_count(&self) -> u32 {
         self.opened_count
@@ -557,7 +558,7 @@ impl MineField {
         cell.value.is_opened() && cell.value.is_invalid(cell.neighbors)
     }
 
-    /// Returns `true` if the board has no invalid clues and every safe cell has been opened (or,
+    /// Returns `true` if the board has no invalid opened cells and every safe cell has been opened (or,
     /// when [`MineField::mine_count`] is unset, no unknown or un-opened safe cells remain).
     #[inline]
     pub fn is_won(&self) -> bool {
@@ -587,12 +588,8 @@ impl MineField {
     pub fn cell(&self, p: Point) -> BoardCell {
         assert!(p.x < self.width());
         assert!(p.y < self.height());
-        let idx = self.cell_idx(p);
-        BoardCell::from_cell_state(
-            p,
-            self.cells[idx].value,
-            self.inferred_levels[idx.val() as usize],
-        )
+        let cell = self.cells[self.cell_idx(p)];
+        BoardCell::from_cell_state(p, cell.value, cell.solve_level)
     }
 
     /// Returns cumulative per-[`SolveLevel`] inference accounting for this [`MineField`].
@@ -750,12 +747,8 @@ impl MineField {
         (0..self.height()).flat_map(move |y| {
             (0..self.width()).map(move |x| {
                 let point = Point { x, y };
-                let idx = self.cell_idx(point);
-                BoardCell::from_cell_state(
-                    point,
-                    self.cells[idx].value,
-                    self.inferred_levels[idx.val() as usize],
-                )
+                let cell = self.cells[self.cell_idx(point)];
+                BoardCell::from_cell_state(point, cell.value, cell.solve_level)
             })
         })
     }
@@ -778,7 +771,7 @@ impl MineField {
             .map(|&idx| self.coordinates(idx))
     }
 
-    /// Returns an iterator over contradictory opened clue [`Point`] coordinates currently on the
+    /// Returns an iterator over contradictory opened cell [`Point`] coordinates currently on the
     /// board.
     pub fn invalid_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
         self.invalid_cells
@@ -797,7 +790,7 @@ impl MineField {
     /// Returns the calculated or trivial mine probability for the cell at `p`.
     ///
     /// - Known or inferred mines (`CellValue::Mine` / [`InferredValue::Mine`]) return `Exact(1.0)`.
-    /// - Opened clues, inferred safe cells ([`InferredValue::Safe`]), and walls return
+    /// - Opened cells, inferred safe cells ([`InferredValue::Safe`]), and walls return
     ///   `Exact(0.0)`.
     /// - Un-inferred `Unknown` cells return `NotCalculated` until
     ///   [`MineField::calculate_probabilities`] (or one of its `_with_timeout` / `_with_options`
@@ -853,7 +846,7 @@ impl MineField {
     }
 
     /// Returns the common calculated mine probability for un-inferred `Unknown` exterior cells
-    /// (cells not adjacent to any opened clue).
+    /// (cells not adjacent to any opened cell).
     ///
     /// Returns [`CellProbability::NotCalculated`] if probabilities have not been calculated yet,
     /// were invalidated by a board update, or no exterior unknown cells remain on the board.
@@ -868,7 +861,7 @@ impl MineField {
     }
 
     /// Returns an iterator over all currently `Unknown` exterior cells (unknown cells not
-    /// adjacent to any opened clue). All yielded cells share [`MineField::exterior_probability`].
+    /// adjacent to any opened cell). All yielded cells share [`MineField::exterior_probability`].
     pub fn exterior_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
         InteriorUnknownIter {
             field: self,
@@ -879,7 +872,7 @@ impl MineField {
     }
 
     /// Returns an iterator over all currently `Unknown` frontier cells (cells adjacent to at least
-    /// one opened clue).
+    /// one opened cell).
     ///
     /// When probabilities have been calculated via [`MineField::calculate_probabilities`] (or one
     /// of its `_with_timeout` / `_with_options` variants), entries are yielded in ascending mine
@@ -1176,7 +1169,7 @@ impl MineField {
     /// # Entry Preconditions & Exit Postconditions
     /// - Entry: arbitrary valid/invalid [`MineField`] state after user updates.
     /// - Exit (prefix interrupted by budget): returns [`SolveOutcome`] with `was_interrupted() ==
-    ///   true`; un-evaluated `Basic` clues stay intact and cell probabilities remain
+    ///   true`; un-evaluated `Basic` cells stay intact and cell probabilities remain
     ///   [`CellProbability::NotCalculated`].
     /// - Exit (prefix complete): [`SolveLevel::Complete`] runs (reusing any cached region tallies)
     ///   and populates [`MineField::cell_probability`] / [`MineField::frontier_cells`] /
@@ -1269,10 +1262,10 @@ impl MineField {
     /// Dispatches a single solver level (`level`) under `opts` and shared `budget`.
     ///
     /// # Entry Preconditions
-    /// - For [`SolveLevel::Basic`]: `solved_queue` holds clues/frontier cells needing `Basic`
+    /// - For [`SolveLevel::Basic`]: `solved_queue` holds opened/frontier cells needing `Basic`
     ///   reduction.
     /// - For [`SolveLevel::Subset`] / [`SolveLevel::Complete`]: `solved_queue` MUST be empty (all
-    ///   preceding `Basic` deductions settled so every active partition clue satisfies `0 <
+    ///   preceding `Basic` deductions settled so every active partition constraint satisfies `0 <
     ///   remaining_mines < unknown_count`).
     ///
     /// # Exit Postconditions
@@ -1422,19 +1415,22 @@ impl MineField {
     /// # Entry Preconditions
     /// - Neighbor bitmasks, `invalid_cells`, and `cells` match the committed board state (via
     ///   [`Self::apply_updates`] or an upstream solver pass).
-    /// - `solved_queue` holds clues/frontier cells queued since the last pass (empty is a no-op).
+    /// - `solved_queue` holds opened/frontier cells queued since the last pass (empty is a no-op).
     /// - `budget` tracks remaining deterministic work units and optional wall-clock deadline.
     ///
     /// # Exit Postconditions
     /// - Drains every reachable single-cell cascade (`CLEARED` / `FLAGGED` at [`SolveLevel::Basic`])
     ///   across the board unless interrupted by `budget` (never aborts early on safe cells).
-    /// - `cleared_cells`, `flagged_cells`, `invalid_cells`, `inference_stats`, `inferred_levels`,
-    ///   and `exterior_cursor` are compacted and up to date; impacted unsolved clues and frontier
-    ///   cells are queued on `pending_partition_queue` (existing `partitions` are not modified here).
-    /// - When `interrupted == false`: `solved_queue` is empty and all non-invalid remaining frontier
-    ///   clues satisfy `0 < remaining_mines < unknown_count`.
+    /// - Cleans `cleared_cells`, `flagged_cells`, `invalid_cells`, `inference_stats`, and
+    ///   `exterior_cursor`; sets `cells[idx].solve_level` to `Some(SolveLevel::Basic)` on newly
+    ///   inferred neighbors and advances processed opened cells via
+    ///   [`Cell::advance_solve_level`].
+    /// - Queues unsettled or partitioned opened/frontier cells onto `pending_partition_queue`
+    ///   (existing `partitions` are not modified here).
+    /// - When `interrupted == false`: `solved_queue` is empty and all non-invalid remaining
+    ///   frontier opened cells satisfy `0 < remaining_mines < unknown_count`.
     /// - When `interrupted == true`: halts cleanly between `solved_queue` items with any partial
-    ///   inferences committed and untouched clues preserved on `solved_queue` for resumption.
+    ///   inferences committed and untouched cells preserved on `solved_queue` for resumption.
     /// - `budget` reflects consumed work units and timeout state.
     fn solve_basic_pass(&mut self, budget: &mut SolveBudget) -> BasicPassOutcome {
         let t = self.metrics.start_timer();
@@ -1446,7 +1442,7 @@ impl MineField {
         outcome
     }
 
-    /// Placeholder pass for [`SolveLevel::Subset`] multi-clue deductions.
+    /// Placeholder pass for [`SolveLevel::Subset`] multi-constraint deductions.
     ///
     /// # Entry Preconditions
     /// - `solved_queue` is empty.
@@ -1459,7 +1455,7 @@ impl MineField {
         _opts: SolvePassOptions,
         _budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
-        // Placeholder: subset-difference logic will inspect unresolved boundary clues here and
+        // Placeholder: subset-difference logic will inspect unresolved boundary constraints here and
         // return `made_progress = true` whenever a new inference is produced so
         // `solve_logical_prefix` cascades `Basic` before escalating.
         SolvePassOutcome::default()
@@ -1882,9 +1878,18 @@ impl MineField {
         }
     }
 
-    /// Updates `self.cells[idx].value` to `new_value`, updates `inferred_levels` /
+    /// Updates `self.cells[idx].value` to `new_value`, maintains `solve_level` and
     /// `inference_stats`, synchronizes neighbor direction bitmasks, and queues affected cells onto
-    /// `desolved_queue` and `solved_queue`. Returns `false` if the cell already held `new_value`.
+    /// `desolved_queue`, `solved_queue`, and `pending_partition_queue`.
+    ///
+    /// Returns `false` if the cell already held `new_value`.
+    ///
+    /// # Invariants
+    /// - `cells[idx].solve_level` stores `inference_level` when `new_value.is_inferred()`, preserves
+    ///   prior `inference_stats` on confirmation (`CLEARED -> Opened`, `FLAGGED -> MINE`) while
+    ///   resetting `solve_level` to `None`, unrecords stats when reverting/contradicting an inference,
+    ///   and resets `solve_level` to `None` on non-inferred transitions or on any `Opened` neighbor
+    ///   re-queued onto `solved_queue`.
     fn change_cell_value(
         &mut self,
         idx: CellIdx,
@@ -1905,20 +1910,26 @@ impl MineField {
 
         // Update the new value and all neighbor back references
         self.cells[idx].value = new_value;
-        self.cells[idx].reset_solve_level();
         self.update_value_counts(prev_value, new_value);
         if new_value.is_inferred() {
+            if prev_value.is_inferred()
+                && let Some(prev_level) = self.cells[idx].solve_level.take()
+            {
+                self.inference_stats.unrecord(prev_value, prev_level);
+            }
             let level = inference_level.expect("inferred CellValue requires a SolveLevel");
-            self.inferred_levels[idx.val() as usize] = Some(level);
+            self.cells[idx].solve_level = Some(level);
             self.inference_stats.record(new_value, level);
         } else if prev_value.is_inferred()
-            && let Some(prev_level) = self.inferred_levels[idx.val() as usize].take()
+            && let Some(prev_level) = self.cells[idx].solve_level.take()
         {
             let is_confirmation = (prev_value == CellValue::CLEARED && new_value.is_opened())
                 || (prev_value == CellValue::FLAGGED && new_value == CellValue::MINE);
             if !is_confirmation {
                 self.inference_stats.unrecord(prev_value, prev_level);
             }
+        } else {
+            self.cells[idx].reset_solve_level();
         }
         let border_pad = self.width_with_border + 1;
         if prev_value.is_opened() {
@@ -2032,7 +2043,7 @@ impl MineField {
                 .clear_mask(FlagMask::GLOBAL_INFERRED.mask());
             let prev_value = self.cells[idx].value;
             if prev_value.is_inferred() {
-                if let Some(prev_level) = self.inferred_levels[idx.val() as usize].take() {
+                if let Some(prev_level) = self.cells[idx].solve_level.take() {
                     self.inference_stats.unrecord(prev_value, prev_level);
                 }
                 if prev_value == CellValue::CLEARED {
@@ -2165,6 +2176,7 @@ impl MineField {
         self.partition_ids[idx.val() as usize]
     }
 
+    /// Updates `partition_ids[idx]` and keeps [`FlagMask::IN_PARTITION`] in sync.
     #[inline]
     fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
         self.partition_ids[idx.val() as usize] = pid;
@@ -2177,6 +2189,8 @@ impl MineField {
         }
     }
 
+    /// Remaps active [`PartitionId`] values densely from `PartitionId::ONE`, clearing any stale
+    /// non-zero IDs (and [`FlagMask::IN_PARTITION`]) not present in `self.partitions`.
     pub(super) fn compact_partition(&mut self) {
         let mut id_map = vec![PartitionId::ZERO; self.partitions.slots_len()];
         let mut new_partitions = PartitionMap::with_capacity(self.partitions.len() + 1);
@@ -2209,14 +2223,15 @@ impl MineField {
     /// - `self.pending` contains buffered user edits since the previous commit.
     ///
     /// # Exit Postconditions
-    /// - `self.pending` and `self.desolved_queue` are empty; cell neighbor masks, counters, and
-    ///   `inference_stats` match the committed user values (newly introduced invalid clues are
-    ///   evaluated on demand via `solved_queue` until [`Self::process_solved`] caches them in
-    ///   `invalid_cells`).
+    /// - `self.pending` and `self.desolved_queue` are empty; cell neighbor masks, counters,
+    ///   `solve_level`, and `inference_stats` match the committed user values (newly introduced
+    ///   invalid opened cells are evaluated on demand via `solved_queue` until
+    ///   [`Self::process_solved`] caches them in `invalid_cells`).
     /// - If any cell changed, `probabilities`, `complete_logical_summary`, `subset_complete`, and
     ///   `global_inferred` caches are cleared/reset before desolving.
-    /// - Modified opened clues are queued on `self.solved_queue`; frontier changes are queued on
-    ///   `self.pending_partition_queue`.
+    /// - Modified or exposed opened cells have `solve_level` reset to `None` and are queued on
+    ///   `self.solved_queue`; frontier changes (and any cells visited by `process_desolved`) are
+    ///   queued on `self.pending_partition_queue`.
     /// - No new [`SolveLevel`] inferences are run automatically.
     fn apply_updates(&mut self) {
         #[cfg(feature = "debug")]
@@ -2374,22 +2389,23 @@ impl MineField {
     }
 
     /// Drains `solved_queue`, applying single-cell neighbor inferences (`all mines` / `all safe`)
-    /// at [`SolveLevel::Basic`], recording contradictory clues in `invalid_cells`, and forwarding
-    /// frontier cells to `pending_partition_queue`.
+    /// at [`SolveLevel::Basic`], recording contradictory opened cells in `invalid_cells`, and
+    /// forwarding frontier cells to `pending_partition_queue`.
     ///
     /// # Entry Preconditions
     /// - Neighbor bitmasks match the current committed cell values.
-    /// - `solved_queue` holds opened clues or frontier cells queued for single-cell evaluation.
+    /// - `solved_queue` holds opened or frontier cells queued for single-cell evaluation.
     ///
     /// # Exit Postconditions
     /// - Never aborts early on safe cells; cascades all reachable single-cell deductions until
     ///   `solved_queue` empties or `budget.check_exhausted()` returns `true`.
     /// - Queues unsettled/partitioned cells onto `pending_partition_queue`, appends any newly
-    ///   unsatisfiable clues to `invalid_cells`, and charges `budget` per
+    ///   unsatisfiable opened cells to `invalid_cells`, advances each evaluated opened cell via
+    ///   [`Cell::advance_solve_level`] (`SolveLevel::Basic`), and charges `budget` per
     ///   [`BASIC_CHECKS_PER_WORK_UNIT`] checks and per newly inferred neighbor.
     /// - Callers ([`Self::solve_basic_pass`]) are responsible for compacting `cleared_cells` /
     ///   `flagged_cells` / `invalid_cells` and advancing `exterior_cursor`.
-    /// - If `interrupted == false`: `solved_queue` is empty and all non-invalid opened clues are
+    /// - If `interrupted == false`: `solved_queue` is empty and all non-invalid opened cells are
     ///   reduced (`0 < remaining_mines < unknown_count`).
     /// - If `interrupted == true`: halts cleanly between `solved_queue` items leaving unprocessed
     ///   items on `solved_queue` for resumption; callers must NOT enter [`SolveLevel::Subset`] or
@@ -2461,9 +2477,10 @@ impl MineField {
     /// `(Opened, Unknown)` frontier components via [`Self::build_partition`].
     ///
     /// # Exit Postconditions
-    /// - `pending_partition_queue` is empty, every stale `partition_id` on singleton/dissolved
-    ///   cells is reset to [`PartitionId::ZERO`], and `self.partitions` matches every active
-    ///   frontier component.
+    /// - `pending_partition_queue` is empty, every stale entry in `partition_ids` on
+    ///   singleton/dissolved cells is reset to [`PartitionId::ZERO`] (with
+    ///   [`FlagMask::IN_PARTITION`] cleared), and `self.partitions` matches every active frontier
+    ///   component.
     fn partition(&mut self) {
         let start_partition_id = self.next_partition_id;
         if self.pending_partition_queue.is_empty() {
@@ -2524,7 +2541,7 @@ impl MineField {
 
     /// BFS-walks the connected bipartite `(Opened, Unknown)` component starting from `root_idx`:
     /// - `root_pid`: prior partition ID at `root_idx` (removed if `is_opened` and nonzero).
-    /// - `is_opened`: `true` if `root_idx` is an opened clue, `false` if unknown frontier.
+    /// - `is_opened`: `true` if `root_idx` is an opened cell, `false` if unknown frontier.
     /// - `opened_buf` / `unknown_buf`: reusable scratch vectors cleared and filled with members.
     ///
     /// Returns the total component member count (discarding singleton components).
@@ -2761,7 +2778,6 @@ impl MineField {
         }
 
         let partition_ids = vec![PartitionId::ZERO; cells.len()].into_boxed_slice();
-        let inferred_levels = vec![None; cells.len()].into_boxed_slice();
         let mut field = Self {
             width_with_border: self.width_with_border,
             height_with_border: self.height_with_border,
@@ -2785,7 +2801,6 @@ impl MineField {
             pending_partition_queue: self.pending_partition_queue.clone(),
             metrics: Metrics::default(),
             inference_stats: InferenceStats::default(),
-            inferred_levels,
             cleared_cells: Vec::new(),
             flagged_cells: Vec::new(),
             dirty_cleared: false,
@@ -2869,8 +2884,8 @@ impl SolveOptions {
     /// One work unit represents an abstract, algorithm-independent measure of solver effort
     /// anchored around roughly one elementary constraint-search step (~100–300 CPU cycles, or
     /// typically a few tens of nanoseconds in optimized release builds on modern desktop CPUs).
-    /// Cheaper operations such as scanning clues in [`SolveLevel::Basic`] batch work
-    /// proportionally (1 unit per neighbor inference plus 1 unit per 16 clue checks) so budgets
+    /// Cheaper operations such as checking opened cells in [`SolveLevel::Basic`] batch work
+    /// proportionally (1 unit per neighbor inference plus 1 unit per 16 opened-cell checks) so budgets
     /// stay comparable across solver tiers.
     ///
     /// Unlike [`SolveOptions::with_max_duration`], work units are **deterministic across builds,
@@ -3904,14 +3919,14 @@ mod tests {
             InferredValue::Mine(SolveLevel::Basic)
         );
 
-        // Case A: Relax clue (1,0) from 2 -> 1 clears both Mine inferences.
+        // Case A: Relax opened cell (1,0) from 2 -> 1 clears both Mine inferences.
         field.update(".1");
         field.solve(SolveLevel::Basic);
         assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::None);
         assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::None);
         assert_eq!(field.unknown_count(), 2);
 
-        // Clue 0 infers both neighbors Safe.
+        // Opened(0) infers both neighbors Safe.
         field.update(".0");
         field.solve(SolveLevel::Basic);
         assert_eq!(
@@ -3953,7 +3968,7 @@ mod tests {
             InferredValue::Mine(SolveLevel::Basic)
         );
 
-        // Breaking update on LEFT clue changes (1,0) to Safe while keeping RIGHT (3,0) Mine.
+        // Breaking update on LEFT opened cell changes (1,0) to Safe while keeping RIGHT (3,0) Mine.
         field.update("0");
         field.solve(SolveLevel::Basic);
         assert_eq!(
@@ -4030,7 +4045,7 @@ mod tests {
         );
         assert_eq!(field.invalid_cells().count(), 1);
 
-        // Introducing a contradiction on the left preserves the right-side invalid clue.
+        // Introducing a contradiction on the left preserves the right-side invalid opened cell.
         field.update("0");
         field.solve(SolveLevel::Basic);
         assert_eq!(field.invalid_cells().count(), 2);
@@ -4413,7 +4428,7 @@ mod tests {
 
     #[test]
     fn test_wall_partition_split_and_rebridge() {
-        // Two '1' clues bridged across (2,0)=2 into one 10-cell partition
+        // Two '1' opened cells bridged across (2,0)=2 into one 10-cell partition
         let mut field = MineField::create(
             "1...1
              .....",
@@ -4587,7 +4602,7 @@ mod tests {
 
     #[test]
     fn test_solve_with_work_limit_interrupts_runaway_and_estimates_probabilities() {
-        // Degenerate lattice of '4' clues surrounded by unknowns has huge branching with little
+        // Degenerate lattice of '4' count cells surrounded by unknowns has huge branching with little
         // pruning; also include a small tractable 1-2-1 partition separated by a wall column.
         let mut field = MineField::create(
             ".......@...
@@ -5429,13 +5444,13 @@ mod tests {
             .unwrap();
         field.solve(SolveLevel::Basic);
         assert_eq!(field.opened_count(), 2);
-        // Cell (2, 0) was inferred FLAGGED by Basic solver via the adjacent `1` clue.
+        // Cell (2, 0) was inferred FLAGGED by Basic solver via the adjacent `1` count cell.
         assert_eq!(field.unknown_count(), 0);
         assert!(field.is_won());
         assert_all_invariants(&field);
 
         // Even with an isolated exterior mine that has never been inferred/flagged, opening all
-        // safe cells wins (`4x1` with 2 mines: `(2, 0)` is flagged by clue `1`, while `(3, 0)`
+        // safe cells wins (`4x1` with 2 mines: `(2, 0)` is flagged by count cell `1`, while `(3, 0)`
         // stays `UNKNOWN`).
         let mut with_unflagged_mine = MineField::with_mine_count(4, 1, 2).unwrap();
         with_unflagged_mine
@@ -5465,7 +5480,7 @@ mod tests {
             }])
             .unwrap();
         pending_cleared.solve(SolveLevel::Basic);
-        // (1, 0) was inferred CLEARED by basic_solve via the adjacent `0` clue, not opened yet.
+        // (1, 0) was inferred CLEARED by basic_solve via the adjacent `0` cell, not opened yet.
         assert_eq!(pending_cleared.opened_count(), 1);
         assert_eq!(pending_cleared.unknown_count(), 1);
         assert!(!pending_cleared.is_won());
@@ -5486,7 +5501,7 @@ mod tests {
         assert!(walled.is_won());
         assert_all_invariants(&walled);
 
-        // Contradictory clues never report is_won.
+        // Contradictory opened cells never report is_won.
         let mut invalid = MineField::with_mine_count(2, 1, 1).unwrap();
         invalid
             .set_cells([UserCell {
@@ -5499,7 +5514,7 @@ mod tests {
 
     #[test]
     fn test_exterior_probability_and_exterior_cells() {
-        // 4x2 board with clue `1` at (0, 0) and 3 total mines:
+        // 4x2 board with `Opened(1)` at (0, 0) and 3 total mines:
         // Frontier unknowns touching (0, 0): {(1, 0), (0, 1), (1, 1)} (partition has 1 mine).
         // Exterior unknowns: {(2, 0), (3, 0), (2, 1), (3, 1)} (4 cells sharing 2 mines => 0.5).
         let mut field = MineField::with_mine_count(4, 2, 3).unwrap();
@@ -5520,7 +5535,7 @@ mod tests {
         assert_eq!(field.exterior_probability(), CellProbability::Exact(0.5));
         assert_all_invariants(&field);
 
-        // Revealing an opened clue covering the remaining exterior cells leaves zero exterior
+        // Revealing an opened cell covering the remaining exterior cells leaves zero exterior
         // cells, so exterior_cells() is empty and exterior_probability() returns NotCalculated even
         // after solving.
         field.update("...2");
@@ -5745,7 +5760,7 @@ mod tests {
             "0.@121@.1.
              ..@...@...",
         );
-        // `Basic` infers (1,0) and (0..=1,1) as Safe from the `0` clue, while leaving 1-2-1
+        // `Basic` infers (1,0) and (0..=1,1) as Safe from the `0` cell, while leaving 1-2-1
         // untouched.
         assert!(layered.solve(SolveLevel::Basic));
         assert_eq!(
@@ -5828,7 +5843,7 @@ mod tests {
 
     #[test]
     fn test_solve_until_safe_level_caps_and_inference_stats_accounting() {
-        // Basic-solvable clue `(0,0)=0` next to a `1-2-1` partition:
+        // Basic-solvable opened cell `(0,0)=0` next to a `1-2-1` partition:
         // `solve_until_safe(SolveLevel::Basic)` stops after finding `Basic` safe cells and leaves
         // the `1-2-1` partition untouched.
         let mut capped = MineField::create(
@@ -5924,14 +5939,14 @@ mod tests {
 
     #[test]
     fn test_solve_options_work_budget_timeout_and_reuse() {
-        // 1. `Basic` respects `max_work`, stops cleanly between clues without dropping queued work,
+        // 1. `Basic` respects `max_work`, stops cleanly between opened cells without dropping queued work,
         //    and prevents `Complete` from running until `solved_queue` finishes draining.
         let mut basic_chain = MineField::create(
             "0...@121
              ....@...",
         );
-        // (0,0)=0 infers 3 neighbors -> with max_work = 1, that single clue finishes its 3
-        // neighbors (`work` drops to 0), stops before finishing any additional clues or entering
+        // (0,0)=0 infers 3 neighbors -> with max_work = 1, that single opened cell finishes its 3
+        // neighbors (`work` drops to 0), stops before finishing any additional cells or entering
         // `Complete`.
         let step1 =
             basic_chain.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
@@ -5942,7 +5957,7 @@ mod tests {
             "0.@0.@121
              ..@..@...",
         );
-        // `max_work(0)` interrupts immediately before popping any `Basic` clue; `Complete` MUST
+        // `max_work(0)` interrupts immediately before popping any `Basic` cell; `Complete` MUST
         // NOT enter `prepare_partition_solve` / `finish_partition_solve`, keeping `solved_queue`
         // intact so a subsequent call finishes cleanly!
         let halted =
@@ -6008,13 +6023,13 @@ mod tests {
         assert!(timed.solve_until_safe_with_timeout(SolveLevel::Complete, Duration::from_secs(5)));
         assert!(timed.calculate_probabilities_with_timeout(Duration::from_secs(5)));
 
-        // 4. Multi-clue `Basic` interruption between clues preserves remaining clues in
+        // 4. Multi-cell `Basic` interruption between opened cells preserves remaining cells in
         //    `solved_queue`.
         let mut two_zeros = MineField::create(
             "0.@0.
              ..@..",
         );
-        // Each `0` clue infers 3 neighbors (consumes 3 work); with `max_work(3)`, the first `0`
+        // Each `0` cell infers 3 neighbors (consumes 3 work); with `max_work(3)`, the first `0`
         // finishes leaving remaining_work == 0, so the second `0` waits in `solved_queue`.
         let partial =
             two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(3));
@@ -6024,14 +6039,14 @@ mod tests {
         assert_eq!(partial.remaining_work(), Some(0));
         assert_eq!(two_zeros.inference_stats().safe_count(SolveLevel::Basic), 3);
 
-        // Resuming `Basic` finishes the second `0` clue!
+        // Resuming `Basic` finishes the second `0` cell!
         let rest = two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new());
         assert!(rest.is_complete());
         assert!(!rest.was_interrupted());
         assert_eq!(two_zeros.inference_stats().safe_count(SolveLevel::Basic), 6);
 
         // `Basic` never aborts early on safe cells under `solve_until_safe` / `return_early`:
-        // it drains every Basic clue across the board while still stopping before `Complete`.
+        // it drains every Basic opened cell across the board while still stopping before `Complete`.
         let mut full_basic_under_early = MineField::create(
             "0.@0.@121
              ..@..@...",
@@ -6153,7 +6168,7 @@ mod tests {
         field.update("1..\n...");
         assert_eq!(field.cells[c0].solve_level, Some(SolveLevel::Basic));
 
-        // Reverting an inferred mine neighbor back to unknown resets adjacent opened clues' levels.
+        // Reverting an inferred mine neighbor back to unknown resets adjacent opened cells' levels.
         field.update("...\n*..");
         assert_eq!(field.cells[c0].solve_level, None);
         assert_eq!(field.cells[c1].solve_level, None);
@@ -6161,5 +6176,18 @@ mod tests {
         field.solve(SolveLevel::Basic);
         assert_eq!(field.cells[c0].solve_level, Some(SolveLevel::Basic));
         assert_eq!(field.cells[c1].solve_level, Some(SolveLevel::Basic));
+
+        // Confirming an inferred safe cell (`CLEARED` -> `Opened`) preserves stats and resets its
+        // opened `solve_level` to `None` until solved as an opened cell.
+        let mut confirm = MineField::create("121\n...");
+        confirm.solve(SolveLevel::Complete);
+        let safe_idx = confirm.cell_idx(Point::new(1, 1));
+        assert_eq!(
+            confirm.cells[safe_idx].solve_level,
+            Some(SolveLevel::Complete)
+        );
+        confirm.update("...\n.0.");
+        assert_eq!(confirm.cells[safe_idx].solve_level, None);
+        assert_eq!(confirm.inference_stats().safe_count(SolveLevel::Complete), 1);
     }
 }

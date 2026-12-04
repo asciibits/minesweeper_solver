@@ -1,4 +1,4 @@
-//! Ground-truth Minesweeper mine placements and clue computation.
+//! Ground-truth Minesweeper mine placements and adjacent mine count computation.
 
 use std::fmt::{self, Display, Formatter};
 
@@ -11,7 +11,7 @@ use crate::solver::{
     utils::splitmix64,
 };
 
-/// Internal per-cell ground-truth representation (`0..=8` computed clue counts,
+/// Internal per-cell ground-truth representation (`0..=8` computed adjacent mine counts,
 /// `UNCOMPUTED_SAFE_VALUE` for lazy non-mine cells, `MINE_VALUE` for mines, or `WALL_VALUE` for
 /// walls).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -156,8 +156,8 @@ impl Board {
     /// Creates a [`Board`] from an ASCII `spec` (see the
     /// [specification format](crate#specification-format)).
     ///
-    /// It is recommended to omit clue digits—using only `'*'` (mines), `'@'` (interior walls), and
-    /// `'.'` (safe cells)—and let [`Board`] calculate the adjacent mine counts automatically. Clue
+    /// It is recommended to omit count digits—using only `'*'` (mines), `'@'` (interior walls), and
+    /// `'.'` (safe cells)—and let [`Board`] calculate the adjacent mine counts automatically. Count
     /// digits `'0'..='8'` are still supported (and verified against the neighbor mine counts
     /// implied by `'*'` cells) so formatted output from [`MineField`]'s `Display` works as
     /// expected.
