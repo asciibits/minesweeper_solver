@@ -1051,8 +1051,8 @@ impl<const MASK: u8> GuardedQueue<MASK> {
         cells[idx].flags.clear_mask(MASK);
     }
 
-    #[cfg(any(test, feature = "debug"))]
-    pub(super) fn iter(&self) -> impl Iterator<Item = CellIdx> {
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = CellIdx> + use<'_, MASK> {
         self.queue.iter().copied()
     }
 

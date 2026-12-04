@@ -479,8 +479,9 @@ impl Game {
         self.board.cell_value(point)
     }
 
-    /// Reveals the ground-truth values at `points` on the underlying [`MineField`] and runs a
-    /// solver pass.
+    /// Reveals the ground-truth values at `points` on the underlying [`MineField`] without running
+    /// solver deductions (call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute
+    /// inferences).
     ///
     /// # Panics
     ///
@@ -851,7 +852,7 @@ mod tests {
              ...
              ...",
         );
-        // Expose a cell to create a richer state with safe and inferred cells
+        // Expose a zero-region to create a partially opened board state
         builder.expand_points([Point { x: 0, y: 1 }]);
 
         let displayed = builder.to_string();
