@@ -969,16 +969,26 @@ mod tests {
         inc_field: &MineField,
         validation_metrics: &mut AggregatedMetrics,
     ) {
+        fn partition_after_basic(field: &mut MineField) {
+            while let Some(crate::solver::IndexedCell { idx, cell }) =
+                field.subset_queue.pop(&mut field.cells)
+            {
+                if cell.value.is_opened()
+                    && (!cell.neighbors.unknown().is_empty()
+                        || cell
+                            .flags
+                            .is_marked_mask(crate::solver::FlagMask::IN_PARTITION.mask()))
+                {
+                    field.partition_dirty_queue.push(&mut field.cells, idx);
+                }
+            }
+            field.partition();
+        }
+
         let mut inc_partitioned = inc_field.clone();
-        while inc_partitioned
-            .subset_queue
-            .pop(&mut inc_partitioned.cells)
-            .is_some()
-        {}
-        inc_partitioned.partition();
+        partition_after_basic(&mut inc_partitioned);
         let mut fresh_field = inc_field.rebuild_from_scratch();
-        while fresh_field.subset_queue.pop(&mut fresh_field.cells).is_some() {}
-        fresh_field.partition();
+        partition_after_basic(&mut fresh_field);
         validation_metrics.apply_metrics(&fresh_field.metrics);
 
         if inc_partitioned.partitions.len() != fresh_field.partitions.len() {
