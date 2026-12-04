@@ -131,9 +131,12 @@ pub struct MineField {
     neighbor_offsets: [i32; 8],
     /// Total number of mines on the board.
     mine_count: Option<u32>,
-    /// Row-major contiguous array of packed 8-byte per-cell state (neighbor masks, partition ID,
-    /// value, flags).
+    /// Row-major contiguous array of packed 8-byte per-cell state (value, monotonic solved
+    /// [`SolveLevel`], 16-bit flags, neighbor masks).
     cells: Box<[Cell]>,
+    /// Per-cell [`PartitionId`] stored parallel to `cells` so 16-bit queue/state flags fit inside
+    /// the 8-byte `Cell`.
+    partition_ids: Box<[PartitionId]>,
     /// Number of interior cells currently in an opened (`0..=8`) state.
     opened_count: u32,
     /// Number of interior cells currently in [`CellValue::UNKNOWN`] state.
@@ -346,6 +349,7 @@ impl MineField {
         let perimeter = (width as usize + height as usize) * 2;
 
         let cells = create_grid_with_border(width, height);
+        let partition_ids = vec![PartitionId::ZERO; cells.len()].into_boxed_slice();
         let inferred_levels = vec![None; cells.len()].into_boxed_slice();
 
         let width_with_border = width + 1;
@@ -357,6 +361,7 @@ impl MineField {
             neighbor_offsets: CellIdx::neighbor_offsets(width_with_border),
             mine_count,
             cells,
+            partition_ids,
             opened_count: 0,
             unknown_count: area as u32,
             known_mine_count: 0,
@@ -410,6 +415,7 @@ impl MineField {
         }
 
         reset_grid_with_border(&mut self.cells, width, height);
+        self.partition_ids.fill(PartitionId::ZERO);
         self.mine_count = mine_count;
         self.opened_count = 0;
         self.unknown_count = area as u32;
@@ -815,11 +821,12 @@ impl MineField {
         let Some(prob_cache) = &self.probabilities else {
             return CellProbability::NotCalculated;
         };
-        if cell.partition_id == PartitionId::ZERO {
+        if !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask()) {
             return prob_cache.exterior_probability;
         }
+        let pid = self.partition_id(idx);
         self.partitions
-            .get(&cell.partition_id)
+            .get(&pid)
             .and_then(|partition| partition.probability_for(idx))
             .unwrap_or(prob_cache.exterior_probability)
     }
@@ -1781,7 +1788,7 @@ impl MineField {
                         {
                             let cell = self.cells[idx];
                             if cell.value.is_unknown()
-                                && cell.partition_id == PartitionId::ZERO
+                                && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                                 && self.apply_global_deduction(idx, ext_val)
                             {
                                 made_progress = true;
@@ -1898,6 +1905,7 @@ impl MineField {
 
         // Update the new value and all neighbor back references
         self.cells[idx].value = new_value;
+        self.cells[idx].reset_solve_level();
         self.update_value_counts(prev_value, new_value);
         if new_value.is_inferred() {
             let level = inference_level.expect("inferred CellValue requires a SolveLevel");
@@ -1962,9 +1970,10 @@ impl MineField {
         }
         if new_value.is_opened() {
             self.solved_queue.push(&mut self.cells, idx);
-        self.cells[idx].value.reset_solve_level();
         } else if prev_value.is_opened()
-            || self.cells[idx].partition_id != PartitionId::ZERO
+            || self.cells[idx]
+                .flags
+                .is_marked_mask(FlagMask::IN_PARTITION.mask())
             || (new_value.is_unknown() && !self.cells[idx].neighbors.opened().is_empty())
         {
             self.pending_partition_queue.push(&mut self.cells, idx);
@@ -1990,7 +1999,7 @@ impl MineField {
                     self.desolved_queue.push(&mut self.cells, n_idx);
                 }
                 self.solved_queue.push(&mut self.cells, n_idx);
-                self.cells[n_idx].value.reset_solve_level();
+                self.cells[n_idx].reset_solve_level();
             }
         }
         true
@@ -2044,7 +2053,7 @@ impl MineField {
                 if !neighbors.opened().is_empty() {
                     let offsets = self.neighbor_offsets;
                     for n_idx in idx.neighbor_iter(&offsets, neighbors.opened()) {
-                        self.cells[n_idx].value.reset_solve_level();
+                        self.cells[n_idx].reset_solve_level();
                     }
                 }
             }
@@ -2151,6 +2160,23 @@ impl MineField {
         }
     }
 
+    #[inline]
+    fn partition_id(&self, idx: CellIdx) -> PartitionId {
+        self.partition_ids[idx.val() as usize]
+    }
+
+    #[inline]
+    fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
+        self.partition_ids[idx.val() as usize] = pid;
+        if pid != PartitionId::ZERO {
+            self.cells[idx].flags.mark_mask(FlagMask::IN_PARTITION.mask());
+        } else {
+            self.cells[idx]
+                .flags
+                .clear_mask(FlagMask::IN_PARTITION.mask());
+        }
+    }
+
     pub(super) fn compact_partition(&mut self) {
         let mut id_map = vec![PartitionId::ZERO; self.partitions.slots_len()];
         let mut new_partitions = PartitionMap::with_capacity(self.partitions.len() + 1);
@@ -2161,12 +2187,16 @@ impl MineField {
             new_pid = new_pid.inc();
         }
         self.partitions = new_partitions;
-        for cell in self.cells.iter_mut() {
-            if cell.partition_id > PartitionId::ZERO {
-                cell.partition_id = id_map
-                    .get(cell.partition_id.val() as usize)
+        for (cell, pid) in self.cells.iter_mut().zip(self.partition_ids.iter_mut()) {
+            if *pid > PartitionId::ZERO {
+                let mapped = id_map
+                    .get(pid.val() as usize)
                     .copied()
                     .unwrap_or(PartitionId::ZERO);
+                *pid = mapped;
+                if mapped == PartitionId::ZERO {
+                    cell.flags.clear_mask(FlagMask::IN_PARTITION.mask());
+                }
             }
         }
         self.next_partition_id = new_pid;
@@ -2258,9 +2288,10 @@ impl MineField {
             if queue.capacity() < est_cap {
                 queue.reserve(est_cap);
             }
-            while let Some(IndexedCell { idx, cell }) = self.desolved_queue.pop(&mut self.cells) {
-                if cell.partition_id != self.next_partition_id {
-                    self.enqueue_desolve(&mut queue, idx, cell.partition_id);
+            while let Some(IndexedCell { idx, cell: _ }) = self.desolved_queue.pop(&mut self.cells) {
+                let pid = self.partition_id(idx);
+                if pid != self.next_partition_id {
+                    self.enqueue_desolve(&mut queue, idx, pid);
                     while let Some(idx) = queue.pop() {
                         self.desolve_opened(idx, &mut queue);
                     }
@@ -2276,7 +2307,7 @@ impl MineField {
         if pid != PartitionId::ZERO {
             self.partitions.remove(&pid);
         }
-        self.cells[idx].partition_id = self.next_partition_id;
+        self.set_partition_id(idx, self.next_partition_id);
         queue.push(idx);
     }
 
@@ -2292,7 +2323,7 @@ impl MineField {
         }
 
         self.solved_queue.push(&mut self.cells, idx);
-        self.cells[idx].value.reset_solve_level();
+        self.cells[idx].reset_solve_level();
 
         self.metrics.add(
             Counter::NeighborVisits,
@@ -2309,8 +2340,8 @@ impl MineField {
         );
         for inferred_idx in idx.neighbor_iter(&offsets, neighbors.inferred()) {
             let inferred_cell = self.cells[inferred_idx];
-            if inferred_cell.partition_id != self.next_partition_id {
-                self.cells[inferred_idx].partition_id = self.next_partition_id;
+            if self.partition_id(inferred_idx) != self.next_partition_id {
+                self.set_partition_id(inferred_idx, self.next_partition_id);
                 let inferred_neighbors = inferred_cell.neighbors;
                 #[cfg(feature = "debug")]
                 {
@@ -2333,9 +2364,9 @@ impl MineField {
                 );
                 for opened_idx in inferred_idx.neighbor_iter(&offsets, inferred_neighbors.opened())
                 {
-                    let opened_cell = self.cells[opened_idx];
-                    if opened_cell.partition_id != self.next_partition_id {
-                        self.enqueue_desolve(queue, opened_idx, opened_cell.partition_id);
+                    let opened_pid = self.partition_id(opened_idx);
+                    if opened_pid != self.next_partition_id {
+                        self.enqueue_desolve(queue, opened_idx, opened_pid);
                     }
                 }
             }
@@ -2406,13 +2437,13 @@ impl MineField {
                 }
                 let updated = self.cells[idx];
                 if !updated.neighbors.unknown().is_empty()
-                    || updated.partition_id != PartitionId::ZERO
+                    || updated.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                 {
                     self.pending_partition_queue.push(&mut self.cells, idx);
                 }
                 self.mark_invalid_if_needed(idx);
-                self.cells[idx].value.advance_solve_level(SolveLevel::Basic);
-            } else if cell.partition_id != PartitionId::ZERO
+                self.cells[idx].advance_solve_level(SolveLevel::Basic);
+            } else if cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                 || (cell.value.is_unknown() && !cell.neighbors.opened().is_empty())
             {
                 self.pending_partition_queue.push(&mut self.cells, idx);
@@ -2454,39 +2485,35 @@ impl MineField {
             self.pending_partition_queue.pop(&mut self.cells)
         {
             partition_steps += 1;
+            let pid = self.partition_id(idx);
             let is_opened = if cell.value.is_opened() {
                 if cell.neighbors.unknown().is_empty() {
-                    if cell.partition_id != PartitionId::ZERO {
-                        self.partitions.remove(&cell.partition_id);
-                        self.cells[idx].partition_id = PartitionId::ZERO;
+                    if pid != PartitionId::ZERO {
+                        self.partitions.remove(&pid);
+                        self.set_partition_id(idx, PartitionId::ZERO);
                     }
                     continue;
                 }
                 true
             } else if cell.value.is_unknown() {
                 if cell.neighbors.opened().is_empty() {
-                    if cell.partition_id != PartitionId::ZERO {
-                        self.partitions.remove(&cell.partition_id);
-                        self.cells[idx].partition_id = PartitionId::ZERO;
+                    if pid != PartitionId::ZERO {
+                        self.partitions.remove(&pid);
+                        self.set_partition_id(idx, PartitionId::ZERO);
                     }
                     continue;
                 }
                 false
             } else {
-                if cell.partition_id < start_partition_id {
-                    self.cells[idx].partition_id = PartitionId::ZERO;
+                if pid != PartitionId::ZERO && pid < start_partition_id {
+                    self.set_partition_id(idx, PartitionId::ZERO);
                 }
                 continue;
             };
 
-            if cell.partition_id < start_partition_id {
-                partition_steps += self.build_partition(
-                    idx,
-                    cell.partition_id,
-                    is_opened,
-                    &mut opened_buf,
-                    &mut unknown_buf,
-                );
+            if pid < start_partition_id {
+                partition_steps +=
+                    self.build_partition(idx, pid, is_opened, &mut opened_buf, &mut unknown_buf);
             }
         }
 
@@ -2514,7 +2541,7 @@ impl MineField {
 
         let next_pid = self.next_partition_id;
         let offsets = self.neighbor_offsets;
-        self.cells[root_idx].partition_id = next_pid;
+        self.set_partition_id(root_idx, next_pid);
         if is_opened {
             if root_pid != PartitionId::ZERO {
                 self.partitions.remove(&root_pid);
@@ -2535,8 +2562,8 @@ impl MineField {
                 self.metrics
                     .add(Counter::NeighborVisits, u64::from(unknown.len()));
                 for n_idx in idx.neighbor_iter(&offsets, unknown) {
-                    if self.cells[n_idx].partition_id != next_pid {
-                        self.cells[n_idx].partition_id = next_pid;
+                    if self.partition_id(n_idx) != next_pid {
+                        self.set_partition_id(n_idx, next_pid);
                         unknown_buf.push(n_idx);
                     }
                 }
@@ -2548,12 +2575,12 @@ impl MineField {
                 self.metrics
                     .add(Counter::NeighborVisits, u64::from(opened.len()));
                 for n_idx in idx.neighbor_iter(&offsets, opened) {
-                    let pid = self.cells[n_idx].partition_id;
+                    let pid = self.partition_id(n_idx);
                     if pid != next_pid {
                         if pid != PartitionId::ZERO {
                             self.partitions.remove(&pid);
                         }
-                        self.cells[n_idx].partition_id = next_pid;
+                        self.set_partition_id(n_idx, next_pid);
                         opened_buf.push(n_idx);
                     }
                 }
@@ -2562,7 +2589,7 @@ impl MineField {
 
         let len = (opened_buf.len() + unknown_buf.len()) as u32;
         if len <= 1 {
-            self.cells[root_idx].partition_id = PartitionId::ZERO;
+            self.set_partition_id(root_idx, PartitionId::ZERO);
         } else {
             self.next_partition_id = next_pid.inc();
             self.metrics.inc(Counter::PartitionsCreated);
@@ -2729,10 +2756,11 @@ impl MineField {
         }
         for cell in cells.iter_mut() {
             cell.neighbors.reset();
-            cell.partition_id = PartitionId::ZERO;
+            cell.reset_solve_level();
             cell.flags = CellFlags::new();
         }
 
+        let partition_ids = vec![PartitionId::ZERO; cells.len()].into_boxed_slice();
         let inferred_levels = vec![None; cells.len()].into_boxed_slice();
         let mut field = Self {
             width_with_border: self.width_with_border,
@@ -2740,6 +2768,7 @@ impl MineField {
             neighbor_offsets: self.neighbor_offsets,
             mine_count: self.mine_count,
             cells,
+            partition_ids,
             opened_count: 0,
             unknown_count: self.width() * self.height(),
             known_mine_count: 0,
@@ -3278,10 +3307,14 @@ mod tests {
 
     fn assert_partition_invariants(field: &MineField) {
         let mut partition_sizes: HashMap<PartitionId, u16> = HashMap::new();
-        for cell in &field.cells {
-            if cell.partition_id != PartitionId::ZERO {
-                assert!(cell.partition_id < field.next_partition_id);
-                *partition_sizes.entry(cell.partition_id).or_insert(0) += 1;
+        for (cell, &pid) in field.cells.iter().zip(field.partition_ids.iter()) {
+            assert_eq!(
+                cell.flags.is_marked(FlagMask::IN_PARTITION),
+                pid != PartitionId::ZERO
+            );
+            if pid != PartitionId::ZERO {
+                assert!(pid < field.next_partition_id);
+                *partition_sizes.entry(pid).or_insert(0) += 1;
             }
         }
         for (pid, partition) in &field.partitions {
@@ -3330,7 +3363,7 @@ mod tests {
     }
 
     fn partition_cell_count(field: &MineField, pid: PartitionId) -> usize {
-        field.cells.iter().filter(|c| c.partition_id == pid).count()
+        field.partition_ids.iter().filter(|&&p| p == pid).count()
     }
 
     #[test]
@@ -3680,14 +3713,14 @@ mod tests {
         // Left: {(0,0), (1,0), (0,1), (1,1)} (4 cells)
         // Right: {(4,0), (3,0), (4,1), (3,1)} (4 cells)
         assert_eq!(field.partitions.len(), 2);
-        let p_left = field.cells[c00].partition_id;
-        let p_right = field.cells[c40].partition_id;
+        let p_left = field.partition_id(c00);
+        let p_right = field.partition_id(c40);
         assert_ne!(p_left, PartitionId::ZERO);
         assert_ne!(p_right, PartitionId::ZERO);
         assert_ne!(p_left, p_right);
         assert_eq!(partition_cell_count(&field, p_left), 4);
         assert_eq!(partition_cell_count(&field, p_right), 4);
-        assert_eq!(field.cells[c20].partition_id, PartitionId::ZERO);
+        assert_eq!(field.partition_id(c20), PartitionId::ZERO);
         assert!(field.cells[c20].neighbors.opened().is_empty());
         assert!(field.cells[c20].neighbors.inferred().is_empty());
         assert_all_invariants(&field);
@@ -3698,7 +3731,7 @@ mod tests {
         field.solve(SolveLevel::Basic);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
-        let merged_pid = field.cells[c20].partition_id;
+        let merged_pid = field.partition_id(c20);
         assert_ne!(merged_pid, PartitionId::ZERO);
         assert_eq!(partition_cell_count(&field, merged_pid), 10);
         assert_eq!(field.cells[c10].neighbors.opened(), W | E);
@@ -3725,12 +3758,12 @@ mod tests {
         let c41 = field.cell_idx(Point::new(4, 1));
 
         assert_eq!(field.partitions.len(), 1);
-        let initial_pid = field.cells[c00].partition_id;
+        let initial_pid = field.partition_id(c00);
         assert_ne!(initial_pid, PartitionId::ZERO);
         for y in 0..field.height() {
             for x in 0..field.width() {
                 assert_eq!(
-                    field.cells[field.cell_idx(Point::new(x, y))].partition_id,
+                    field.partition_id(field.cell_idx(Point::new(x, y))),
                     initial_pid
                 );
             }
@@ -3748,15 +3781,15 @@ mod tests {
         assert_eq!(field.partitions.len(), 2);
         assert!(field.cells[c20].neighbors.unknown().is_empty());
 
-        let left_pid = field.cells[c00].partition_id;
-        let right_pid = field.cells[c40].partition_id;
+        let left_pid = field.partition_id(c00);
+        let right_pid = field.partition_id(c40);
         assert_ne!(left_pid, PartitionId::ZERO);
         assert_ne!(right_pid, PartitionId::ZERO);
         assert_ne!(left_pid, right_pid);
-        assert_eq!(field.cells[c10].partition_id, left_pid);
-        assert_eq!(field.cells[c01].partition_id, left_pid);
-        assert_eq!(field.cells[c30].partition_id, right_pid);
-        assert_eq!(field.cells[c41].partition_id, right_pid);
+        assert_eq!(field.partition_id(c10), left_pid);
+        assert_eq!(field.partition_id(c01), left_pid);
+        assert_eq!(field.partition_id(c30), right_pid);
+        assert_eq!(field.partition_id(c41), right_pid);
         assert_eq!(partition_cell_count(&field, left_pid), 3);
         assert_eq!(partition_cell_count(&field, right_pid), 3);
 
@@ -4034,17 +4067,17 @@ mod tests {
         // Right: {(3,0), (4,0), (4,1)}
         assert_eq!(field.partitions.len(), 2);
         let c20 = field.cell_idx(Point::new(2, 0));
-        assert_eq!(field.cells[c20].partition_id, PartitionId::ZERO);
+        assert_eq!(field.partition_id(c20), PartitionId::ZERO);
         for x in 1..=3 {
             let idx = field.cell_idx(Point { x, y: 1 });
             assert!(field.cells[idx].value.is_mine());
-            assert_eq!(field.cells[idx].partition_id, PartitionId::ZERO);
+            assert_eq!(field.partition_id(idx), PartitionId::ZERO);
         }
 
         let c00 = field.cell_idx(Point::new(0, 0));
         let c40 = field.cell_idx(Point::new(4, 0));
-        let left_pid = field.cells[c00].partition_id;
-        let right_pid = field.cells[c40].partition_id;
+        let left_pid = field.partition_id(c00);
+        let right_pid = field.partition_id(c40);
         assert_ne!(left_pid, PartitionId::ZERO);
         assert_ne!(right_pid, PartitionId::ZERO);
         assert_ne!(left_pid, right_pid);
@@ -4067,7 +4100,7 @@ mod tests {
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         let c1 = field.cell_idx(Point::new(1, 0));
-        assert_eq!(field.cells[c1].partition_id, PartitionId::ZERO);
+        assert_eq!(field.partition_id(c1), PartitionId::ZERO);
         assert_all_invariants(&field);
     }
 
@@ -4082,8 +4115,8 @@ mod tests {
         field.solve(SolveLevel::Basic);
         field.partition();
         assert!(field.partitions.is_empty());
-        for cell in field.cells.iter() {
-            assert_eq!(cell.partition_id, PartitionId::ZERO);
+        for &pid in field.partition_ids.iter() {
+            assert_eq!(pid, PartitionId::ZERO);
         }
         assert_all_invariants(&field);
     }
@@ -4397,14 +4430,14 @@ mod tests {
         assert_eq!(field.partitions.len(), 2);
         let c00 = field.cell_idx(Point::new(0, 0));
         let c40 = field.cell_idx(Point::new(4, 0));
-        assert_ne!(field.cells[c00].partition_id, field.cells[c40].partition_id);
+        assert_ne!(field.partition_id(c00), field.partition_id(c40));
 
         // Restoring (2,0) as Opened(2) bridges the two partitions back into one
         field.update("..2");
         field.solve(SolveLevel::Basic);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
-        assert_eq!(field.cells[c00].partition_id, field.cells[c40].partition_id);
+        assert_eq!(field.partition_id(c00), field.partition_id(c40));
         assert_all_invariants(&field);
     }
 
@@ -4539,7 +4572,7 @@ mod tests {
         field.solve(SolveLevel::Basic);
         field.partition();
         let c10 = field.cell_idx(Point::new(1, 0));
-        let pid = field.cells[c10].partition_id;
+        let pid = field.partition_id(c10);
         assert_ne!(pid, PartitionId::ZERO);
 
         // Reveal (2,0)=0 -> infers (1,1) Safe. Now (1,0)=1 has only 1 unknown neighbor (0,1),
@@ -4548,7 +4581,7 @@ mod tests {
         field.solve(SolveLevel::Basic);
         field.partition();
         assert!(field.partitions.is_empty());
-        assert_eq!(field.cells[c10].partition_id, PartitionId::ZERO);
+        assert_eq!(field.partition_id(c10), PartitionId::ZERO);
         assert_all_invariants(&field);
     }
 
@@ -5139,11 +5172,11 @@ mod tests {
         );
 
         // Largest partition was not solved yet; small and medium were solved.
-        let largest_pid = field.cells[field.cell_idx((7, 0).into())].partition_id;
+        let largest_pid = field.partition_id(field.cell_idx((7, 0).into()));
         assert_ne!(largest_pid, PartitionId::ZERO);
         assert!(field.partitions[&largest_pid].stats().is_none());
 
-        let small_pid = field.cells[field.cell_idx((0, 0).into())].partition_id;
+        let small_pid = field.partition_id(field.cell_idx((0, 0).into()));
         assert!(field.partitions[&small_pid].stats().is_some());
 
         // Probabilities are not calculated until calculate_probabilities().
@@ -6109,24 +6142,24 @@ mod tests {
         let mut field = MineField::create("121\n...");
         let c0 = field.cell_idx(Point::new(0, 0));
         let c1 = field.cell_idx(Point::new(1, 0));
-        assert_eq!(field.cells[c0].value.solve_level(), None);
-        assert_eq!(field.cells[c1].value.solve_level(), None);
+        assert_eq!(field.cells[c0].solve_level, None);
+        assert_eq!(field.cells[c1].solve_level, None);
 
         field.solve(SolveLevel::Basic);
-        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
-        assert_eq!(field.cells[c1].value.solve_level(), Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c0].solve_level, Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c1].solve_level, Some(SolveLevel::Basic));
 
         // Re-submitting the same opened mine count must not reset its solved level or re-queue it.
         field.update("1..\n...");
-        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c0].solve_level, Some(SolveLevel::Basic));
 
         // Reverting an inferred mine neighbor back to unknown resets adjacent opened clues' levels.
         field.update("...\n*..");
-        assert_eq!(field.cells[c0].value.solve_level(), None);
-        assert_eq!(field.cells[c1].value.solve_level(), None);
+        assert_eq!(field.cells[c0].solve_level, None);
+        assert_eq!(field.cells[c1].solve_level, None);
 
         field.solve(SolveLevel::Basic);
-        assert_eq!(field.cells[c0].value.solve_level(), Some(SolveLevel::Basic));
-        assert_eq!(field.cells[c1].value.solve_level(), Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c0].solve_level, Some(SolveLevel::Basic));
+        assert_eq!(field.cells[c1].solve_level, Some(SolveLevel::Basic));
     }
 }

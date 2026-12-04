@@ -11,7 +11,6 @@ use std::{
 use crate::solver::{
     bitset::BitSetIterator,
     grid::{DirectionSet, Point},
-    partition::PartitionId,
 };
 
 /// Returns the `(x, y)` [`Point`] for linear cell index `idx` in a grid of width `width`.
@@ -106,18 +105,6 @@ pub(crate) mod api {
         #[inline]
         pub(crate) const fn index(self) -> usize {
             (self as u8 - 1) as usize
-        }
-
-        #[inline]
-        #[cfg(test)]
-        pub(super) const fn from_bits(bits: u8) -> Option<Self> {
-            match bits {
-                0 => None,
-                1 => Some(Self::Basic),
-                2 => Some(Self::Subset),
-                3 => Some(Self::Complete),
-                _ => unreachable!(),
-            }
         }
     }
 
@@ -393,10 +380,9 @@ impl Display for CellIdx {
     }
 }
 
-/// Compact internal cell value packing the cell state (low 4 bits) and monotonic solved
-/// [`SolveLevel`] (bits `4..=6`), leaving bit `7` reserved.
+/// Compact (4-bit) internal cell value that packs the user value and any solver inference.
 ///
-/// # Low 4-Bit Encoding (`bits 0..=3`)
+/// # Encoding
 ///
 /// | Value | Binary | Meaning | `is_opened()` | `is_safe()` | `is_mine()` | `is_inferred()` | `cell_type()` |
 /// | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -406,60 +392,23 @@ impl Display for CellIdx {
 /// | `12` | `1100` | Unknown | `false` | `false` | `false` | `false` | [`CellType::Unknown`] |
 /// | `14` | `1110` | User Mine | `false` | `false` | `true` | `false` | [`CellType::Mine`] |
 /// | `15` | `1111` | Inferred Mine (Flag) | `false` | `false` | `true` | `true` | [`CellType::Flag`] |
-///
-/// # Upper Bits
-///
-/// - Bits `4..=6` ([`Self::SOLVE_LEVEL_MASK`]): highest [`SolveLevel`] that has processed this
-///   opened clue (`0` = unprocessed, `1..=7` = [`SolveLevel`]). Monotonic across solves until
-///   neighbors change; always `0` on non-opened values.
-/// - Bit `7` (`0b1000_0000`): unused and reserved.
-///
-/// # Equality & Predicates
-///
-/// [`PartialEq`], [`Eq`], and [`std::hash::Hash`] compare only the low 4 value bits so an
-/// [`Opened`](UserCellValue::Opened) cell matches regardless of its embedded [`SolveLevel`].
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct CellValue(u8);
 
-impl PartialEq for CellValue {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        (self.0 ^ other.0) & Self::VALUE_MASK == 0
-    }
-}
-
-impl Eq for CellValue {}
-
-impl std::hash::Hash for CellValue {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.value_bits().hash(state);
-    }
-}
-
 impl CellValue {
-    const VALUE_MASK: u8 = 0b0000_1111;
-    const SOLVE_LEVEL_MASK: u8 = 0b0111_0000;
-    const SOLVE_LEVEL_SHIFT: u8 = 4;
     const INFERRED_MASK: u8 = 0b1001;
 
-    const CLEARED_BITS: u8 = 0b1001;
-    const WALL_BITS: u8 = 0b1010;
-    const UNKNOWN_BITS: u8 = 0b1100;
-    const MINE_BITS: u8 = 0b1110;
-    const FLAGGED_BITS: u8 = 0b1111;
-
     /// The solver deduced the cell is safe.
-    pub(super) const CLEARED: Self = Self(Self::CLEARED_BITS);
+    pub(super) const CLEARED: Self = Self(0b1001);
     /// Nothing is known about the cell.
-    pub(super) const UNKNOWN: Self = Self(Self::UNKNOWN_BITS);
+    pub(super) const UNKNOWN: Self = Self(0b1100);
     /// Cell is an interior wall.
-    pub(super) const WALL: Self = Self(Self::WALL_BITS);
+    pub(super) const WALL: Self = Self(0b1010);
     /// The cell is provided as a mine.
-    pub(super) const MINE: Self = Self(Self::MINE_BITS);
+    pub(super) const MINE: Self = Self(0b1110);
     /// The solver deduced the cell is a mine.
-    pub(super) const FLAGGED: Self = Self(Self::FLAGGED_BITS);
+    pub(super) const FLAGGED: Self = Self(0b1111);
 
     /// Creates the value of a revealed, user-supplied count cell.
     pub(super) fn for_mine_count(mine_count: u8) -> CellValue {
@@ -471,56 +420,19 @@ impl CellValue {
     }
 
     #[inline]
-    const fn value_bits(self) -> u8 {
-        self.0 & Self::VALUE_MASK
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub(super) const fn solve_level(self) -> Option<SolveLevel> {
-        SolveLevel::from_bits((self.0 & Self::SOLVE_LEVEL_MASK) >> Self::SOLVE_LEVEL_SHIFT)
-    }
-
-    /// Returns `true` if this cell has already been processed at or beyond `level`.
-    #[inline]
-    #[allow(dead_code)]
-    pub(super) fn is_solved_at(self, level: SolveLevel) -> bool {
-        debug_assert!(self.is_opened() || (self.0 & Self::SOLVE_LEVEL_MASK) == 0);
-        (self.0 & Self::SOLVE_LEVEL_MASK) >= ((level as u8) << Self::SOLVE_LEVEL_SHIFT)
-    }
-
-    /// Monotonically advances the embedded [`SolveLevel`] on this opened clue to at least `level`.
-    #[inline]
-    pub(super) fn advance_solve_level(&mut self, level: SolveLevel) {
-        const {
-            assert!(SolveLevel::COUNT <= 7);
-        }
-        debug_assert!(self.is_opened());
-        let target = (level as u8) << Self::SOLVE_LEVEL_SHIFT;
-        let current = self.0 & Self::SOLVE_LEVEL_MASK;
-        self.0 = (self.0 & !Self::SOLVE_LEVEL_MASK) | current.max(target);
-    }
-
-    /// Clears the embedded [`SolveLevel`] back to unprocessed (`None`).
-    #[inline]
-    pub(super) fn reset_solve_level(&mut self) {
-        self.0 &= !Self::SOLVE_LEVEL_MASK;
-    }
-
-    #[inline]
     #[cfg(test)]
     pub(super) fn is_safe(&self) -> bool {
-        self.value_bits() <= Self::CLEARED_BITS
+        self.0 <= Self::CLEARED.0
     }
 
     #[inline]
     pub(super) fn is_opened(&self) -> bool {
-        self.value_bits() < Self::CLEARED_BITS
+        self.0 < Self::CLEARED.0
     }
 
     #[inline]
     pub(super) fn is_mine(&self) -> bool {
-        self.value_bits() >= Self::MINE_BITS
+        self.0 >= Self::MINE.0
     }
 
     #[inline]
@@ -530,32 +442,32 @@ impl CellValue {
 
     #[inline]
     pub(super) fn is_unknown(&self) -> bool {
-        self.value_bits() == Self::UNKNOWN_BITS
+        *self == Self::UNKNOWN
     }
 
     #[inline]
     pub(super) fn is_wall(&self) -> bool {
-        self.value_bits() == Self::WALL_BITS
+        *self == Self::WALL
     }
 
     /// For open cells, this returns the mine count.
     #[inline]
     pub(super) fn mine_count(&self) -> u8 {
         debug_assert!(self.is_opened());
-        self.value_bits()
+        self.0
     }
 
     /// For open cells, this returns the mine count as `Some(count)`.
     /// For all other cell types, returns `None`.
     #[cfg(test)]
     fn safe_mine_count(&self) -> Option<u8> {
-        self.is_opened().then_some(self.value_bits())
+        self.is_opened().then_some(self.0)
     }
 
     /// Returns the high-level [`CellType`] classification for this cell value.
     #[inline]
     pub(super) fn cell_type(&self) -> CellType {
-        match self.value_bits().saturating_sub(8) {
+        match self.0.saturating_sub(8) {
             0b000 => CellType::Opened,
             0b001 => CellType::Cleared,
             0b010 => CellType::Wall,
@@ -633,62 +545,84 @@ impl CellValue {
         self,
         inferred_level: Option<SolveLevel>,
     ) -> (UserCellValue, InferredValue) {
-        match self.value_bits() {
-            Self::MINE_BITS => (UserCellValue::Mine, InferredValue::None),
-            Self::WALL_BITS => (UserCellValue::Wall, InferredValue::None),
-            Self::FLAGGED_BITS => (
+        match self {
+            CellValue::MINE => (UserCellValue::Mine, InferredValue::None),
+            CellValue::WALL => (UserCellValue::Wall, InferredValue::None),
+            CellValue::FLAGGED => (
                 UserCellValue::Unknown,
                 InferredValue::Mine(inferred_level.unwrap_or(SolveLevel::Basic)),
             ),
-            Self::CLEARED_BITS => (
+            CellValue::CLEARED => (
                 UserCellValue::Unknown,
                 InferredValue::Safe(inferred_level.unwrap_or(SolveLevel::Basic)),
             ),
-            Self::UNKNOWN_BITS => (UserCellValue::Unknown, InferredValue::None),
-            c => (UserCellValue::Opened(c), InferredValue::None),
+            CellValue::UNKNOWN => (UserCellValue::Unknown, InferredValue::None),
+            c => (UserCellValue::Opened(c.0 & 0xf), InferredValue::None),
         }
     }
 }
 
 impl Display for CellValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.value_bits() {
-            Self::UNKNOWN_BITS => write!(f, "??"),
-            Self::MINE_BITS => write!(f, "**"),
-            Self::WALL_BITS => write!(f, "@@"),
-            Self::FLAGGED_BITS => write!(f, "!*"),
-            Self::CLEARED_BITS => write!(f, "!#"),
-            c => write!(f, "{c}#"),
+        match *self {
+            Self::UNKNOWN => write!(f, "??"),
+            Self::MINE => write!(f, "**"),
+            Self::WALL => write!(f, "@@"),
+            Self::FLAGGED => write!(f, "!*"),
+            Self::CLEARED => write!(f, "!#"),
+            CellValue(c) => write!(f, "{}#", c & 0xf),
         }
     }
 }
 
-/// Packed 8-byte AoS per-cell state combining neighbor masks, partition ID, value, and queue flags.
+/// Packed 8-byte AoS per-cell state combining value, monotonic solved [`SolveLevel`], 16-bit
+/// queue/state flags, and neighbor masks.
 ///
-/// Packs all per-cell solver state into a single `#[repr(C, align(8))]` allocation with zero
-/// padding so `MineField` only pays one bounds check and one base-pointer load per cell access.
+/// Packs per-cell solver state into a single `#[repr(C, align(8))]` allocation with zero padding
+/// so `MineField` only pays one bounds check and one base-pointer load per cell access.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub(super) struct Cell {
     pub(super) value: CellValue,
+    pub(super) solve_level: Option<SolveLevel>,
     pub(super) flags: CellFlags,
-    pub(super) partition_id: PartitionId,
     pub(super) neighbors: NeighborSets,
 }
 
 impl Cell {
     pub(super) const UNKNOWN: Self = Self {
-        neighbors: NeighborSets::all_unknown(),
-        partition_id: PartitionId::ZERO,
         value: CellValue::UNKNOWN,
+        solve_level: None,
         flags: CellFlags::new(),
+        neighbors: NeighborSets::all_unknown(),
     };
     pub(super) const WALL: Self = Self {
-        neighbors: NeighborSets::all_unknown(),
-        partition_id: PartitionId::ZERO,
         value: CellValue::WALL,
+        solve_level: None,
         flags: CellFlags::new(),
+        neighbors: NeighborSets::all_unknown(),
     };
+
+    /// Returns `true` if this cell has already been processed at or beyond `level`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) fn is_solved_at(&self, level: SolveLevel) -> bool {
+        debug_assert!(self.value.is_opened() || self.solve_level.is_none());
+        self.solve_level.is_some_and(|cur| cur >= level)
+    }
+
+    /// Monotonically advances `solve_level` on this opened clue to at least `level`.
+    #[inline]
+    pub(super) fn advance_solve_level(&mut self, level: SolveLevel) {
+        debug_assert!(self.value.is_opened());
+        self.solve_level = self.solve_level.max(Some(level));
+    }
+
+    /// Clears `solve_level` back to unprocessed (`None`).
+    #[inline]
+    pub(super) fn reset_solve_level(&mut self) {
+        self.solve_level = None;
+    }
 }
 
 impl Display for Cell {
@@ -696,7 +630,9 @@ impl Display for Cell {
         let spacer = if f.alternate() { "\n    " } else { " " };
         write!(f, "Cell[{}] {{", self.value)?;
         write!(f, "{spacer}neighbors: {},", self.neighbors)?;
-        write!(f, "{spacer}partition_id: {},", self.partition_id)?;
+        if let Some(level) = self.solve_level {
+            write!(f, "{spacer}solve_level: {level:?},")?;
+        }
         write!(f, "{spacer}flags: {}", self.flags)?;
         if f.alternate() {
             writeln!(f)?;
@@ -981,7 +917,7 @@ impl IndexedNeighbors {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(super) struct CellFlags(u8);
+pub(super) struct CellFlags(u16);
 
 impl CellFlags {
     pub(super) const fn new() -> CellFlags {
@@ -1007,12 +943,12 @@ impl CellFlags {
     }
 
     #[inline]
-    pub(super) fn is_marked_mask(&self, mask: u8) -> bool {
+    pub(super) fn is_marked_mask(&self, mask: u16) -> bool {
         self.0 & mask != 0
     }
 
     #[inline]
-    pub(super) fn mark_mask(&mut self, mask: u8) -> bool {
+    pub(super) fn mark_mask(&mut self, mask: u16) -> bool {
         if !self.is_marked_mask(mask) {
             self.0 |= mask;
             true
@@ -1022,7 +958,7 @@ impl CellFlags {
     }
 
     #[inline]
-    pub(super) fn clear_mask(&mut self, mask: u8) {
+    pub(super) fn clear_mask(&mut self, mask: u16) {
         self.0 &= !mask;
     }
 }
@@ -1051,12 +987,15 @@ impl Display for CellFlags {
         if self.is_marked_mask(FlagMask::IN_INVALID.0) {
             write!(f, "IN_INVALID,")?;
         }
+        if self.is_marked_mask(FlagMask::IN_PARTITION.0) {
+            write!(f, "IN_PARTITION,")?;
+        }
         write!(f, "]")
     }
 }
 
 #[derive(Debug, Copy, Clone)]
-pub(super) struct FlagMask(u8);
+pub(super) struct FlagMask(u16);
 
 impl FlagMask {
     pub(super) const PENDING_PARTITION: FlagMask = FlagMask(0b1);
@@ -1066,8 +1005,9 @@ impl FlagMask {
     pub(super) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
     pub(super) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
     pub(super) const IN_INVALID: FlagMask = FlagMask(0b1000000);
+    pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
 
-    pub(super) const fn mask(&self) -> u8 {
+    pub(super) const fn mask(&self) -> u16 {
         self.0
     }
 }
@@ -1079,11 +1019,11 @@ impl FlagMask {
 /// pushed, its corresponding flag bit is marked; pushing an already-marked cell is a no-op. When
 /// popped, the flag bit is automatically cleared.
 #[derive(Debug, Clone)]
-pub(super) struct GuardedQueue<const MASK: u8> {
+pub(super) struct GuardedQueue<const MASK: u16> {
     queue: Vec<CellIdx>,
 }
 
-impl<const MASK: u8> GuardedQueue<MASK> {
+impl<const MASK: u16> GuardedQueue<MASK> {
     /// Creates a new [`GuardedQueue`] with the specified initial capacity.
     pub(super) fn with_capacity(capacity: usize) -> GuardedQueue<MASK> {
         GuardedQueue {
@@ -1104,9 +1044,9 @@ impl<const MASK: u8> GuardedQueue<MASK> {
     pub(super) fn pop(&mut self, cells: &mut [Cell]) -> Option<IndexedCell> {
         self.queue.pop().map(|idx| {
             let cell = &mut cells[idx];
-            // Read the 8-byte `Cell` before writing the 1-byte `flags` field (`clear_mask`) to
+            // Read the 8-byte `Cell` before writing the 2-byte `flags` field (`clear_mask`) to
             // avoid an x86-64 store-to-load forwarding stall where a wide 8-byte load overlaps a
-            // preceding narrow 1-byte store in the store buffer.
+            // preceding narrow store in the store buffer.
             let mut copy = *cell;
             cell.flags.clear_mask(MASK);
             copy.flags.clear_mask(MASK);
@@ -1364,57 +1304,40 @@ mod tests {
     }
 
     #[test]
-    fn test_cell_value_embedded_solve_level() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        fn hash_val(v: CellValue) -> u64 {
-            let mut hasher = DefaultHasher::new();
-            v.hash(&mut hasher);
-            hasher.finish()
-        }
+    fn test_cell_solve_level_and_size() {
+        assert_eq!(std::mem::size_of::<Cell>(), 8);
+        assert_eq!(std::mem::align_of::<Cell>(), 8);
 
         for count in 0..=8 {
-            let base = CellValue::for_mine_count(count);
-            assert_eq!(base.solve_level(), None);
-            assert!(!base.is_solved_at(SolveLevel::Basic));
+            let mut cell = Cell::UNKNOWN;
+            cell.value = CellValue::for_mine_count(count);
+            assert_eq!(cell.solve_level, None);
+            assert!(!cell.is_solved_at(SolveLevel::Basic));
 
-            let mut val = base;
-            val.advance_solve_level(SolveLevel::Basic);
-            assert_eq!(val.solve_level(), Some(SolveLevel::Basic));
-            assert!(val.is_solved_at(SolveLevel::Basic));
-            assert!(!val.is_solved_at(SolveLevel::Subset));
-            assert_eq!(val, base);
-            assert_eq!(hash_val(val), hash_val(base));
-            assert!(val.is_opened());
-            assert!(val.is_safe());
-            assert!(!val.is_mine());
-            assert!(!val.is_inferred());
-            assert!(!val.is_unknown());
-            assert!(!val.is_wall());
-            assert_eq!(val.cell_type(), CellType::Opened);
-            assert_eq!(val.mine_count(), count);
-            assert_eq!(val.to_string(), format!("{count}#"));
-            assert_eq!(
-                val.into_user_state(None),
-                (UserCellValue::Opened(count), InferredValue::None)
-            );
-            // Bit 7 must stay clear.
-            assert_eq!(val.0 & 0b1000_0000, 0);
+            cell.advance_solve_level(SolveLevel::Basic);
+            assert_eq!(cell.solve_level, Some(SolveLevel::Basic));
+            assert!(cell.is_solved_at(SolveLevel::Basic));
+            assert!(!cell.is_solved_at(SolveLevel::Subset));
 
-            val.advance_solve_level(SolveLevel::Complete);
-            assert_eq!(val.solve_level(), Some(SolveLevel::Complete));
-            assert!(val.is_solved_at(SolveLevel::Subset));
-            assert!(val.is_solved_at(SolveLevel::Complete));
+            cell.advance_solve_level(SolveLevel::Complete);
+            assert_eq!(cell.solve_level, Some(SolveLevel::Complete));
+            assert!(cell.is_solved_at(SolveLevel::Subset));
+            assert!(cell.is_solved_at(SolveLevel::Complete));
 
             // Monotonic: advancing to a lower level must keep `Complete`.
-            val.advance_solve_level(SolveLevel::Basic);
-            assert_eq!(val.solve_level(), Some(SolveLevel::Complete));
+            cell.advance_solve_level(SolveLevel::Basic);
+            assert_eq!(cell.solve_level, Some(SolveLevel::Complete));
 
-            val.reset_solve_level();
-            assert_eq!(val.solve_level(), None);
-            assert_eq!(val.0, base.0);
+            cell.reset_solve_level();
+            assert_eq!(cell.solve_level, None);
+            assert_eq!(cell.value, CellValue::for_mine_count(count));
         }
+
+        let mut flags = CellFlags::new();
+        assert!(flags.mark(FlagMask::IN_PARTITION));
+        assert!(flags.is_marked(FlagMask::IN_PARTITION));
+        assert!(flags.mark_mask(1u16 << 15));
+        assert!(flags.is_marked_mask(1u16 << 15));
     }
 
     #[test]
