@@ -758,7 +758,7 @@ pub(super) enum CellType {
 
 impl CellType {
     // NOTE: To allow vectorized bit operations on neighbor values, these MASK values *must* be
-    // kept in sync with the ordering of the corresponding DirectionSet values in CellNeighbors.
+    // kept in sync with the ordering of the corresponding DirectionSet values in NeighborSets.
     const UNKNOWN_MASK: u8 = 0b0001;
     const OPENED_MASK: u8 = 0b0010;
     const MINE_MASK: u8 = 0b0100;
@@ -844,7 +844,7 @@ impl Display for NeighborSets {
         let spacer;
         if f.alternate() {
             spacer = "\n    ";
-            write!(f, "CellNeighbors {{")?;
+            write!(f, "NeighborSets {{")?;
         } else {
             spacer = " ";
             write!(f, "{{")?;
@@ -1167,7 +1167,7 @@ mod tests {
         let compact = format!("{pc}");
         let alternate = format!("{pc:#}");
         assert!(compact.contains("{ unknown: "));
-        assert!(alternate.contains("CellNeighbors {\n    unknown: "));
+        assert!(alternate.contains("NeighborSets {\n    unknown: "));
 
         // Updating a neighbor updates bitmasks; reset_grid_with_border restores initial state.
         let n_idx = CellIdx(Point { x: 2, y: 1 }.to_index(width + 1));

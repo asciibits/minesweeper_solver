@@ -21,7 +21,7 @@ const LARGE_EXPERT_DENSITY_MINES: u32 = 1700;
 
 // Large enough to cover all observed practical Expert / 100x100 games while bounding pathological
 // constraint snakes.
-const SOLVE_WORK_LIMIT: u64 = 500_000;
+const SOLVE_WORK_LIMIT: u64 = 8_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GameOutcome {

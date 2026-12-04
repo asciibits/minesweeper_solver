@@ -1643,7 +1643,7 @@ impl MineField {
         let was_cached = p.stats().is_some_and(|s| s.is_complete());
         let part_len = p.len();
         let t = (!was_cached && !budget.check_exhausted()).then(|| self.metrics.start_timer());
-        let (outcome, work_used) = p.solve_with_budget(
+        let (outcome, steps_done) = p.solve_with_budget(
             &self.cells,
             &self.neighbor_offsets,
             self.width_with_border,
@@ -1657,7 +1657,7 @@ impl MineField {
             self.metrics.record_partition_solve(
                 part_len,
                 timer,
-                work_used,
+                steps_done,
                 matches!(outcome, PartitionSolveOutcome::Solved(_)),
             );
         }
@@ -2401,8 +2401,9 @@ impl MineField {
     ///   `solved_queue` empties or `budget.check_exhausted()` returns `true`.
     /// - Queues unsettled/partitioned cells onto `pending_partition_queue`, appends any newly
     ///   unsatisfiable opened cells to `invalid_cells`, advances each evaluated opened cell via
-    ///   [`Cell::advance_solve_level`] (`SolveLevel::Basic`), and charges `budget` per
-    ///   [`BASIC_CHECKS_PER_WORK_UNIT`] checks and per newly inferred neighbor.
+    ///   [`Cell::advance_solve_level`] (`SolveLevel::Basic`), and charges `budget`
+    ///   [`BASIC_CHECK_WORK`] (`1`) per popped check plus [`BASIC_INFERENCE_WORK`] (`2`) per newly
+    ///   inferred neighbor.
     /// - Callers ([`Self::solve_basic_pass`]) are responsible for compacting `cleared_cells` /
     ///   `flagged_cells` / `invalid_cells` and advancing `exterior_cursor`.
     /// - If `interrupted == false`: `solved_queue` is empty and all non-invalid opened cells are
@@ -2415,7 +2416,6 @@ impl MineField {
         let mut found_safe = false;
 
         let offsets = self.neighbor_offsets;
-        let mut pending_checks: u8 = 0;
         while !self.solved_queue.is_empty() {
             if budget.check_exhausted() {
                 return BasicPassOutcome {
@@ -2427,11 +2427,7 @@ impl MineField {
             let Some(idx) = self.solved_queue.pop_keep_mask() else {
                 break;
             };
-            pending_checks += 1;
-            if pending_checks == BASIC_CHECKS_PER_WORK_UNIT {
-                pending_checks = 0;
-                budget.consume_work(1);
-            }
+            budget.consume_work(BASIC_CHECK_WORK);
 
             let cell = self.cells[idx];
             if cell.value.is_opened() {
@@ -2444,7 +2440,7 @@ impl MineField {
                     for n_idx in idx.neighbor_iter(&offsets, unknown_neighbors) {
                         if self.change_cell_value(n_idx, value, Some(SolveLevel::Basic)) {
                             made_progress = true;
-                            budget.consume_work(1);
+                            budget.consume_work(BASIC_INFERENCE_WORK);
                             if value == CellValue::CLEARED {
                                 found_safe = true;
                             }
@@ -2823,7 +2819,8 @@ impl MineField {
     }
 }
 
-const BASIC_CHECKS_PER_WORK_UNIT: u8 = 16;
+const BASIC_CHECK_WORK: u64 = 1;
+const BASIC_INFERENCE_WORK: u64 = 2;
 
 /// Configuration and execution budgets for bounded [`MineField`] solver calls.
 ///
@@ -2881,12 +2878,13 @@ impl SolveOptions {
 
     /// Limits solver execution to at most `work` deterministic work units.
     ///
-    /// One work unit represents an abstract, algorithm-independent measure of solver effort
-    /// anchored around roughly one elementary constraint-search step (~100–300 CPU cycles, or
-    /// typically a few tens of nanoseconds in optimized release builds on modern desktop CPUs).
-    /// Cheaper operations such as checking opened cells in [`SolveLevel::Basic`] batch work
-    /// proportionally (1 unit per neighbor inference plus 1 unit per 16 opened-cell checks) so budgets
-    /// stay comparable across solver tiers.
+    /// One work unit represents an abstract, time-equalized measure of solver effort calibrated to
+    /// roughly a single [`SolveLevel::Basic`] opened-cell check (~10–20 CPU cycles, or ~2.5–3 ns
+    /// in optimized release builds on modern desktop CPUs):
+    /// - [`SolveLevel::Basic`]: `1` unit per opened-cell queue check plus `2` units per newly
+    ///   inferred neighbor.
+    /// - [`SolveLevel::Complete`]: `16` units per constraint-search DFS step (since one DFS pop
+    ///   costs ~40 ns on average).
     ///
     /// Unlike [`SolveOptions::with_max_duration`], work units are **deterministic across builds,
     /// CPU speeds, and system load**, making them ideal for reproducible client tests, fuzzing,
@@ -3019,11 +3017,12 @@ pub(super) struct SolveBudget {
     pub(super) deadline: Option<Instant>,
     pub(super) timed_out: bool,
     pub(super) work_exhausted: bool,
-    clock_countdown: u16,
+    clock_countdown: u32,
 }
 
 impl SolveBudget {
-    const CLOCK_CHECK_WORK_INTERVAL: u64 = 1024;
+    const CLOCK_CHECK_WORK_INTERVAL: u32 =
+        (partition::DFS_CLOCK_CHECK_INTERVAL * partition::WORK_PER_DFS_STEP) as u32;
 
     pub(super) fn unlimited() -> Self {
         Self {
@@ -3034,7 +3033,7 @@ impl SolveBudget {
             deadline: None,
             timed_out: false,
             work_exhausted: false,
-            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL as u16,
+            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL,
         }
     }
 
@@ -3060,7 +3059,7 @@ impl SolveBudget {
             deadline,
             timed_out,
             work_exhausted,
-            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL as u16,
+            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL,
         }
     }
 
@@ -3107,9 +3106,9 @@ impl SolveBudget {
     pub(super) fn consume_work(&mut self, work: u64) {
         self.consume_work_only(work);
         if self.deadline.is_some() && !self.timed_out {
-            let step = work.min(u64::from(u16::MAX)) as u16;
+            let step = work.min(u64::from(u32::MAX)) as u32;
             if self.clock_countdown <= step {
-                self.clock_countdown = Self::CLOCK_CHECK_WORK_INTERVAL as u16;
+                self.clock_countdown = Self::CLOCK_CHECK_WORK_INTERVAL;
                 if let Some(deadline) = self.deadline
                     && Instant::now() >= deadline
                 {
@@ -4612,7 +4611,7 @@ mod tests {
              .......@@@@",
         );
 
-        let summary = field.calculate_probabilities_with_work_summary(500);
+        let summary = field.calculate_probabilities_with_work_summary(8_000);
         assert!(!summary.is_complete());
         // The small 1-2-1 partition runs first and finishes completely, forcing its safe/mine
         // cells.
@@ -4673,7 +4672,7 @@ mod tests {
         assert!(!summary.is_complete());
         assert!(!summary.was_interrupted());
         assert!(summary.has_skipped_too_large());
-        assert_eq!(summary.remaining_work(), Some(10_000 - (width as u64 / 16)));
+        assert_eq!(summary.remaining_work(), Some(10_000 - width as u64));
         assert_eq!(field.metrics.counter(Counter::PartitionsSolved), 0);
         assert_eq!(field.metrics.counter(Counter::PartitionsSkippedTooLarge), 1);
         assert_eq!(field.metrics.counter(Counter::PartitionSolveSteps), 0);
@@ -5665,8 +5664,8 @@ mod tests {
         // Finite work limit interrupting solve returns `is_complete() == false` and
         // `was_interrupted() == true`.
         let mut tiny_budget = MineField::create("1.1\n...\n1.1");
-        let tiny_out =
-            tiny_budget.calculate_probabilities_with_options(SolveOptions::new().with_max_work(1));
+        let tiny_out = tiny_budget
+            .calculate_probabilities_with_options(SolveOptions::new().with_max_work(20));
         assert!(!tiny_out.is_complete());
         assert!(tiny_out.was_interrupted());
         assert_eq!(tiny_out.remaining_work(), Some(0));
@@ -5945,9 +5944,9 @@ mod tests {
             "0...@121
              ....@...",
         );
-        // (0,0)=0 infers 3 neighbors -> with max_work = 1, that single opened cell finishes its 3
-        // neighbors (`work` drops to 0), stops before finishing any additional cells or entering
-        // `Complete`.
+        // (0,0)=0 pops (`1` work unit) and infers 3 neighbors (`3 * 2` work units) -> with
+        // max_work = 1, the check immediately drops remaining_work to 0 while the cell finishes its
+        // 3 neighbors, stopping cleanly before checking any additional cells or entering `Complete`.
         let step1 =
             basic_chain.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
         // If solved_queue had more work or zero-budget check fired cleanly: check resumption works.
@@ -5968,11 +5967,11 @@ mod tests {
         assert!(blocked.partitions.is_empty());
 
         let finished = blocked
-            .solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(100));
+            .solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(200));
         assert!(finished.is_complete());
         assert!(!finished.was_interrupted());
         assert!(finished.has_safe_cell());
-        assert!(finished.remaining_work().unwrap() < 100);
+        assert!(finished.remaining_work().unwrap() < 200);
         assert_eq!(
             blocked.cell(Point::new(7, 1)).inferred,
             InferredValue::Safe(SolveLevel::Complete)
@@ -5987,14 +5986,14 @@ mod tests {
              ...@.....",
         );
         let initial = SolveOptions::new()
-            .with_max_work(500)
+            .with_max_work(2_000)
             .with_max_duration(Duration::from_secs(5))
             .with_return_early(true);
         let out1 = p1.solve_with_options(SolveLevel::Complete, initial);
         assert!(out1.has_safe_cell());
         assert!(!out1.was_interrupted());
         let rem1 = out1.remaining_work().expect("max_work configured");
-        assert!(rem1 < 500 && rem1 > 450);
+        assert!(rem1 < 2_000 && rem1 > 1_500);
         assert!(out1.remaining_duration().is_some());
 
         // Pass `out1.remaining_options()` to calculate probabilities on `p1` (solves `.1.1.`)!
@@ -6029,10 +6028,11 @@ mod tests {
             "0.@0.
              ..@..",
         );
-        // Each `0` cell infers 3 neighbors (consumes 3 work); with `max_work(3)`, the first `0`
-        // finishes leaving remaining_work == 0, so the second `0` waits in `solved_queue`.
+        // Each `0` cell pops (1 work) and infers 3 neighbors (6 work) = 7 work total; with
+        // `max_work(7)`, the first `0` finishes leaving remaining_work == 0, so the second `0`
+        // waits in `solved_queue`.
         let partial =
-            two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(3));
+            two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(7));
         assert!(!partial.is_complete());
         assert!(partial.was_interrupted());
         assert!(partial.has_safe_cell());

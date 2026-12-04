@@ -19,6 +19,17 @@ define_u8_idx! {
     pub(super) struct UnknownIdx;
 }
 
+/// Abstract work units charged per DFS recursion/pop step in [`BitSetPartitionSolver`].
+///
+/// Calibrated so `1` work unit corresponds to roughly `2.5–3 ns` (~10–20 CPU cycles) in optimized
+/// release builds, equalizing a ~40 ns DFS step (`16` units) with [`SolveLevel::Basic`]
+/// checks (`1` unit) and neighbor inferences (`2` units).
+pub(super) const WORK_PER_DFS_STEP: u64 = 16;
+
+/// Number of DFS pops batched before checking an optional wall-clock deadline (~`160 µs` on fast
+/// desktops and <`1 ms` on ~3–4× slower machines in release builds).
+pub(super) const DFS_CLOCK_CHECK_INTERVAL: u64 = 4096;
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct Partition {
     opened_members: Box<[CellIdx]>,
@@ -87,16 +98,21 @@ impl Partition {
 
     /// Solves this partition within `budget` (both deterministic work units and optional
     /// wall-clock deadline) using `cells`, `offsets`, and bordered `width`, caching the resulting
-    /// stats and returning `(outcome, work_used)`.
+    /// stats and returning `(outcome, dfs_steps)`.
+    ///
+    /// Each DFS step charges [`WORK_PER_DFS_STEP`] (`16`) abstract work units against `budget`
+    /// (~2.5–3 ns per unit, equalized with [`SolveLevel::Basic`](super::SolveLevel::Basic)).
     ///
     /// Preconditions:
     /// - Every opened member is unreduced (`0 < remaining < unknown_count`).
     ///
     /// Postconditions:
-    /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` work.
-    /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0` work.
-    /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts `work_used`
-    ///   (and any timeout flag) from `budget`, and caches partial tallies if any search occurred.
+    /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` steps.
+    /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0`
+    ///   steps.
+    /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts
+    ///   `dfs_steps.saturating_mul(WORK_PER_DFS_STEP)` work units (and any timeout flag) from
+    ///   `budget`, and caches partial tallies if any search occurred.
     pub(super) fn solve_with_budget(
         &mut self,
         cells: &[Cell],
@@ -118,7 +134,15 @@ impl Partition {
         }
 
         let is_limited = budget.is_limited();
-        let (stats, work_used, timed_out) =
+        let work_limit = budget.remaining_work_limit();
+        let step_limit = if work_limit == u64::MAX {
+            u64::MAX
+        } else {
+            // Round up so small non-zero budgets (1..WORK_PER_DFS_STEP) allow one DFS step and
+            // saturate remaining_work to 0 cleanly rather than interrupting with residual work.
+            work_limit.div_ceil(WORK_PER_DFS_STEP)
+        };
+        let (stats, steps_done, timed_out) =
             if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
                 let solver = BitSetPartitionSolver::<u64>::new(
                     cells,
@@ -128,9 +152,9 @@ impl Partition {
                     &self.unknown_members,
                 );
                 if !is_limited {
-                    solver.solve_partition::<false>(budget.remaining_work_limit(), budget.deadline)
+                    solver.solve_partition::<false>(step_limit, budget.deadline)
                 } else {
-                    solver.solve_partition::<true>(budget.remaining_work_limit(), budget.deadline)
+                    solver.solve_partition::<true>(step_limit, budget.deadline)
                 }
             } else {
                 let solver = BitSetPartitionSolver::<u128>::new(
@@ -141,12 +165,12 @@ impl Partition {
                     &self.unknown_members,
                 );
                 if !is_limited {
-                    solver.solve_partition::<false>(budget.remaining_work_limit(), budget.deadline)
+                    solver.solve_partition::<false>(step_limit, budget.deadline)
                 } else {
-                    solver.solve_partition::<true>(budget.remaining_work_limit(), budget.deadline)
+                    solver.solve_partition::<true>(step_limit, budget.deadline)
                 }
             };
-        budget.consume_work_only(work_used);
+        budget.consume_work_only(steps_done.saturating_mul(WORK_PER_DFS_STEP));
         if timed_out {
             budget.mark_timed_out();
         }
@@ -157,7 +181,7 @@ impl Partition {
         } else {
             PartitionSolveOutcome::Interrupted
         };
-        (outcome, work_used)
+        (outcome, steps_done)
     }
 
     #[cfg(test)]
@@ -364,9 +388,9 @@ struct BitSetPartitionSolver<T> {
     unknown_groups: IndexBox<GroupIdx, UnknownGroup>,
     ordered_by_solutions: SolutionCountQueue<T>,
     solution_tallies: Vec<(u16, PartitionStats<T>)>,
-    work_limit: u64,
+    step_limit: u64,
     deadline: Option<Instant>,
-    work_done: u64,
+    steps_done: u64,
     chunk_size: u64,
     budget_until_check: u64,
     timed_out: bool,
@@ -513,27 +537,24 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             unknown_groups,
             solution_tallies: Vec::with_capacity(5),
             ordered_by_solutions,
-            work_limit: u64::MAX,
+            step_limit: u64::MAX,
             deadline: None,
-            work_done: 0,
+            steps_done: 0,
             chunk_size: 0,
             budget_until_check: 0,
             timed_out: false,
         }
     }
 
-    /// Number of DFS pops batched before checking an optional wall-clock deadline.
-    const CLOCK_CHECK_INTERVAL: u64 = 1024;
-
-    /// Refills the chunked hot-loop counter (`budget_until_check`) from `work_limit` and checks
-    /// `deadline`. Returns `false` if work or time is exhausted.
+    /// Refills the chunked hot-loop counter (`budget_until_check`) from `step_limit` and checks
+    /// `deadline`. Returns `false` if steps or time are exhausted.
     #[cold]
     #[inline(never)]
     fn refill_budget(&mut self) -> bool {
         let elapsed_chunk = self.chunk_size - self.budget_until_check;
-        self.work_done += elapsed_chunk;
-        self.work_limit -= elapsed_chunk;
-        if self.work_limit == 0 {
+        self.steps_done += elapsed_chunk;
+        self.step_limit -= elapsed_chunk;
+        if self.step_limit == 0 {
             self.chunk_size = 0;
             self.budget_until_check = 0;
             return false;
@@ -547,9 +568,9 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
             return false;
         }
         let next_chunk = if self.deadline.is_some() {
-            self.work_limit.min(Self::CLOCK_CHECK_INTERVAL)
+            self.step_limit.min(DFS_CLOCK_CHECK_INTERVAL)
         } else {
-            self.work_limit
+            self.step_limit
         };
         self.chunk_size = next_chunk;
         self.budget_until_check = next_chunk;
@@ -558,12 +579,12 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
 
     fn solve_partition<const LIMITED: bool>(
         mut self,
-        work_limit: u64,
+        step_limit: u64,
         deadline: Option<Instant>,
     ) -> (PartitionStatsByMineCount, u64, bool) {
-        self.work_limit = work_limit;
+        self.step_limit = step_limit;
         self.deadline = deadline;
-        self.work_done = 0;
+        self.steps_done = 0;
         self.chunk_size = 0;
         self.budget_until_check = 0;
         self.timed_out = false;
@@ -574,14 +595,14 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let complete = self
             .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
             .is_continue();
-        let work_used = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
-            self.work_done + (self.chunk_size - self.budget_until_check)
+        let steps_done = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
+            self.steps_done + (self.chunk_size - self.budget_until_check)
         } else {
             0
         };
         #[cfg(feature = "debug")]
         {
-            eprintln!("Solved partition (complete={complete}, work_used={work_used}):\n{self:#}");
+            eprintln!("Solved partition (complete={complete}, steps_done={steps_done}):\n{self:#}");
         }
 
         // distribute unknown_group mines
@@ -614,7 +635,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 stats_by_mine_count: T::into_mine_count_tallies(self.solution_tallies),
                 complete,
             },
-            work_used,
+            steps_done,
             self.timed_out,
         )
     }
@@ -623,7 +644,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
     /// - `mines`: bitset choosing canonical leading elements within each fixed `UnknownGroup`.
     /// - `multiplier`: product of `C(group_len, k)` ways indistinguishable choices map to `mines`.
     ///
-    /// Returns `Break(())` if the budget (`work_limit` or `deadline`) expires (`LIMITED == true`).
+    /// Returns `Break(())` if the budget (`step_limit` or `deadline`) expires (`LIMITED == true`).
     fn solve_helper<const LIMITED: bool>(
         &mut self,
         mut mines: BitSet<T, UnknownIdx>,
@@ -641,7 +662,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
                 }
                 self.budget_until_check -= 1;
             } else if cfg!(any(debug_assertions, test, feature = "debug")) {
-                self.work_done += 1;
+                self.steps_done += 1;
             }
 
             let Some(IndexedSolutionCount { id, solution_count }) =
