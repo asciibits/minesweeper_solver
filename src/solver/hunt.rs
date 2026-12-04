@@ -11,6 +11,8 @@ use crate::solver::{
     utils::splitmix64,
 };
 
+const CANDIDATE_ATTEMPT_WORK: u64 = 16;
+
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Currently supports no-guess generation via [`HuntCriteria::no_guess`]; future criteria fields
@@ -398,8 +400,8 @@ impl BoardHunter {
 
             self.game
                 .reset_random_with_zero_region(self.mine_count, start, &mut next_u64)?;
-            // Charge 1 base work unit per candidate attempt for board generation + initial open.
-            budget.consume_work(1);
+            // Charge one DFS-step equivalent per candidate attempt for board reset + initial open.
+            budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
             match eval_no_guess(
                 &mut self.game,
