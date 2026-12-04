@@ -79,6 +79,10 @@ impl Partition {
         self.unknown_members.iter().copied()
     }
 
+    pub(super) fn member_slices(&self) -> (&[CellIdx], &[CellIdx]) {
+        (&self.opened_members, &self.unknown_members)
+    }
+
     pub(super) fn len(&self) -> u16 {
         let len = self.opened_members.len() + self.unknown_members.len();
         debug_assert!(len < u16::MAX as usize);
@@ -1307,7 +1311,7 @@ mod tests {
                     .....
                     1...1";
         let mut field = MineField::create(spec);
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         assert!(!field.partitions.is_empty());
         let orig_partition_count = field.partitions.len();
@@ -1341,7 +1345,7 @@ mod tests {
                 value: crate::CellValue::Opened(2),
             })
             .unwrap();
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
@@ -1410,7 +1414,7 @@ mod tests {
     fn assert_partition_matches_oracle(field: &mut MineField) {
         use std::collections::{BTreeMap, HashSet};
 
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         let mut partitions = std::mem::take(&mut field.partitions);
         assert!(
@@ -1520,7 +1524,7 @@ mod tests {
              1.1
              .2.",
         );
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_partition_matches_oracle(&mut field);
@@ -1538,7 +1542,7 @@ mod tests {
         let width = 71usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
@@ -1606,7 +1610,7 @@ mod tests {
              .42324.
              *.*.*.*",
         );
-        max_sibling_field.solve(crate::SolveLevel::Basic);
+        max_sibling_field.solve(crate::SolveLevel::Subset);
         max_sibling_field.partition();
         assert_eq!(max_sibling_field.partitions.len(), 1);
         let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
@@ -1664,7 +1668,7 @@ mod tests {
             .join("\n");
 
         let mut field = MineField::create(&spec);
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         let partition = field.partitions.values_mut().next().unwrap();
@@ -1701,7 +1705,7 @@ mod tests {
         // Direct work limit 0 and partial-work rollback of `locked_empty`, plus
         // `visit_forced_cells`.
         let mut field = MineField::create("121\n...");
-        field.solve(crate::SolveLevel::Basic);
+        field.solve(crate::SolveLevel::Subset);
         field.partition();
         let part = field.partitions.values_mut().next().unwrap();
         let mut budget0 = SolveBudget::from_work(0);

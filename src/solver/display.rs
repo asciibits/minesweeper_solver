@@ -318,8 +318,10 @@ impl<'a> Display for DetailMineField<'a> {
         write!(f, "{spacer}subset: [")?;
         write_comma_separated(f, self.0.subset_queue.iter(), |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
-        write!(f, "{spacer}complete: [")?;
-        write_comma_separated(f, self.0.complete_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "{spacer}partition dirty: [")?;
+        write_comma_separated(f, self.0.partition_dirty_queue.iter(), |f, i| {
+            write!(f, "{i}")
+        })?;
         write!(f, "],")?;
         write!(f, "{spacer}cleared: [")?;
         write_comma_separated(f, &self.0.cleared_cells, |f, i| write!(f, "{i}"))?;
