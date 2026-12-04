@@ -309,16 +309,17 @@ impl<'a> Display for DetailMineField<'a> {
             write!(f, "({}: {})", c.idx, c.value)
         })?;
         write!(f, "],")?;
-        write!(f, "{spacer}desolved: [")?;
-        write_comma_separated(f, self.0.desolved_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "{spacer}desolve: [")?;
+        write_comma_separated(f, self.0.desolve_queue.iter(), |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
-        write!(f, "{spacer}solved: [")?;
-        write_comma_separated(f, self.0.solved_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "{spacer}basic: [")?;
+        write_comma_separated(f, self.0.basic_queue.iter(), |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
-        write!(f, "{spacer}pending partition: [")?;
-        write_comma_separated(f, self.0.pending_partition_queue.iter(), |f, i| {
-            write!(f, "{i}")
-        })?;
+        write!(f, "{spacer}subset: [")?;
+        write_comma_separated(f, self.0.subset_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}complete: [")?;
+        write_comma_separated(f, self.0.complete_queue.iter(), |f, i| write!(f, "{i}"))?;
         write!(f, "],")?;
         write!(f, "{spacer}cleared: [")?;
         write_comma_separated(f, &self.0.cleared_cells, |f, i| write!(f, "{i}"))?;
