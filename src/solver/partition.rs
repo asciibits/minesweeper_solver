@@ -1294,14 +1294,17 @@ mod tests {
         // Artificially elevate next_partition_id to u16::MAX
         field.next_partition_id = PartitionId::MAX;
         // Inject an obsolete cell partition_id that is NOT in field.partitions
-        field.cells[9].partition_id.0 = PartitionId::COMPACT_THRESHOLD.0 + 155;
+        field.set_partition_id(
+            crate::solver::CellIdx::from(9),
+            PartitionId(PartitionId::COMPACT_THRESHOLD.0 + 155),
+        );
 
         field.compact_partition();
 
         assert_eq!(field.partitions.len(), orig_partition_count);
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 1);
         // Dangling partition ID on cell 9 was reset
-        assert_eq!(field.cells[9].partition_id.0, 0);
+        assert_eq!(field.partition_ids[9].0, 0);
 
         // All active partition members have IDs <= orig_partition_count
         for pid in field.partitions.keys() {

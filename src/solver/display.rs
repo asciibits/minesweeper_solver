@@ -74,7 +74,7 @@ impl<'a> ColoredMineField<'a> {
             };
 
             let printable = if inferred.is_none()
-                && let Some(&i) = partition_ids.get(&self.field.cells[idx].partition_id)
+                && let Some(&i) = partition_ids.get(&self.field.partition_ids[idx])
             {
                 match i % 3 {
                     0 => printable.bold().on_bright_yellow(),
