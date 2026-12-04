@@ -156,7 +156,7 @@ pub struct MineField {
     pending: Vec<IndexedCellValue>,
     /// Queue of opened (or formerly opened) cells whose breaking changes require inferences in
     /// their connected components to be reset.
-    desolved_queue: GuardedQueue<{ FlagMask::DESOLVE_FLAG.mask() }>,
+    desolve_queue: GuardedQueue<{ FlagMask::DESOLVE_QUEUE.mask() }>,
     /// Reusable scratch buffer used by [`MineField::process_desolved`] (lazily allocated on first
     /// desolve).
     desolve_buf: Vec<CellIdx>,
@@ -166,12 +166,15 @@ pub struct MineField {
     /// Reusable buffer for ordering partitions by size without per-solve heap allocations.
     partition_order_buf: Vec<(u16, PartitionId)>,
     /// Queue of cells (typically satisfying [`CellValue::is_opened`]) whose neighbors may have
-    /// become trivially solvable; non-open cells forwarded from `desolved_queue` are skipped for
-    /// solving and forwarded to `pending_partition_queue`.
-    solved_queue: GuardedQueue<{ FlagMask::SOLVED_QUEUE.mask() }>,
-    /// Queue of opened or unknown cells whose connected frontier needs to be partitioned,
-    /// repartitioned, or reset to unpartitioned.
-    pending_partition_queue: GuardedQueue<{ FlagMask::PENDING_PARTITION.mask() }>,
+    /// become trivially solvable at [`SolveLevel::Basic`]; non-open cells forwarded from
+    /// `desolve_queue` are skipped for solving and forwarded to `complete_queue`.
+    basic_queue: GuardedQueue<{ FlagMask::BASIC_QUEUE.mask() }>,
+    /// Queue of unsettled opened cells (`>= 2` unknown neighbors, valid) staged for
+    /// [`SolveLevel::Subset`] multi-constraint deduction.
+    subset_queue: GuardedQueue<{ FlagMask::SUBSET_QUEUE.mask() }>,
+    /// Queue of opened or unknown frontier cells staged for [`SolveLevel::Complete`] partition
+    /// creation, splitting, or dissolution.
+    complete_queue: GuardedQueue<{ FlagMask::COMPLETE_QUEUE.mask() }>,
     /// Performance and step counters recorded during solving.
     metrics: Metrics,
     /// Per-[`SolveLevel`] inference accounting maintained across the lifetime of the game.
@@ -196,9 +199,9 @@ pub struct MineField {
     /// caches: when `None`, queries return `NotCalculated` even if surviving partitions still hold
     /// older boxed slices from a prior solve.
     probabilities: Option<ProbabilityCache>,
-    /// Contradictory opened cells cached by [`Self::process_solved`] and pruned by
+    /// Contradictory opened cells cached by [`Self::process_basic`] and pruned by
     /// [`Self::compact_inferred_lists`] (`IN_INVALID`). Unprocessed contradictions still sitting on
-    /// `solved_queue` before [`SolveLevel::Basic`] runs are checked on demand by
+    /// `basic_queue` before [`SolveLevel::Basic`] runs are checked on demand by
     /// [`Self::invalid_cells`] and [`Self::is_won`].
     invalid_cells: Vec<CellIdx>,
     /// Monotonic bordered-grid cursor pointing to the first row-major exterior `UNKNOWN` cell
@@ -372,13 +375,14 @@ impl MineField {
             partitions: PartitionMap::with_capacity(16),
             next_partition_id: PartitionId::ONE,
             pending: Vec::with_capacity(area / 4),
-            desolved_queue: GuardedQueue::with_capacity(0),
+            desolve_queue: GuardedQueue::with_capacity(0),
             desolve_buf: Vec::new(),
             partition_opened_buf: Vec::new(),
             partition_unknown_buf: Vec::new(),
             partition_order_buf: Vec::new(),
-            solved_queue: GuardedQueue::with_capacity(perimeter),
-            pending_partition_queue: GuardedQueue::with_capacity(area / 4),
+            basic_queue: GuardedQueue::with_capacity(perimeter),
+            subset_queue: GuardedQueue::with_capacity(perimeter),
+            complete_queue: GuardedQueue::with_capacity(area / 4),
             metrics: Metrics::default(),
             inference_stats: InferenceStats::default(),
             cleared_cells: Vec::with_capacity(perimeter / 2),
@@ -426,13 +430,14 @@ impl MineField {
         self.partitions.clear();
         self.next_partition_id = PartitionId::ONE;
         self.pending.clear();
-        self.desolved_queue.clear();
+        self.desolve_queue.clear();
         self.desolve_buf.clear();
         self.partition_opened_buf.clear();
         self.partition_unknown_buf.clear();
         self.partition_order_buf.clear();
-        self.solved_queue.clear();
-        self.pending_partition_queue.clear();
+        self.basic_queue.clear();
+        self.subset_queue.clear();
+        self.complete_queue.clear();
         self.metrics = Metrics::default();
         self.inference_stats = InferenceStats::default();
         self.cleared_cells.clear();
@@ -574,7 +579,7 @@ impl MineField {
                 .iter()
                 .any(|&idx| self.is_cell_invalid(idx))
             && !self
-                .solved_queue
+                .basic_queue
                 .iter()
                 .any(|idx| self.is_cell_invalid(idx))
     }
@@ -778,7 +783,7 @@ impl MineField {
             .iter()
             .copied()
             .filter(|&idx| self.is_cell_invalid(idx))
-            .chain(self.solved_queue.iter().filter(|&idx| {
+            .chain(self.basic_queue.iter().filter(|&idx| {
                 !self.cells[idx]
                     .flags
                     .is_marked_mask(FlagMask::IN_INVALID.mask())
@@ -1068,7 +1073,7 @@ impl MineField {
         budget: &mut SolveBudget,
     ) -> (bool, bool, bool, bool) {
         if pass_opts.early_exit_on_safe
-            && self.solved_queue.is_empty()
+            && self.basic_queue.is_empty()
             && self.inferred_safe_cells().next().is_some()
         {
             let complete = match level {
@@ -1232,7 +1237,7 @@ impl MineField {
 
     #[inline]
     fn cached_complete_logical_summary(&self) -> Option<PartitionSolveSummary> {
-        self.pending_partition_queue
+        self.complete_queue
             .is_empty()
             .then_some(())
             .and(self.complete_logical_summary)
@@ -1244,7 +1249,7 @@ impl MineField {
         &self,
         density_bits: Option<u64>,
     ) -> Option<PartitionSolveSummary> {
-        self.pending_partition_queue
+        self.complete_queue
             .is_empty()
             .then_some(())
             .and(self.probabilities.as_ref())
@@ -1262,9 +1267,9 @@ impl MineField {
     /// Dispatches a single solver level (`level`) under `opts` and shared `budget`.
     ///
     /// # Entry Preconditions
-    /// - For [`SolveLevel::Basic`]: `solved_queue` holds opened/frontier cells needing `Basic`
+    /// - For [`SolveLevel::Basic`]: `basic_queue` holds opened/frontier cells needing `Basic`
     ///   reduction.
-    /// - For [`SolveLevel::Subset`] / [`SolveLevel::Complete`]: `solved_queue` MUST be empty (all
+    /// - For [`SolveLevel::Subset`] / [`SolveLevel::Complete`]: `basic_queue` MUST be empty (all
     ///   preceding `Basic` deductions settled so every active partition constraint satisfies `0 <
     ///   remaining_mines < unknown_count`).
     ///
@@ -1306,13 +1311,13 @@ impl MineField {
     /// - Any pending edits have already been indexed via [`Self::apply_updates`].
     ///
     /// # Exit Postconditions
-    /// - If `interrupted == false`: `solved_queue` is guaranteed empty (even when
+    /// - If `interrupted == false`: `basic_queue` is guaranteed empty (even when
     ///   `early_exit_on_safe` skips higher levels), because [`SolveLevel::Basic`] always drains the
     ///   entire queue unless interrupted by `budget`.
     /// - If `max_level >= SolveLevel::Subset`, `!interrupted`, and `!exited_early`:
     ///   `self.subset_complete` is `true` and all reachable `Basic` / `Subset` deductions have
     ///   settled (safe precondition to enter [`SolveLevel::Complete`]).
-    /// - If `interrupted == true`: remaining items stay on `solved_queue` (if halted in `Basic`)
+    /// - If `interrupted == true`: remaining items stay on `basic_queue` (if halted in `Basic`)
     ///   and callers must NOT advance to [`SolveLevel::Complete`].
     fn solve_logical_prefix(
         &mut self,
@@ -1347,7 +1352,7 @@ impl MineField {
                 exited_early: true,
             };
         }
-        if self.subset_complete && self.solved_queue.is_empty() {
+        if self.subset_complete && self.basic_queue.is_empty() && self.subset_queue.is_empty() {
             return PrefixOutcome {
                 found_safe,
                 made_progress,
@@ -1398,7 +1403,7 @@ impl MineField {
                 };
             }
         }
-        if self.solved_queue.is_empty() {
+        if self.basic_queue.is_empty() && self.subset_queue.is_empty() {
             self.subset_complete = true;
         }
         PrefixOutcome {
@@ -1409,13 +1414,13 @@ impl MineField {
         }
     }
 
-    /// Runs full-board [`SolveLevel::Basic`] reductions over `solved_queue` within `budget`,
+    /// Runs full-board [`SolveLevel::Basic`] reductions over `basic_queue` within `budget`,
     /// ignoring `early_exit_on_safe`.
     ///
     /// # Entry Preconditions
     /// - Neighbor bitmasks, `invalid_cells`, and `cells` match the committed board state (via
     ///   [`Self::apply_updates`] or an upstream solver pass).
-    /// - `solved_queue` holds opened/frontier cells queued since the last pass (empty is a no-op).
+    /// - `basic_queue` holds opened/frontier cells queued since the last pass (empty is a no-op).
     /// - `budget` tracks remaining deterministic work units and optional wall-clock deadline.
     ///
     /// # Exit Postconditions
@@ -1425,16 +1430,17 @@ impl MineField {
     ///   `exterior_cursor`; sets `cells[idx].solve_level` to `Some(SolveLevel::Basic)` on newly
     ///   inferred neighbors and advances processed opened cells via
     ///   [`Cell::advance_solve_level`].
-    /// - Queues unsettled or partitioned opened/frontier cells onto `pending_partition_queue`
-    ///   (existing `partitions` are not modified here).
-    /// - When `interrupted == false`: `solved_queue` is empty and all non-invalid remaining
-    ///   frontier opened cells satisfy `0 < remaining_mines < unknown_count`.
-    /// - When `interrupted == true`: halts cleanly between `solved_queue` items with any partial
-    ///   inferences committed and untouched cells preserved on `solved_queue` for resumption.
+    /// - Queues unsettled/partitioned opened/frontier cells onto `complete_queue` and eligible
+    ///   opened candidates (`>= 2` unknown neighbors, valid) onto `subset_queue` (existing
+    ///   `partitions` are not modified here).
+    /// - When `interrupted == false`: `basic_queue` is empty and all non-invalid remaining frontier
+    ///   opened cells satisfy `0 < remaining_mines < unknown_count`.
+    /// - When `interrupted == true`: halts cleanly between `basic_queue` items with any partial
+    ///   inferences committed and untouched cells preserved on `basic_queue` for resumption.
     /// - `budget` reflects consumed work units and timeout state.
     fn solve_basic_pass(&mut self, budget: &mut SolveBudget) -> BasicPassOutcome {
         let t = self.metrics.start_timer();
-        let outcome = self.process_solved(budget);
+        let outcome = self.process_basic(budget);
         self.compact_inferred_lists();
         self.metrics
             .record_duration(Activity::BasicSolveInferences, t);
@@ -1442,43 +1448,49 @@ impl MineField {
         outcome
     }
 
-    /// Placeholder pass for [`SolveLevel::Subset`] multi-constraint deductions.
+    /// Placeholder pass for [`SolveLevel::Subset`] multi-constraint deductions over `subset_queue`.
     ///
     /// # Entry Preconditions
-    /// - `solved_queue` is empty.
+    /// - `basic_queue` is empty.
     ///
     /// # Exit Postconditions
-    /// - Deducts work from `budget` proportional to pattern evaluations; any newly inferred cells
-    ///   must leave `solved_queue` populated for the caller's follow-up [`SolveLevel::Basic`] pass.
+    /// - Drains `subset_queue` (unless interrupted by `budget` or `early_exit_on_safe`), deducts
+    ///   work from `budget` proportional to pattern evaluations, and leaves any newly inferred
+    ///   affected neighbors queued on `basic_queue` for the caller's follow-up
+    ///   [`SolveLevel::Basic`] pass.
     fn solve_subset_pass(
         &mut self,
         _opts: SolvePassOptions,
         _budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
-        // Placeholder: subset-difference logic will inspect unresolved boundary constraints here and
-        // return `made_progress = true` whenever a new inference is produced so
-        // `solve_logical_prefix` cascades `Basic` before escalating.
+        // Placeholder: drain `subset_queue` so `SUBSET_QUEUE` flags clear cleanly between passes;
+        // future subset-difference logic will inspect each popped opened cell here and return
+        // `made_progress = true` whenever a new inference is produced so `solve_logical_prefix`
+        // cascades `Basic` before escalating.
+        while let Some(IndexedCell { idx, .. }) = self.subset_queue.pop(&mut self.cells) {
+            let _ = idx;
+        }
         SolvePassOutcome::default()
     }
 
     /// Materializes incremental partitions before [`SolveLevel::Complete`] search.
     ///
     /// # Entry Preconditions
-    /// - `solved_queue` is empty (or cleared once prior global-only inferences are reverted).
+    /// - `basic_queue` is empty (or cleared once prior global-only inferences are reverted).
     ///
     /// # Exit Postconditions
     /// - Any prior `global_inferred` cells are reverted to `Unknown`, exposing untouched partition
     ///   tallies under their pre-global state.
-    /// - `pending_partition_queue` is empty and `self.partitions` contains one [`Partition`] per
+    /// - `complete_queue` is empty and `self.partitions` contains one [`Partition`] per
     ///   connected unsolved `(Opened, Unknown)` frontier component.
     fn prepare_partition_solve(&mut self) {
         if !self.global_inferred.is_empty() {
             self.clear_global_inferred();
             self.process_desolved();
             let mut unlimited = SolveBudget::unlimited();
-            let _ = self.process_solved(&mut unlimited);
+            let _ = self.process_basic(&mut unlimited);
         }
-        if !self.pending_partition_queue.is_empty() {
+        if !self.complete_queue.is_empty() {
             let t = self.metrics.start_timer();
             self.partition();
             self.metrics.record_duration(Activity::Partition, t);
@@ -1492,18 +1504,19 @@ impl MineField {
     ///   `Basic` pass).
     ///
     /// # Exit Postconditions
-    /// - `solved_queue` and `pending_partition_queue` are empty (so already-solved partition caches
-    ///   stay intact for future probability calculation), `cleared_cells` / `flagged_cells` are
-    ///   compacted, and `exterior_cursor` is advanced past resolved cells.
+    /// - `basic_queue`, `subset_queue`, and `complete_queue` are empty (so already-solved
+    ///   partition caches stay intact for future probability calculation), `cleared_cells` /
+    ///   `flagged_cells` are compacted, and `exterior_cursor` is advanced past resolved cells.
     fn finish_partition_solve(&mut self) {
         // Brute-force and global deductions have already settled all frontier/global inferences;
-        // clear any opened/frontier cells pushed onto `solved_queue` or `pending_partition_queue`
-        // during deductions.
-        while let Some(idx) = self.solved_queue.pop_keep_mask() {
-            self.solved_queue.clear_mask(&mut self.cells, idx);
+        // clear any opened/frontier cells pushed onto solver work queues during deductions.
+        while let Some(idx) = self.basic_queue.pop_keep_mask() {
+            self.basic_queue.clear_mask(&mut self.cells, idx);
         }
-        while let Some(IndexedCell { idx, .. }) = self.pending_partition_queue.pop(&mut self.cells)
-        {
+        while let Some(IndexedCell { idx, .. }) = self.subset_queue.pop(&mut self.cells) {
+            let _ = idx;
+        }
+        while let Some(IndexedCell { idx, .. }) = self.complete_queue.pop(&mut self.cells) {
             let _ = idx;
         }
         self.compact_inferred_lists();
@@ -1514,7 +1527,7 @@ impl MineField {
     /// `budget`.
     ///
     /// # Entry Preconditions
-    /// - [`Self::solve_logical_prefix`] finished without interruption (`solved_queue` is empty).
+    /// - [`Self::solve_logical_prefix`] finished without interruption (`basic_queue` is empty).
     ///
     /// # Exit Postconditions
     /// - All partition stats solved before exit are cached in `self.partitions`.
@@ -1690,7 +1703,7 @@ impl MineField {
     /// unset or partitions are incomplete.
     ///
     /// # Entry Preconditions
-    /// - `solved_queue` and `pending_partition_queue` have already been reconciled into
+    /// - `basic_queue` and `complete_queue` have already been reconciled into
     ///   `self.partitions` by [`Self::prepare_partition_solve`].
     ///
     /// # Exit Postconditions
@@ -1880,7 +1893,7 @@ impl MineField {
 
     /// Updates `self.cells[idx].value` to `new_value`, maintains `solve_level` and
     /// `inference_stats`, synchronizes neighbor direction bitmasks, and queues affected cells onto
-    /// `desolved_queue`, `solved_queue`, and `pending_partition_queue`.
+    /// `desolve_queue`, `basic_queue`, and `complete_queue`.
     ///
     /// Returns `false` if the cell already held `new_value`.
     ///
@@ -1889,7 +1902,7 @@ impl MineField {
     ///   prior `inference_stats` on confirmation (`CLEARED -> Opened`, `FLAGGED -> MINE`) while
     ///   resetting `solve_level` to `None`, unrecords stats when reverting/contradicting an inference,
     ///   and resets `solve_level` to `None` on non-inferred transitions or on any `Opened` neighbor
-    ///   re-queued onto `solved_queue`.
+    ///   re-queued onto `basic_queue`.
     fn change_cell_value(
         &mut self,
         idx: CellIdx,
@@ -1977,17 +1990,17 @@ impl MineField {
         // If `idx` was previously opened, any partition/solved state recorded under it may be
         // stale.
         if prev_value.is_opened() {
-            self.desolved_queue.push(&mut self.cells, idx);
+            self.desolve_queue.push(&mut self.cells, idx);
         }
         if new_value.is_opened() {
-            self.solved_queue.push(&mut self.cells, idx);
+            self.basic_queue.push(&mut self.cells, idx);
         } else if prev_value.is_opened()
             || self.cells[idx]
                 .flags
                 .is_marked_mask(FlagMask::IN_PARTITION.mask())
             || (new_value.is_unknown() && !self.cells[idx].neighbors.opened().is_empty())
         {
-            self.pending_partition_queue.push(&mut self.cells, idx);
+            self.complete_queue.push(&mut self.cells, idx);
         }
 
         let neighbors = self.cells[idx].neighbors;
@@ -1995,7 +2008,7 @@ impl MineField {
         // Queue neighbor desolves if we changed our neighbors' known mine count, cleared an
         // opened/mine cell, or explicitly overwrote a globally-inferred cell; whenever
         // `desolve_neighbors` holds (or when unknown/mine visibility changed), queue neighbors onto
-        // `solved_queue` in the same pass.
+        // `basic_queue` in the same pass.
         let desolve_neighbors = (!prev_value.is_unknown() && mine_changed)
             || (prev_global_inferred && !new_value.is_unknown() && !new_value.is_opened());
         if (prev_value.is_unknown()
@@ -2007,9 +2020,9 @@ impl MineField {
             let offsets = self.neighbor_offsets;
             for n_idx in idx.neighbor_iter(&offsets, neighbors.opened()) {
                 if desolve_neighbors {
-                    self.desolved_queue.push(&mut self.cells, n_idx);
+                    self.desolve_queue.push(&mut self.cells, n_idx);
                 }
-                self.solved_queue.push(&mut self.cells, n_idx);
+                self.basic_queue.push(&mut self.cells, n_idx);
                 self.cells[n_idx].reset_solve_level();
             }
         }
@@ -2223,15 +2236,15 @@ impl MineField {
     /// - `self.pending` contains buffered user edits since the previous commit.
     ///
     /// # Exit Postconditions
-    /// - `self.pending` and `self.desolved_queue` are empty; cell neighbor masks, counters,
+    /// - `self.pending` and `self.desolve_queue` are empty; cell neighbor masks, counters,
     ///   `solve_level`, and `inference_stats` match the committed user values (newly introduced
-    ///   invalid opened cells are evaluated on demand via `solved_queue` until
-    ///   [`Self::process_solved`] caches them in `invalid_cells`).
+    ///   invalid opened cells are evaluated on demand via `basic_queue` until
+    ///   [`Self::process_basic`] caches them in `invalid_cells`).
     /// - If any cell changed, `probabilities`, `complete_logical_summary`, `subset_complete`, and
     ///   `global_inferred` caches are cleared/reset before desolving.
     /// - Modified or exposed opened cells have `solve_level` reset to `None` and are queued on
-    ///   `self.solved_queue`; frontier changes (and any cells visited by `process_desolved`) are
-    ///   queued on `self.pending_partition_queue`.
+    ///   `self.basic_queue`; frontier changes (and any cells visited by `process_desolved`) are
+    ///   queued on `self.complete_queue`.
     /// - No new [`SolveLevel`] inferences are run automatically.
     fn apply_updates(&mut self) {
         #[cfg(feature = "debug")]
@@ -2292,18 +2305,18 @@ impl MineField {
         changed
     }
 
-    /// Iteratively resets inferences rooted at `desolved_queue` cells across connected components,
+    /// Iteratively resets inferences rooted at `desolve_queue` cells across connected components,
     /// tagging visited cells with `next_partition_id` to prevent revisits and queueing neighbors
-    /// onto `solved_queue` and `pending_partition_queue`.
+    /// onto `basic_queue` and `complete_queue`.
     fn process_desolved(&mut self) {
-        if !self.desolved_queue.is_empty() {
+        if !self.desolve_queue.is_empty() {
             let mut queue = std::mem::take(&mut self.desolve_buf);
             queue.clear();
             let est_cap = 2 * (self.width_with_border + self.height_with_border) as usize;
             if queue.capacity() < est_cap {
                 queue.reserve(est_cap);
             }
-            while let Some(IndexedCell { idx, cell: _ }) = self.desolved_queue.pop(&mut self.cells) {
+            while let Some(IndexedCell { idx, cell: _ }) = self.desolve_queue.pop(&mut self.cells) {
                 let pid = self.partition_id(idx);
                 if pid != self.next_partition_id {
                     self.enqueue_desolve(&mut queue, idx, pid);
@@ -2327,8 +2340,7 @@ impl MineField {
     }
 
     /// Reverts all inferred neighbors of opened cell `idx`, pushing impacted boundary cells to
-    /// `pending_partition_queue` and newly exposed opened neighbors onto `queue` for further
-    /// desolving.
+    /// `complete_queue` and newly exposed opened neighbors onto `queue` for further desolving.
     fn desolve_opened(&mut self, idx: CellIdx, queue: &mut Vec<CellIdx>) {
         let neighbors = self.cells[idx].neighbors;
         let offsets = self.neighbor_offsets;
@@ -2337,7 +2349,7 @@ impl MineField {
             eprintln!("Desolving {idx} (inferred: {})", neighbors.inferred());
         }
 
-        self.solved_queue.push(&mut self.cells, idx);
+        self.basic_queue.push(&mut self.cells, idx);
         self.cells[idx].reset_solve_level();
 
         self.metrics.add(
@@ -2345,7 +2357,7 @@ impl MineField {
             u64::from(neighbors.unknown().len()),
         );
         for n_idx in idx.neighbor_iter(&offsets, neighbors.unknown()) {
-            self.pending_partition_queue.push(&mut self.cells, n_idx);
+            self.complete_queue.push(&mut self.cells, n_idx);
         }
 
         // reset all inferred neighbors
@@ -2366,8 +2378,7 @@ impl MineField {
                     );
                 }
 
-                self.pending_partition_queue
-                    .push(&mut self.cells, inferred_idx);
+                self.complete_queue.push(&mut self.cells, inferred_idx);
 
                 // reset inferred to unknown
                 self.change_cell_value(inferred_idx, CellValue::UNKNOWN, None);
@@ -2388,35 +2399,36 @@ impl MineField {
         }
     }
 
-    /// Drains `solved_queue`, applying single-cell neighbor inferences (`all mines` / `all safe`)
+    /// Drains `basic_queue`, applying single-cell neighbor inferences (`all mines` / `all safe`)
     /// at [`SolveLevel::Basic`], recording contradictory opened cells in `invalid_cells`, and
-    /// forwarding frontier cells to `pending_partition_queue`.
+    /// forwarding frontier cells to `subset_queue` and `complete_queue`.
     ///
     /// # Entry Preconditions
     /// - Neighbor bitmasks match the current committed cell values.
-    /// - `solved_queue` holds opened or frontier cells queued for single-cell evaluation.
+    /// - `basic_queue` holds opened or frontier cells queued for single-cell evaluation.
     ///
     /// # Exit Postconditions
     /// - Never aborts early on safe cells; cascades all reachable single-cell deductions until
-    ///   `solved_queue` empties or `budget.check_exhausted()` returns `true`.
-    /// - Queues unsettled/partitioned cells onto `pending_partition_queue`, appends any newly
-    ///   unsatisfiable opened cells to `invalid_cells`, advances each evaluated opened cell via
+    ///   `basic_queue` empties or `budget.check_exhausted()` returns `true`.
+    /// - Queues unsettled/partitioned cells onto `complete_queue` (and eligible valid opened cells
+    ///   with `>= 2` unknown neighbors onto `subset_queue`), appends any newly unsatisfiable opened
+    ///   cells to `invalid_cells`, advances each evaluated opened cell via
     ///   [`Cell::advance_solve_level`] (`SolveLevel::Basic`), and charges `budget`
     ///   [`BASIC_CHECK_WORK`] (`1`) per popped check plus [`BASIC_INFERENCE_WORK`] (`2`) per newly
     ///   inferred neighbor.
     /// - Callers ([`Self::solve_basic_pass`]) are responsible for compacting `cleared_cells` /
     ///   `flagged_cells` / `invalid_cells` and advancing `exterior_cursor`.
-    /// - If `interrupted == false`: `solved_queue` is empty and all non-invalid opened cells are
+    /// - If `interrupted == false`: `basic_queue` is empty and all non-invalid opened cells are
     ///   reduced (`0 < remaining_mines < unknown_count`).
-    /// - If `interrupted == true`: halts cleanly between `solved_queue` items leaving unprocessed
-    ///   items on `solved_queue` for resumption; callers must NOT enter [`SolveLevel::Subset`] or
-    ///   [`SolveLevel::Complete`] while `solved_queue` is non-empty.
-    fn process_solved(&mut self, budget: &mut SolveBudget) -> BasicPassOutcome {
+    /// - If `interrupted == true`: halts cleanly between `basic_queue` items leaving unprocessed
+    ///   items on `basic_queue` for resumption; callers must NOT enter [`SolveLevel::Subset`] or
+    ///   [`SolveLevel::Complete`] while `basic_queue` is non-empty.
+    fn process_basic(&mut self, budget: &mut SolveBudget) -> BasicPassOutcome {
         let mut made_progress = false;
         let mut found_safe = false;
 
         let offsets = self.neighbor_offsets;
-        while !self.solved_queue.is_empty() {
+        while !self.basic_queue.is_empty() {
             if budget.check_exhausted() {
                 return BasicPassOutcome {
                     found_safe,
@@ -2424,7 +2436,7 @@ impl MineField {
                     interrupted: true,
                 };
             }
-            let Some(idx) = self.solved_queue.pop_keep_mask() else {
+            let Some(idx) = self.basic_queue.pop_keep_mask() else {
                 break;
             };
             budget.consume_work(BASIC_CHECK_WORK);
@@ -2451,16 +2463,21 @@ impl MineField {
                 if !updated.neighbors.unknown().is_empty()
                     || updated.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                 {
-                    self.pending_partition_queue.push(&mut self.cells, idx);
+                    self.complete_queue.push(&mut self.cells, idx);
+                    if updated.neighbors.unknown().len() >= 2
+                        && !updated.value.is_invalid(updated.neighbors)
+                    {
+                        self.subset_queue.push(&mut self.cells, idx);
+                    }
                 }
                 self.mark_invalid_if_needed(idx);
                 self.cells[idx].advance_solve_level(SolveLevel::Basic);
             } else if cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                 || (cell.value.is_unknown() && !cell.neighbors.opened().is_empty())
             {
-                self.pending_partition_queue.push(&mut self.cells, idx);
+                self.complete_queue.push(&mut self.cells, idx);
             }
-            self.solved_queue.clear_mask(&mut self.cells, idx);
+            self.basic_queue.clear_mask(&mut self.cells, idx);
         }
         BasicPassOutcome {
             found_safe,
@@ -2469,17 +2486,16 @@ impl MineField {
         }
     }
 
-    /// Drains `pending_partition_queue`, dissolving obsolete partitions and walking connected
+    /// Drains `complete_queue`, dissolving obsolete partitions and walking connected
     /// `(Opened, Unknown)` frontier components via [`Self::build_partition`].
     ///
     /// # Exit Postconditions
-    /// - `pending_partition_queue` is empty, every stale entry in `partition_ids` on
-    ///   singleton/dissolved cells is reset to [`PartitionId::ZERO`] (with
-    ///   [`FlagMask::IN_PARTITION`] cleared), and `self.partitions` matches every active frontier
-    ///   component.
+    /// - `complete_queue` is empty, every stale entry in `partition_ids` on singleton/dissolved
+    ///   cells is reset to [`PartitionId::ZERO`] (with [`FlagMask::IN_PARTITION`] cleared), and
+    ///   `self.partitions` matches every active frontier component.
     fn partition(&mut self) {
         let start_partition_id = self.next_partition_id;
-        if self.pending_partition_queue.is_empty() {
+        if self.complete_queue.is_empty() {
             return;
         }
 
@@ -2494,9 +2510,7 @@ impl MineField {
             unknown_buf.reserve(est_cap);
         }
 
-        while let Some(IndexedCell { idx, cell }) =
-            self.pending_partition_queue.pop(&mut self.cells)
-        {
+        while let Some(IndexedCell { idx, cell }) = self.complete_queue.pop(&mut self.cells) {
             partition_steps += 1;
             let pid = self.partition_id(idx);
             let is_opened = if cell.value.is_opened() {
@@ -2788,13 +2802,14 @@ impl MineField {
             partitions: self.partitions.clone(),
             next_partition_id: PartitionId::ONE,
             pending,
-            desolved_queue: self.desolved_queue.clone(),
+            desolve_queue: self.desolve_queue.clone(),
             desolve_buf: Vec::new(),
             partition_opened_buf: Vec::new(),
             partition_unknown_buf: Vec::new(),
             partition_order_buf: Vec::new(),
-            solved_queue: self.solved_queue.clone(),
-            pending_partition_queue: self.pending_partition_queue.clone(),
+            basic_queue: self.basic_queue.clone(),
+            subset_queue: self.subset_queue.clone(),
+            complete_queue: self.complete_queue.clone(),
             metrics: Metrics::default(),
             inference_stats: InferenceStats::default(),
             cleared_cells: Vec::new(),
@@ -2810,9 +2825,10 @@ impl MineField {
         };
         // clear the cloned collections for the new solve
         field.partitions.clear();
-        field.desolved_queue.clear();
-        field.solved_queue.clear();
-        field.pending_partition_queue.clear();
+        field.desolve_queue.clear();
+        field.basic_queue.clear();
+        field.subset_queue.clear();
+        field.complete_queue.clear();
         field.apply_updates();
         field.solve(SolveLevel::Basic);
         field
@@ -3784,7 +3800,7 @@ mod tests {
         }
 
         // Now reveal the bridge cell (2, 0) as Opened(0).
-        // `process_solved` infers (1, 1), (2, 1), and (3, 1) as InferredValue::Safe,
+        // `process_basic` infers (1, 1), (2, 1), and (3, 1) as InferredValue::Safe,
         // and the subsequent partition pass splits the board into two 3-cell
         // partitions: {(0,0), (0,1), (1,0)} and {(3,0), (4,0), (4,1)}, while (2,0)
         // and its inferred-safe neighbors get partition_id == 0.
@@ -4059,7 +4075,7 @@ mod tests {
 
     #[test]
     fn test_repartition_after_basic_solve_splits_via_inferred_mine() {
-        // 5x2 board where a bridge is inferred as Mine during process_solved,
+        // 5x2 board where a bridge is inferred as Mine during process_basic,
         // splitting a single 10-cell partition into two independent 3-cell partitions:
         // - (2,0)=Opened(3) has only 3 unknown neighbors: (1,1), (2,1), (3,1) -> all 3 inferred as
         //   Mine!
@@ -4171,40 +4187,54 @@ mod tests {
     }
 
     #[test]
-    fn test_queue_draining_and_solved_queue_flag_lifecycle() {
+    fn test_queue_draining_and_queue_flag_lifecycle() {
         let mut field = MineField::create("1.1\n...\n1.1");
         field.solve(SolveLevel::Basic);
+        // Basic staged unsettled opened candidates (`>= 2` unknowns) onto both `subset_queue` and
+        // `complete_queue`.
+        assert!(field.basic_queue.is_empty());
+        assert!(!field.subset_queue.is_empty());
+        assert!(!field.complete_queue.is_empty());
+
+        field.solve(SolveLevel::Subset);
+        assert!(field.subset_queue.is_empty());
+        assert!(!field.complete_queue.is_empty());
+
         field.partition();
         assert!(field.pending.is_empty());
-        assert!(field.desolved_queue.is_empty());
-        assert!(field.solved_queue.is_empty());
-        assert!(field.pending_partition_queue.is_empty());
+        assert!(field.desolve_queue.is_empty());
+        assert!(field.basic_queue.is_empty());
+        assert!(field.subset_queue.is_empty());
+        assert!(field.complete_queue.is_empty());
         for cell in field.cells.iter() {
-            assert!(!cell.flags.is_marked(FlagMask::DESOLVE_FLAG));
-            assert!(!cell.flags.is_marked(FlagMask::SOLVED_QUEUE));
-            assert!(!cell.flags.is_marked(FlagMask::PENDING_PARTITION));
+            assert!(!cell.flags.is_marked(FlagMask::DESOLVE_QUEUE));
+            assert!(!cell.flags.is_marked(FlagMask::BASIC_QUEUE));
+            assert!(!cell.flags.is_marked(FlagMask::SUBSET_QUEUE));
+            assert!(!cell.flags.is_marked(FlagMask::COMPLETE_QUEUE));
         }
 
-        // Before `process_solved` runs, `index_pending` queues opened cells on `solved_queue`.
+        // Before `process_basic` runs, `index_pending` queues opened cells on `basic_queue`.
         let c00 = field.cell_idx(Point::new(0, 0));
         field.pending.push(IndexedCellValue {
             idx: c00,
             value: CellValue::UNKNOWN,
         });
         field.index_pending();
-        assert!(!field.desolved_queue.is_empty());
-        for idx in field.solved_queue.iter() {
+        assert!(!field.desolve_queue.is_empty());
+        for idx in field.basic_queue.iter() {
             assert!(field.cells[idx].value.is_opened());
-            assert!(field.cells[idx].flags.is_marked(FlagMask::SOLVED_QUEUE));
+            assert!(field.cells[idx].flags.is_marked(FlagMask::BASIC_QUEUE));
         }
 
         field.process_desolved();
         let mut budget = SolveBudget::unlimited();
-        field.process_solved(&mut budget);
-        assert!(field.solved_queue.is_empty());
-        assert!(!field.cells[c00].flags.is_marked(FlagMask::SOLVED_QUEUE));
+        field.process_basic(&mut budget);
+        assert!(field.basic_queue.is_empty());
+        assert!(!field.cells[c00].flags.is_marked(FlagMask::BASIC_QUEUE));
+        field.solve(SolveLevel::Subset);
+        assert!(field.subset_queue.is_empty());
         field.partition();
-        assert!(field.pending_partition_queue.is_empty());
+        assert!(field.complete_queue.is_empty());
         assert_all_invariants(&field);
     }
 
@@ -4219,14 +4249,14 @@ mod tests {
 
         // Break both partitions in the same cycle by reverting both back to unknown
         field.update("_..._\n.....");
-        assert!(field.desolved_queue.is_empty());
+        assert!(field.desolve_queue.is_empty());
         // next_partition_id should not experience runaway increments
         assert!(field.next_partition_id <= pid_before.inc());
         assert_all_invariants(&field);
     }
 
     #[test]
-    fn test_non_count_on_solved_queue() {
+    fn test_non_count_on_basic_queue() {
         let mut field = MineField::create(".11.");
         field.update(".__");
         assert!(field.calculate_probabilities());
@@ -5939,7 +5969,7 @@ mod tests {
     #[test]
     fn test_solve_options_work_budget_timeout_and_reuse() {
         // 1. `Basic` respects `max_work`, stops cleanly between opened cells without dropping queued work,
-        //    and prevents `Complete` from running until `solved_queue` finishes draining.
+        //    and prevents `Complete` from running until `basic_queue` finishes draining.
         let mut basic_chain = MineField::create(
             "0...@121
              ....@...",
@@ -5949,7 +5979,7 @@ mod tests {
         // 3 neighbors, stopping cleanly before checking any additional cells or entering `Complete`.
         let step1 =
             basic_chain.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
-        // If solved_queue had more work or zero-budget check fired cleanly: check resumption works.
+        // If basic_queue had more work or zero-budget check fired cleanly: check resumption works.
         assert_eq!(step1.remaining_work(), Some(0));
 
         let mut blocked = MineField::create(
@@ -5957,13 +5987,13 @@ mod tests {
              ..@..@...",
         );
         // `max_work(0)` interrupts immediately before popping any `Basic` cell; `Complete` MUST
-        // NOT enter `prepare_partition_solve` / `finish_partition_solve`, keeping `solved_queue`
+        // NOT enter `prepare_partition_solve` / `finish_partition_solve`, keeping `basic_queue`
         // intact so a subsequent call finishes cleanly!
         let halted =
             blocked.solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(0));
         assert!(!halted.is_complete());
         assert!(halted.was_interrupted());
-        assert!(!blocked.solved_queue.is_empty());
+        assert!(!blocked.basic_queue.is_empty());
         assert!(blocked.partitions.is_empty());
 
         let finished = blocked
@@ -6023,14 +6053,14 @@ mod tests {
         assert!(timed.calculate_probabilities_with_timeout(Duration::from_secs(5)));
 
         // 4. Multi-cell `Basic` interruption between opened cells preserves remaining cells in
-        //    `solved_queue`.
+        //    `basic_queue`.
         let mut two_zeros = MineField::create(
             "0.@0.
              ..@..",
         );
         // Each `0` cell pops (1 work) and infers 3 neighbors (6 work) = 7 work total; with
         // `max_work(7)`, the first `0` finishes leaving remaining_work == 0, so the second `0`
-        // waits in `solved_queue`.
+        // waits in `basic_queue`.
         let partial =
             two_zeros.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(7));
         assert!(!partial.is_complete());

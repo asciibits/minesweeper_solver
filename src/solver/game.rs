@@ -970,8 +970,14 @@ mod tests {
         validation_metrics: &mut AggregatedMetrics,
     ) {
         let mut inc_partitioned = inc_field.clone();
+        while inc_partitioned
+            .subset_queue
+            .pop(&mut inc_partitioned.cells)
+            .is_some()
+        {}
         inc_partitioned.partition();
         let mut fresh_field = inc_field.rebuild_from_scratch();
+        while fresh_field.subset_queue.pop(&mut fresh_field.cells).is_some() {}
         fresh_field.partition();
         validation_metrics.apply_metrics(&fresh_field.metrics);
 

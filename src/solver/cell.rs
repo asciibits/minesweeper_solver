@@ -935,10 +935,10 @@ impl IndexedNeighbors {
 
 /// 16-bit per-cell queue membership and state flags packed inside each 8-byte [`Cell`].
 ///
-/// Bits `0..=6` track active queue/list memberships (`PENDING_PARTITION`, `SOLVED_QUEUE`,
-/// `DESOLVE_FLAG`, `IN_CLEARED`, `IN_FLAGGED`, `GLOBAL_INFERRED`, `IN_INVALID`), bit `7` caches
-/// non-zero partition membership ([`FlagMask::IN_PARTITION`]), and bits `8..=15` remain free for
-/// additional logic queues/flags.
+/// Bits `0..=6` track active queue/list memberships (`COMPLETE_QUEUE`, `BASIC_QUEUE`,
+/// `DESOLVE_QUEUE`, `IN_CLEARED`, `IN_FLAGGED`, `GLOBAL_INFERRED`, `IN_INVALID`), bit `7` caches
+/// non-zero partition membership ([`FlagMask::IN_PARTITION`]), bit `8` tracks
+/// [`FlagMask::SUBSET_QUEUE`], and bits `9..=15` remain free for additional logic queues/flags.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct CellFlags(u16);
 
@@ -989,14 +989,14 @@ impl CellFlags {
 impl Display for CellFlags {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "[")?;
-        if self.is_marked_mask(FlagMask::PENDING_PARTITION.0) {
-            write!(f, "PENDING_PARTITION,")?;
+        if self.is_marked_mask(FlagMask::COMPLETE_QUEUE.0) {
+            write!(f, "COMPLETE_QUEUE,")?;
         }
-        if self.is_marked_mask(FlagMask::SOLVED_QUEUE.0) {
-            write!(f, "SOLVED,")?;
+        if self.is_marked_mask(FlagMask::BASIC_QUEUE.0) {
+            write!(f, "BASIC_QUEUE,")?;
         }
-        if self.is_marked_mask(FlagMask::DESOLVE_FLAG.0) {
-            write!(f, "DESOLVED,")?;
+        if self.is_marked_mask(FlagMask::DESOLVE_QUEUE.0) {
+            write!(f, "DESOLVE_QUEUE,")?;
         }
         if self.is_marked_mask(FlagMask::IN_CLEARED.0) {
             write!(f, "IN_CLEARED,")?;
@@ -1013,6 +1013,9 @@ impl Display for CellFlags {
         if self.is_marked_mask(FlagMask::IN_PARTITION.0) {
             write!(f, "IN_PARTITION,")?;
         }
+        if self.is_marked_mask(FlagMask::SUBSET_QUEUE.0) {
+            write!(f, "SUBSET_QUEUE,")?;
+        }
         write!(f, "]")
     }
 }
@@ -1022,24 +1025,29 @@ impl Display for CellFlags {
 pub(super) struct FlagMask(u16);
 
 impl FlagMask {
-    /// Queued in `pending_partition_queue` for partition creation, splitting, or dissolution.
-    pub(super) const PENDING_PARTITION: FlagMask = FlagMask(0b1);
-    /// Queued in `solved_queue` for single-cell [`SolveLevel::Basic`] inspection.
-    pub(super) const SOLVED_QUEUE: FlagMask = FlagMask(0b10);
-    /// Transiently queued in `desolved_queue`; guaranteed `0` outside `apply_updates` /
+    /// Queued in `complete_queue` for [`SolveLevel::Complete`](super::SolveLevel::Complete)
+    /// partition creation, splitting, or dissolution.
+    pub(super) const COMPLETE_QUEUE: FlagMask = FlagMask(0b1);
+    /// Queued in `basic_queue` for single-cell [`SolveLevel::Basic`](super::SolveLevel::Basic)
+    /// inspection.
+    pub(super) const BASIC_QUEUE: FlagMask = FlagMask(0b10);
+    /// Transiently queued in `desolve_queue`; guaranteed `0` outside `apply_updates` /
     /// `prepare_partition_solve`.
-    pub(super) const DESOLVE_FLAG: FlagMask = FlagMask(0b100);
+    pub(super) const DESOLVE_QUEUE: FlagMask = FlagMask(0b100);
     /// Present in `cleared_cells` (pruned lazily via `dirty_cleared` in `compact_inferred_lists`).
     pub(super) const IN_CLEARED: FlagMask = FlagMask(0b1000);
     /// Present in `flagged_cells` (pruned lazily via `dirty_flagged` in `compact_inferred_lists`).
     pub(super) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
     /// Deduced via global `mine_count` (`global_inferred`) rather than local/partition rules.
     pub(super) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
-    /// Cached in `invalid_cells` (recorded by `process_solved`, pruned by `compact_inferred_lists`).
+    /// Cached in `invalid_cells` (recorded by `process_basic`, pruned by `compact_inferred_lists`).
     pub(super) const IN_INVALID: FlagMask = FlagMask(0b1000000);
     /// Cached non-zero `partition_ids[idx] != PartitionId::ZERO` indicator so non-partition passes
     /// avoid loading `partition_ids`.
     pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
+    /// Queued in `subset_queue` for multi-constraint
+    /// [`SolveLevel::Subset`](super::SolveLevel::Subset) inspection.
+    pub(super) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
 
     pub(super) const fn mask(&self) -> u16 {
         self.0
@@ -1249,30 +1257,33 @@ mod tests {
     #[test]
     fn test_cell_flags_and_display() {
         let mut flags = CellFlags::new();
-        assert!(!flags.is_marked(FlagMask::PENDING_PARTITION));
-        assert!(!flags.is_marked(FlagMask::SOLVED_QUEUE));
-        assert!(!flags.is_marked(FlagMask::DESOLVE_FLAG));
+        assert!(!flags.is_marked(FlagMask::COMPLETE_QUEUE));
+        assert!(!flags.is_marked(FlagMask::BASIC_QUEUE));
+        assert!(!flags.is_marked(FlagMask::DESOLVE_QUEUE));
+        assert!(!flags.is_marked(FlagMask::SUBSET_QUEUE));
         assert_eq!(format!("{flags}"), "[]");
 
-        flags.mark(FlagMask::PENDING_PARTITION);
-        flags.mark(FlagMask::SOLVED_QUEUE);
-        flags.mark(FlagMask::DESOLVE_FLAG);
+        flags.mark(FlagMask::COMPLETE_QUEUE);
+        flags.mark(FlagMask::BASIC_QUEUE);
+        flags.mark(FlagMask::DESOLVE_QUEUE);
         flags.mark(FlagMask::IN_CLEARED);
         flags.mark(FlagMask::IN_FLAGGED);
         flags.mark(FlagMask::GLOBAL_INFERRED);
         flags.mark(FlagMask::IN_INVALID);
+        flags.mark(FlagMask::SUBSET_QUEUE);
         assert_eq!(
             format!("{flags}"),
-            "[PENDING_PARTITION,SOLVED,DESOLVED,IN_CLEARED,IN_FLAGGED,GLOBAL_INFERRED,IN_INVALID,]"
+            "[COMPLETE_QUEUE,BASIC_QUEUE,DESOLVE_QUEUE,IN_CLEARED,IN_FLAGGED,GLOBAL_INFERRED,IN_INVALID,SUBSET_QUEUE,]"
         );
 
-        flags.clear(FlagMask::PENDING_PARTITION);
-        flags.clear(FlagMask::SOLVED_QUEUE);
-        flags.clear(FlagMask::DESOLVE_FLAG);
+        flags.clear(FlagMask::COMPLETE_QUEUE);
+        flags.clear(FlagMask::BASIC_QUEUE);
+        flags.clear(FlagMask::DESOLVE_QUEUE);
         flags.clear(FlagMask::IN_CLEARED);
         flags.clear(FlagMask::IN_FLAGGED);
         flags.clear(FlagMask::GLOBAL_INFERRED);
         flags.clear(FlagMask::IN_INVALID);
+        flags.clear(FlagMask::SUBSET_QUEUE);
         assert_eq!(format!("{flags}"), "[]");
     }
 
@@ -1377,13 +1388,13 @@ mod tests {
     #[test]
     fn test_guarded_queue_push_pop_remove_dedup() {
         let mut cells = vec![Cell::UNKNOWN; 4].into_boxed_slice();
-        let mut queue = GuardedQueue::<{ FlagMask::PENDING_PARTITION.0 }>::with_capacity(4);
+        let mut queue = GuardedQueue::<{ FlagMask::COMPLETE_QUEUE.0 }>::with_capacity(4);
         assert!(queue.is_empty());
 
         // First push succeeds
         queue.push(&mut cells, CellIdx(1));
         assert!(!queue.is_empty());
-        assert!(cells[1].flags.is_marked(FlagMask::PENDING_PARTITION));
+        assert!(cells[1].flags.is_marked(FlagMask::COMPLETE_QUEUE));
 
         // Duplicate push of the same index is ignored
         queue.push(&mut cells, CellIdx(1));
@@ -1403,7 +1414,7 @@ mod tests {
                 cell: Cell::UNKNOWN,
             })
         );
-        assert!(!cells[3].flags.is_marked(FlagMask::PENDING_PARTITION));
+        assert!(!cells[3].flags.is_marked(FlagMask::COMPLETE_QUEUE));
         assert_eq!(queue.iter().collect::<Vec<_>>(), vec![CellIdx(1)]);
         assert_eq!(
             queue.pop(&mut cells),
@@ -1412,7 +1423,7 @@ mod tests {
                 cell: Cell::UNKNOWN,
             })
         );
-        assert!(!cells[1].flags.is_marked(FlagMask::PENDING_PARTITION));
+        assert!(!cells[1].flags.is_marked(FlagMask::COMPLETE_QUEUE));
         assert!(queue.is_empty());
         assert_matches!(queue.pop(&mut cells), None);
     }
@@ -1420,21 +1431,21 @@ mod tests {
     #[test]
     fn test_guarded_queue_pop_keep_mask_and_clear_mask() {
         let mut cells = vec![Cell::UNKNOWN; 3].into_boxed_slice();
-        let mut queue = GuardedQueue::<{ FlagMask::SOLVED_QUEUE.0 }>::with_capacity(3);
+        let mut queue = GuardedQueue::<{ FlagMask::BASIC_QUEUE.0 }>::with_capacity(3);
 
         queue.push(&mut cells, CellIdx(0));
         queue.push(&mut cells, CellIdx(2));
 
-        // pop_keep_mask pops LIFO while keeping SOLVED_QUEUE marked so duplicate pushes remain
+        // pop_keep_mask pops LIFO while keeping BASIC_QUEUE marked so duplicate pushes remain
         // blocked
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(2)));
-        assert!(cells[2].flags.is_marked(FlagMask::SOLVED_QUEUE));
+        assert!(cells[2].flags.is_marked(FlagMask::BASIC_QUEUE));
         queue.push(&mut cells, CellIdx(2));
         assert!(queue.iter().eq([CellIdx(0)]));
 
         // Once clear_mask is called, the index can be pushed again
         queue.clear_mask(&mut cells, CellIdx(2));
-        assert!(!cells[2].flags.is_marked(FlagMask::SOLVED_QUEUE));
+        assert!(!cells[2].flags.is_marked(FlagMask::BASIC_QUEUE));
         queue.push(&mut cells, CellIdx(2));
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(2)));
         assert_eq!(queue.pop_keep_mask(), Some(CellIdx(0)));
