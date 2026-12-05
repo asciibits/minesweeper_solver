@@ -81,24 +81,36 @@ pub(crate) mod api {
         }
     }
 
-    /// Reasoning depth required by [`MineField`](crate::MineField) to deduce an inference.
+    /// Human-oriented difficulty tier for a Minesweeper deduction.
+    ///
+    /// Every cell inferred safe or mine is labeled with the [`DifficultyLevel`] that produced it
+    /// (stored in [`InferredValue`] and tallied in [`InferenceStats`]). When
+    /// [`LevelGranularity::Fast`] is active (the default), complex multi-clue and global
+    /// deductions are grouped under [`DifficultyLevel::Complex`]; [`LevelGranularity::Detailed`]
+    /// further splits out 3-clue [`DifficultyLevel::TripleLinear`] and
+    /// [`DifficultyLevel::TripleCoupled`] patterns (along with any triggered `Basic`/`Pair`
+    /// cascades).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u8)]
     #[non_exhaustive]
-    pub enum SolveLevel {
-        /// Fast single-cell deductions where all remaining unknown neighbors are forced mines or
-        /// safe.
+    pub enum DifficultyLevel {
+        /// Single-clue deductions where all remaining unknown neighbors are forced mines or safe.
         Basic = 1,
-        /// Pairwise constraint-subset deductions across overlapping opened cells sharing at least
-        /// two unknown neighbors.
-        Subset = 2,
-        /// Exhaustive constraint solving across connected frontier regions and global mine counts
-        /// (without computing marginal probabilities).
-        Complete = 3,
+        /// Pairwise deductions across two overlapping opened clues sharing at least two unknown
+        /// neighbors.
+        Pair = 2,
+        /// Three-clue additive subset deductions (`C - S1 - S2`) hitting a boundary limit.
+        TripleLinear = 3,
+        /// Three-clue coupled deductions (such as 3-cycles or parity constraints) not reducible
+        /// to `C - S1 - S2`.
+        TripleCoupled = 4,
+        /// Complex multi-clue (4+ clues) or global `mine_count` deductions, as well as unsplit
+        /// complex deductions under [`LevelGranularity::Fast`].
+        Complex = 5,
     }
 
-    impl SolveLevel {
-        pub(crate) const COUNT: usize = 3;
+    impl DifficultyLevel {
+        pub(crate) const COUNT: usize = 5;
 
         #[inline]
         pub(crate) const fn index(self) -> usize {
@@ -106,49 +118,64 @@ pub(crate) mod api {
         }
     }
 
-    /// Per-[`SolveLevel`] accounting of deductions made over a [`MineField`](crate::MineField)'s
-    /// lifetime.
+    /// Controls how finely complex deductions are attributed into [`DifficultyLevel`] tiers.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum LevelGranularity {
+        /// Zero-cost difficulty attribution: labels [`DifficultyLevel::Basic`] and
+        /// [`DifficultyLevel::Pair`], grouping all higher deductions into
+        /// [`DifficultyLevel::Complex`].
+        #[default]
+        Fast,
+        /// Post-hoc classifies [`DifficultyLevel::TripleLinear`] and
+        /// [`DifficultyLevel::TripleCoupled`] patterns (and any cascades they unlock) out of
+        /// [`DifficultyLevel::Complex`].
+        Detailed,
+    }
+
+    /// Per-[`DifficultyLevel`] accounting of deductions made over a
+    /// [`MineField`](crate::MineField)'s lifetime.
     ///
     /// Counts are recorded when unknown cells are newly inferred, preserved when confirmed by user
     /// reveals, and decremented if stale inferences are invalidated by inconsistent edits.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct InferenceStats {
-        pub(super) safe_by_level: [u32; SolveLevel::COUNT],
-        pub(super) mine_by_level: [u32; SolveLevel::COUNT],
+        pub(super) safe_by_level: [u32; DifficultyLevel::COUNT],
+        pub(super) mine_by_level: [u32; DifficultyLevel::COUNT],
     }
 
     impl InferenceStats {
         /// Number of safe cell inferences made at `level`.
         #[inline]
-        pub const fn safe_count(&self, level: SolveLevel) -> u32 {
+        pub const fn safe_count(&self, level: DifficultyLevel) -> u32 {
             self.safe_by_level[level.index()]
         }
 
         /// Number of mine inferences made at `level`.
         #[inline]
-        pub const fn mine_count(&self, level: SolveLevel) -> u32 {
+        pub const fn mine_count(&self, level: DifficultyLevel) -> u32 {
             self.mine_by_level[level.index()]
         }
 
         /// Total inferences (safe + mine) made at `level`.
         #[inline]
-        pub const fn count(&self, level: SolveLevel) -> u32 {
+        pub const fn count(&self, level: DifficultyLevel) -> u32 {
             self.safe_by_level[level.index()] + self.mine_by_level[level.index()]
         }
 
-        /// Total safe cell inferences across all solve levels.
+        /// Total safe cell inferences across all difficulty levels.
         #[inline]
         pub fn total_safe(&self) -> u32 {
             self.safe_by_level.iter().sum()
         }
 
-        /// Total mine inferences across all solve levels.
+        /// Total mine inferences across all difficulty levels.
         #[inline]
         pub fn total_mines(&self) -> u32 {
             self.mine_by_level.iter().sum()
         }
 
-        /// Total inferences across all solve levels.
+        /// Total inferences across all difficulty levels.
         #[inline]
         pub fn total(&self) -> u32 {
             self.total_safe() + self.total_mines()
@@ -156,16 +183,16 @@ pub(crate) mod api {
     }
 
     /// What the solver has deduced about a [`CellValue::Unknown`] cell, along with the
-    /// [`SolveLevel`] that produced it.
+    /// [`DifficultyLevel`] that produced it.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub enum InferredValue {
         /// Nothing has been deduced.
         #[default]
         None,
-        /// The cell is certainly not a mine, deduced at the given [`SolveLevel`].
-        Safe(SolveLevel),
-        /// The cell is certainly a mine, deduced at the given [`SolveLevel`].
-        Mine(SolveLevel),
+        /// The cell is certainly not a mine, deduced at the given [`DifficultyLevel`].
+        Safe(DifficultyLevel),
+        /// The cell is certainly a mine, deduced at the given [`DifficultyLevel`].
+        Mine(DifficultyLevel),
     }
 
     impl InferredValue {
@@ -175,22 +202,22 @@ pub(crate) mod api {
             matches!(self, Self::None)
         }
 
-        /// Returns `true` if the cell is deduced safe at any [`SolveLevel`].
+        /// Returns `true` if the cell is deduced safe at any [`DifficultyLevel`].
         #[inline]
         pub const fn is_safe(self) -> bool {
             matches!(self, Self::Safe(_))
         }
 
-        /// Returns `true` if the cell is deduced to be a mine at any [`SolveLevel`].
+        /// Returns `true` if the cell is deduced to be a mine at any [`DifficultyLevel`].
         #[inline]
         pub const fn is_mine(self) -> bool {
             matches!(self, Self::Mine(_))
         }
 
-        /// Returns the [`SolveLevel`] that produced this inference, or `None` for
+        /// Returns the [`DifficultyLevel`] that produced this inference, or `None` for
         /// [`InferredValue::None`].
         #[inline]
-        pub const fn level(self) -> Option<SolveLevel> {
+        pub const fn level(self) -> Option<DifficultyLevel> {
             match self {
                 Self::None => None,
                 Self::Safe(level) | Self::Mine(level) => Some(level),
@@ -224,16 +251,16 @@ pub(crate) mod api {
 }
 
 pub(super) use api::{
-    BoardCell, Cell as UserCell, CellValue as UserCellValue, InferenceStats, InferredValue,
-    SolveLevel,
+    BoardCell, Cell as UserCell, CellValue as UserCellValue, DifficultyLevel, InferenceStats,
+    InferredValue,
 };
 
 impl InferenceStats {
     #[inline]
-    pub(super) fn record(&mut self, value: CellValue, level: SolveLevel) {
+    pub(super) fn record(&mut self, value: CellValue, level: DifficultyLevel) {
         if value == CellValue::CLEARED {
             self.safe_by_level[level.index()] += 1;
-        } else if value == CellValue::FLAGGED {
+        } else if value == CellValue::INF_MINE {
             self.mine_by_level[level.index()] += 1;
         } else {
             debug_assert!(false, "unexpected inferred CellValue {value}");
@@ -241,10 +268,10 @@ impl InferenceStats {
     }
 
     #[inline]
-    pub(super) fn unrecord(&mut self, value: CellValue, level: SolveLevel) {
+    pub(super) fn unrecord(&mut self, value: CellValue, level: DifficultyLevel) {
         if value == CellValue::CLEARED {
             self.safe_by_level[level.index()] = self.safe_by_level[level.index()].saturating_sub(1);
-        } else if value == CellValue::FLAGGED {
+        } else if value == CellValue::INF_MINE {
             self.mine_by_level[level.index()] = self.mine_by_level[level.index()].saturating_sub(1);
         }
     }
@@ -255,7 +282,7 @@ impl BoardCell {
     pub(super) fn from_cell_state(
         point: Point,
         value: CellValue,
-        inferred_level: Option<SolveLevel>,
+        inferred_level: Option<DifficultyLevel>,
     ) -> Self {
         let (value, inferred) = value.into_user_state(inferred_level);
         Self {
@@ -449,7 +476,7 @@ impl CellValue {
     /// The cell is provided as a mine.
     pub(super) const MINE: Self = Self(0b1110);
     /// The solver deduced the cell is a mine.
-    pub(super) const FLAGGED: Self = Self(0b1111);
+    pub(super) const INF_MINE: Self = Self(0b1111);
 
     /// Creates the value of a revealed, user-supplied count cell.
     pub(super) fn for_mine_count(mine_count: u8) -> CellValue {
@@ -514,7 +541,7 @@ impl CellValue {
             0b010 => CellType::Wall,
             0b100 => CellType::Unknown,
             0b110 => CellType::Mine,
-            0b111 => CellType::Flag,
+            0b111 => CellType::InfMine,
             _ => unreachable!(),
         }
     }
@@ -538,7 +565,7 @@ impl CellValue {
             || (mines_remaining > 0 && mines_remaining > neighbors.unknown.len() as i8)
     }
 
-    /// Returns the inferred neighbor value (`CLEARED` or `FLAGGED`) if all remaining
+    /// Returns the inferred neighbor value (`CLEARED` or `INF_MINE`) if all remaining
     /// unknown neighbors of this opened count cell are forced, or `None` otherwise.
     pub(super) fn infer_neighbors(&self, neighbors: NeighborSets) -> Option<CellValue> {
         // only valid for count cells
@@ -548,7 +575,7 @@ impl CellValue {
         if remaining <= 0 {
             Some(CellValue::CLEARED)
         } else if remaining >= neighbors.unknown.len() as i8 {
-            Some(CellValue::FLAGGED)
+            Some(CellValue::INF_MINE)
         } else {
             None
         }
@@ -571,7 +598,7 @@ impl From<BoardCell> for CellValue {
         match (cell.value, cell.inferred) {
             (UserCellValue::Mine, InferredValue::None) => CellValue::MINE,
             (UserCellValue::Wall, InferredValue::None) => CellValue::WALL,
-            (UserCellValue::Unknown, InferredValue::Mine(_)) => CellValue::FLAGGED,
+            (UserCellValue::Unknown, InferredValue::Mine(_)) => CellValue::INF_MINE,
             (UserCellValue::Unknown, InferredValue::Safe(_)) => CellValue::CLEARED,
             (UserCellValue::Unknown, InferredValue::None) => CellValue::UNKNOWN,
             (UserCellValue::Opened(c), _) => CellValue::for_mine_count(c),
@@ -584,18 +611,18 @@ impl CellValue {
     #[inline]
     pub(super) fn into_user_state(
         self,
-        inferred_level: Option<SolveLevel>,
+        inferred_level: Option<DifficultyLevel>,
     ) -> (UserCellValue, InferredValue) {
         match self {
             CellValue::MINE => (UserCellValue::Mine, InferredValue::None),
             CellValue::WALL => (UserCellValue::Wall, InferredValue::None),
-            CellValue::FLAGGED => (
+            CellValue::INF_MINE => (
                 UserCellValue::Unknown,
-                InferredValue::Mine(inferred_level.unwrap_or(SolveLevel::Basic)),
+                InferredValue::Mine(inferred_level.unwrap_or(DifficultyLevel::Basic)),
             ),
             CellValue::CLEARED => (
                 UserCellValue::Unknown,
-                InferredValue::Safe(inferred_level.unwrap_or(SolveLevel::Basic)),
+                InferredValue::Safe(inferred_level.unwrap_or(DifficultyLevel::Basic)),
             ),
             CellValue::UNKNOWN => (UserCellValue::Unknown, InferredValue::None),
             c => (UserCellValue::Opened(c.0 & 0xf), InferredValue::None),
@@ -609,14 +636,14 @@ impl Display for CellValue {
             Self::UNKNOWN => write!(f, "??"),
             Self::MINE => write!(f, "**"),
             Self::WALL => write!(f, "@@"),
-            Self::FLAGGED => write!(f, "!*"),
+            Self::INF_MINE => write!(f, "!*"),
             Self::CLEARED => write!(f, "!#"),
             CellValue(c) => write!(f, "{}#", c & 0xf),
         }
     }
 }
 
-/// Packed 8-byte AoS per-cell state combining value, monotonic solved [`SolveLevel`], 16-bit
+/// Packed 8-byte AoS per-cell state combining value, monotonic solved [`DifficultyLevel`], 16-bit
 /// queue/state flags, and neighbor masks.
 ///
 /// Packs per-cell solver state into a single `#[repr(C, align(8))]` allocation with zero padding
@@ -625,13 +652,13 @@ impl Display for CellValue {
 #[repr(C, align(8))]
 pub(super) struct Cell {
     pub(super) value: CellValue,
-    /// Disjoint [`SolveLevel`] metadata keyed by `value`:
-    /// - When `value.is_opened()`: highest monotonic [`SolveLevel`] evaluated on this opened cell
-    ///   since it was opened or its neighborhood changed (`None` = unprocessed).
-    /// - When `value.is_inferred()` (`CLEARED` / `FLAGGED`): the [`SolveLevel`] that deduced this
-    ///   inference.
+    /// Disjoint [`DifficultyLevel`] metadata keyed by `value`:
+    /// - When `value.is_opened()`: highest monotonic [`DifficultyLevel`] evaluated on this opened
+    ///   cell since it was opened or its neighborhood changed (`None` = unprocessed).
+    /// - When `value.is_inferred()` (`CLEARED` / `INF_MINE`): the [`DifficultyLevel`] that deduced
+    ///   this inference.
     /// - Otherwise (`UNKNOWN`, `WALL`, `MINE`): always `None`.
-    pub(super) solve_level: Option<SolveLevel>,
+    pub(super) solve_level: Option<DifficultyLevel>,
     pub(super) flags: CellFlags,
     pub(super) neighbors: NeighborSets,
 }
@@ -653,14 +680,14 @@ impl Cell {
     /// Returns `true` if this opened cell has already been processed at or beyond `level`.
     #[inline]
     #[allow(dead_code)]
-    pub(super) fn is_solved_at(&self, level: SolveLevel) -> bool {
+    pub(super) fn is_solved_at(&self, level: DifficultyLevel) -> bool {
         debug_assert!(self.value.is_opened());
         self.solve_level.is_some_and(|cur| cur >= level)
     }
 
     /// Monotonically advances `solve_level` on this opened cell to at least `level`.
     #[inline]
-    pub(super) fn advance_solve_level(&mut self, level: SolveLevel) {
+    pub(super) fn advance_solve_level(&mut self, level: DifficultyLevel) {
         debug_assert!(self.value.is_opened());
         self.solve_level = self.solve_level.max(Some(level));
     }
@@ -786,7 +813,7 @@ pub(super) enum CellType {
     #[default]
     Unknown = Self::UNKNOWN_MASK,
     /// Cell deduced by the solver to be a mine.
-    Flag = Self::MINE_MASK | Self::INFERRED_MASK,
+    InfMine = Self::MINE_MASK | Self::INFERRED_MASK,
     /// User-provided mine.
     Mine = Self::MINE_MASK,
 }
@@ -819,10 +846,10 @@ pub(super) struct NeighborSets {
     /// The directions of neighboring [`CellType::Opened`] cells
     opened: DirectionSet,
 
-    /// The directions of neighboring [`CellType::Mine`] and [`CellType::Flag`] cells
+    /// The directions of neighboring [`CellType::Mine`] and [`CellType::InfMine`] cells
     mines: DirectionSet,
 
-    /// The directions of neighboring [`CellType::Cleared`] and [`CellType::Flag`] cells
+    /// The directions of neighboring [`CellType::Cleared`] and [`CellType::InfMine`] cells
     inferred: DirectionSet,
 }
 
@@ -1057,11 +1084,11 @@ pub(super) struct FlagMask(u16);
 
 impl FlagMask {
     /// Queued in `partition_dirty_queue` (`Opened` cells only) for
-    /// [`SolveLevel::Complete`](super::SolveLevel::Complete) partition creation, splitting, or
-    /// dissolution.
+    /// [`DifficultyLevel::Complex`](super::DifficultyLevel::Complex) partition creation,
+    /// splitting, or dissolution.
     pub(super) const PARTITION_DIRTY: FlagMask = FlagMask(0b1);
     /// Queued in `basic_queue` (`Opened` cells only) for single-cell
-    /// [`SolveLevel::Basic`](super::SolveLevel::Basic) inspection.
+    /// [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic) inspection.
     pub(super) const BASIC_QUEUE: FlagMask = FlagMask(0b10);
     /// Transiently queued in `desolve_queue` (`Opened` or formerly-`Opened` cells reverting in the
     /// current batch); guaranteed `0` outside `apply_updates` / `prepare_partition_solve`.
@@ -1077,8 +1104,8 @@ impl FlagMask {
     /// Cached non-zero `partition_ids[idx] != PartitionId::ZERO` indicator so non-partition passes
     /// avoid loading `partition_ids`.
     pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
-    /// Queued in `subset_queue` (`Opened` cells only) for multi-constraint
-    /// [`SolveLevel::Subset`](super::SolveLevel::Subset) inspection.
+    /// Queued in `subset_queue` (`Opened` cells only) for pairwise
+    /// [`DifficultyLevel::Pair`](super::DifficultyLevel::Pair) inspection.
     pub(super) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
     /// Transiently marked during [`MineField::process_desolved`](super::MineField::process_desolved)
     /// BFS traversal; guaranteed `0` outside it.
@@ -1178,7 +1205,7 @@ mod tests {
         let api_cell = api::Cell::new(Point::new(2, 3));
         assert_eq!(api_cell.value, UserCellValue::Unknown);
         assert_eq!(api_cell.to_string(), "(2, 3): Unknown");
-        let board_cell = BoardCell::from_cell_state(Point::new(1, 2), CellValue::FLAGGED, None);
+        let board_cell = BoardCell::from_cell_state(Point::new(1, 2), CellValue::INF_MINE, None);
         assert_eq!(
             api::Cell::from(board_cell),
             api::Cell {
@@ -1190,7 +1217,7 @@ mod tests {
         assert_eq!(CellValue::UNKNOWN.to_string(), "??");
         assert_eq!(CellValue::WALL.to_string(), "@@");
         assert_eq!(CellValue::MINE.to_string(), "**");
-        assert_eq!(CellValue::FLAGGED.to_string(), "!*");
+        assert_eq!(CellValue::INF_MINE.to_string(), "!*");
         assert_eq!(CellValue::CLEARED.to_string(), "!#");
         assert_eq!(CellValue::for_mine_count(3).to_string(), "3#");
         assert!(format!("{}", Cell::UNKNOWN).contains("Cell[??]"));
@@ -1254,28 +1281,29 @@ mod tests {
 
         let inferred_mine = BoardCell::from_cell_state(
             Point::default(),
-            CellValue::FLAGGED,
-            Some(SolveLevel::Subset),
+            CellValue::INF_MINE,
+            Some(DifficultyLevel::Pair),
         );
         assert_eq!(inferred_mine.value, UserCellValue::Unknown);
         assert_eq!(
             inferred_mine.inferred,
-            InferredValue::Mine(SolveLevel::Subset)
+            InferredValue::Mine(DifficultyLevel::Pair)
         );
-        assert_eq!(CellValue::from(inferred_mine), CellValue::FLAGGED);
+        assert_eq!(CellValue::from(inferred_mine), CellValue::INF_MINE);
 
         let inferred_safe = BoardCell::from_cell_state(
             Point::default(),
             CellValue::CLEARED,
-            Some(SolveLevel::Complete),
+            Some(DifficultyLevel::Complex),
         );
         assert_eq!(inferred_safe.value, UserCellValue::Unknown);
         assert_eq!(
             inferred_safe.inferred,
-            InferredValue::Safe(SolveLevel::Complete)
+            InferredValue::Safe(DifficultyLevel::Complex)
         );
         assert_eq!(CellValue::from(inferred_safe), CellValue::CLEARED);
-        assert_eq!(std::mem::size_of::<Option<SolveLevel>>(), 1);
+        assert_eq!(std::mem::size_of::<Option<DifficultyLevel>>(), 1);
+        assert_eq!(DifficultyLevel::Complex.index(), DifficultyLevel::COUNT - 1);
     }
 
     #[test]
@@ -1375,13 +1403,13 @@ mod tests {
         assert_eq!(mine.cell_type(), CellType::Mine);
         assert_eq!(mine.safe_mine_count(), None);
 
-        let inf_mine = CellValue::FLAGGED;
+        let inf_mine = CellValue::INF_MINE;
         assert!(!inf_mine.is_opened());
         assert!(!inf_mine.is_safe());
         assert!(inf_mine.is_mine());
         assert!(inf_mine.is_inferred());
         assert!(!inf_mine.is_unknown());
-        assert_eq!(inf_mine.cell_type(), CellType::Flag);
+        assert_eq!(inf_mine.cell_type(), CellType::InfMine);
         assert_eq!(inf_mine.safe_mine_count(), None);
     }
 
@@ -1394,21 +1422,23 @@ mod tests {
             let mut cell = Cell::UNKNOWN;
             cell.value = CellValue::for_mine_count(count);
             assert_eq!(cell.solve_level, None);
-            assert!(!cell.is_solved_at(SolveLevel::Basic));
+            assert!(!cell.is_solved_at(DifficultyLevel::Basic));
 
-            cell.advance_solve_level(SolveLevel::Basic);
-            assert_eq!(cell.solve_level, Some(SolveLevel::Basic));
-            assert!(cell.is_solved_at(SolveLevel::Basic));
-            assert!(!cell.is_solved_at(SolveLevel::Subset));
+            cell.advance_solve_level(DifficultyLevel::Basic);
+            assert_eq!(cell.solve_level, Some(DifficultyLevel::Basic));
+            assert!(cell.is_solved_at(DifficultyLevel::Basic));
+            assert!(!cell.is_solved_at(DifficultyLevel::Pair));
 
-            cell.advance_solve_level(SolveLevel::Complete);
-            assert_eq!(cell.solve_level, Some(SolveLevel::Complete));
-            assert!(cell.is_solved_at(SolveLevel::Subset));
-            assert!(cell.is_solved_at(SolveLevel::Complete));
+            cell.advance_solve_level(DifficultyLevel::Complex);
+            assert_eq!(cell.solve_level, Some(DifficultyLevel::Complex));
+            assert!(cell.is_solved_at(DifficultyLevel::Pair));
+            assert!(cell.is_solved_at(DifficultyLevel::TripleLinear));
+            assert!(cell.is_solved_at(DifficultyLevel::TripleCoupled));
+            assert!(cell.is_solved_at(DifficultyLevel::Complex));
 
-            // Monotonic: advancing to a lower level must keep `Complete`.
-            cell.advance_solve_level(SolveLevel::Basic);
-            assert_eq!(cell.solve_level, Some(SolveLevel::Complete));
+            // Monotonic: advancing to a lower level must keep `Complex`.
+            cell.advance_solve_level(DifficultyLevel::Basic);
+            assert_eq!(cell.solve_level, Some(DifficultyLevel::Complex));
 
             cell.reset_solve_level();
             assert_eq!(cell.solve_level, None);
@@ -1524,7 +1554,7 @@ mod tests {
         assert_eq!(val.infer_neighbors(ambiguous), None);
         assert!(!val.is_invalid(ambiguous));
 
-        // 1 adjacent mine, 1 unknown -> 1 remaining == unknown.len() -> infer FLAGGED
+        // 1 adjacent mine, 1 unknown -> 1 remaining == unknown.len() -> infer INF_MINE
         let force_mine = NeighborSets {
             unknown: !!N,
             opened: DirectionSet::EMPTY,
@@ -1532,7 +1562,7 @@ mod tests {
             inferred: DirectionSet::EMPTY,
         };
         assert_eq!(val.remaining_mines(force_mine), 1);
-        assert_eq!(val.infer_neighbors(force_mine), Some(CellValue::FLAGGED));
+        assert_eq!(val.infer_neighbors(force_mine), Some(CellValue::INF_MINE));
         assert!(!val.is_invalid(force_mine));
 
         // 2 adjacent mines, 1 unknown -> 0 remaining -> infer CLEARED

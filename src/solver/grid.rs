@@ -421,7 +421,7 @@ impl Display for DirectionSet {
 
 /// An 8×8 bitboard window (`(0..8, 0..8)` row-major in `u64`, with `(3, 3)` as center), used as
 /// scratch space to align [`DirectionSet`] neighborhoods and perform set operations in
-/// [`SolveLevel::Subset`](super::SolveLevel::Subset).
+/// [`DifficultyLevel::Pair`](super::DifficultyLevel::Pair) and 3-clue attribution.
 #[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) struct BitBoard(u64);
 
@@ -430,6 +430,13 @@ impl BitBoard {
     pub const EMPTY: BitBoard = BitBoard(0);
     /// Single cell at the center coordinate `(3, 3)` (`BitBoardIdx(27)`).
     pub const CENTER: BitBoard = BitBoard(1 << 27);
+
+    /// Single-cell `BitBoard` with only `idx` (`0..64`) set.
+    #[inline]
+    pub const fn from_bit(idx: BitBoardIdx) -> Self {
+        debug_assert!(idx.0 < 64);
+        BitBoard(1u64 << idx.0)
+    }
 
     /// Expands an 8-bit `DirectionSet` (`NW..SE`) into the 3×3 neighborhood anchored with its
     /// top-left `(NW)` bit at `(0, 0)` (only bits `0..=18` can be set, so the LUT fits in `u32`).
@@ -471,17 +478,7 @@ impl BitBoard {
     /// relative to [`BitBoard::CENTER`] `(3, 3)`.
     #[inline]
     pub fn neighbor_from_center(directions: DirectionSet, direction_index: u8) -> Self {
-        const POSITION_FOR_DIRECTION: [BitBoardIdx; 8] = [
-            BitBoardIdx(18),
-            BitBoardIdx(19),
-            BitBoardIdx(20),
-            BitBoardIdx(26),
-            BitBoardIdx(28),
-            BitBoardIdx(34),
-            BitBoardIdx(35),
-            BitBoardIdx(36),
-        ];
-        Self::centered_at(directions, POSITION_FOR_DIRECTION[direction_index as usize])
+        Self::centered_at(directions, BitBoardIdx::center_neighbor(direction_index))
     }
 
     /// Returns the number of set cells in the 8×8 window.
@@ -574,6 +571,43 @@ impl Display for BitBoard {
 /// Bit index (`0..64`, `y * 8 + x`) within a [`Grid`].
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct BitBoardIdx(u8);
+
+impl BitBoardIdx {
+    /// Returns the `BitBoardIdx` adjacent to [`BitBoard::CENTER`] `(3, 3)` in compass
+    /// direction `direction_index` (`0..8`, `NW..SE`).
+    #[inline]
+    pub const fn center_neighbor(direction_index: u8) -> Self {
+        const POSITION_FOR_DIRECTION: [BitBoardIdx; 8] = [
+            BitBoardIdx(18),
+            BitBoardIdx(19),
+            BitBoardIdx(20),
+            BitBoardIdx(26),
+            BitBoardIdx(28),
+            BitBoardIdx(34),
+            BitBoardIdx(35),
+            BitBoardIdx(36),
+        ];
+        POSITION_FOR_DIRECTION[direction_index as usize]
+    }
+
+    /// Returns the `BitBoardIdx` obtained by stepping one cell in compass direction
+    /// `dir_idx` (`0..8`, `NW..SE`) inside the 8×8 `BitBoard`.
+    #[inline]
+    pub const fn step_dir(self, dir_idx: u8) -> Self {
+        const DELTAS: [i8; 8] = [-9, -8, -7, -1, 1, 7, 8, 9];
+        debug_assert!((self.0 as i8 + DELTAS[dir_idx as usize]) >= 0);
+        debug_assert!((self.0 as i8 + DELTAS[dir_idx as usize]) < 64);
+        BitBoardIdx((self.0 as i8 + DELTAS[dir_idx as usize]) as u8)
+    }
+
+    /// Given the index of sibling `B` when `A` is at `BitBoard::CENTER` `(3, 3)`, returns the
+    /// symmetric index of `A` when `B` is placed at `BitBoard::CENTER` (`1..=5 × 1..=5`).
+    #[inline]
+    pub const fn inverse_around_center(self) -> Self {
+        debug_assert!(self.0 >= 9 && self.0 <= 45);
+        BitBoardIdx(54 - self.0)
+    }
+}
 
 impl From<BitBoardIdx> for Point {
     fn from(value: BitBoardIdx) -> Self {

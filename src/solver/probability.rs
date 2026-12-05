@@ -206,14 +206,14 @@ impl PartitionStatsByMineCount {
                     if is_cleared {
                         CellValue::CLEARED
                     } else {
-                        CellValue::FLAGGED
+                        CellValue::INF_MINE
                     },
                 ));
             }
         }
     }
 
-    /// Appends globally forced `(CellIdx, CLEARED | FLAGGED)` deductions restricted to the
+    /// Appends globally forced `(CellIdx, CLEARED | INF_MINE)` deductions restricted to the
     /// mine-count buckets where `support[bucket_idx]` is `true`.
     fn visit_forced_with_support(
         &self,
@@ -620,7 +620,7 @@ pub(super) fn populate_exact_probabilities<'a>(
             if rem_ext == 0 {
                 Some(CellValue::CLEARED)
             } else if rem_ext as usize == exterior_unknowns {
-                Some(CellValue::FLAGGED)
+                Some(CellValue::INF_MINE)
             } else {
                 None
             }
@@ -688,7 +688,7 @@ pub(super) fn populate_exact_probabilities<'a>(
         }
         match (any_ext_mine, any_ext_safe) {
             (false, true) => Some(CellValue::CLEARED),
-            (true, false) => Some(CellValue::FLAGGED),
+            (true, false) => Some(CellValue::INF_MINE),
             _ => None,
         }
     } else {
@@ -706,7 +706,7 @@ pub(super) fn populate_exact_probabilities<'a>(
             }
         }
         if !max_total_log2.is_finite() {
-            if forced_exterior_value == Some(CellValue::FLAGGED) {
+            if forced_exterior_value == Some(CellValue::INF_MINE) {
                 CellProbability::Exact(1.0)
             } else {
                 CellProbability::Exact(0.0)

@@ -2,9 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{
-    Board, Cell, CellValue, InferredValue, MineField, Point, SolveLevel, SolveOptions,
-};
+use minesweeper_solver::{Board, Cell, CellValue, InferredValue, MineField, Point, SolveOptions};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::hint::black_box;
 use test::Bencher;
@@ -235,7 +233,7 @@ fn play_board(
 
         scratch.inferred.clear();
         scratch.inferred.extend(field.inferred_safe_cells());
-        if scratch.inferred.is_empty() && field.solve_until_safe(SolveLevel::Complete) {
+        if scratch.inferred.is_empty() && field.solve_until_safe() {
             scratch.inferred.extend(field.inferred_safe_cells());
         }
 
