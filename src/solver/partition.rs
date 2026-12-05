@@ -1,6 +1,6 @@
 use std::{
     fmt::{self, Display, Formatter},
-    ops::{Add, AddAssign, ControlFlow, Index, Mul, Range},
+    ops::{Add, AddAssign, ControlFlow, Index, IndexMut, Mul, Range},
     time::Instant,
 };
 
@@ -1149,6 +1149,22 @@ impl PartitionId {
     }
 }
 
+impl Index<CellIdx> for [PartitionId] {
+    type Output = PartitionId;
+
+    #[inline]
+    fn index(&self, index: CellIdx) -> &Self::Output {
+        &self[index.val() as usize]
+    }
+}
+
+impl IndexMut<CellIdx> for [PartitionId] {
+    #[inline]
+    fn index_mut(&mut self, index: CellIdx) -> &mut Self::Output {
+        &mut self[index.val() as usize]
+    }
+}
+
 /// Dense slot table of active [`Partition`]s keyed by [`PartitionId`], avoiding hashing and
 /// bucket allocations in partition creation, desolving, and solving.
 #[derive(Debug, Default, Clone)]
@@ -1336,8 +1352,18 @@ mod tests {
             assert!(pid.0 <= orig_partition_count as u16);
         }
 
+        // Sparse slots exceeding the gap-ratio threshold also trigger compaction cleanly.
+        field.partitions.insert(
+            PartitionId(600),
+            super::Partition::new([crate::solver::CellIdx::from(0)], []),
+        );
+        assert!(field.partitions.remove(&PartitionId(600)).is_some());
+        assert!(field.partitions.slots_len() > 512);
+        field.apply_updates();
+        assert!(field.partitions.slots_len() <= orig_partition_count + 1);
+
         // Solving further when next_partition_id > COMPACT_THRESHOLD automatically triggers
-        // compaction
+        // compaction.
         field.next_partition_id = PartitionId(PartitionId::COMPACT_THRESHOLD.0 + 911);
         field
             .set_cell(crate::Cell {

@@ -216,7 +216,7 @@ pub struct MineField {
 #[derive(Debug, Clone)]
 struct ProbabilityCache {
     summary: PartitionSolveSummary,
-    fallback_density_bits: Option<u64>,
+    fallback_density: Option<f64>,
     exterior_probability: CellProbability,
     frontier: Vec<FrontierCell>,
 }
@@ -1205,8 +1205,7 @@ impl MineField {
             );
         }
 
-        if let Some(summary) = self.cached_probabilities_summary(Some(normalized_density.to_bits()))
-        {
+        if let Some(summary) = self.cached_probabilities_summary(Some(normalized_density)) {
             self.metrics.inc(Counter::ProbabilityCacheHits);
             return budget.into_outcome(
                 normalized_options,
@@ -1254,7 +1253,7 @@ impl MineField {
     #[inline]
     fn cached_probabilities_summary(
         &self,
-        density_bits: Option<u64>,
+        fallback_density: Option<f64>,
     ) -> Option<PartitionSolveSummary> {
         self.partition_dirty_queue
             .is_empty()
@@ -1262,10 +1261,10 @@ impl MineField {
             .and(self.probabilities.as_ref())
             .filter(|cache| {
                 cache.summary.interrupted == 0
-                    && density_bits.is_none_or(|bits| {
+                    && fallback_density.is_none_or(|density| {
                         cache
-                            .fallback_density_bits
-                            .is_none_or(|cached_bits| cached_bits == bits)
+                            .fallback_density
+                            .is_none_or(|cached| cached == density)
                     })
             })
             .map(|cache| cache.summary)
@@ -1361,8 +1360,8 @@ impl MineField {
                     exited_early: true,
                 };
             }
-            if self.subset_complete && self.basic_queue.is_empty() && self.subset_queue.is_empty()
-            {
+            if self.subset_complete {
+                debug_assert!(self.basic_queue.is_empty() && self.subset_queue.is_empty());
                 return PrefixOutcome {
                     found_safe,
                     made_progress,
@@ -1716,7 +1715,7 @@ impl MineField {
         let mut made_progress = false;
         let normalized_fallback = normalize_fallback_density(fallback_density);
 
-        let (estimated_density, fallback_density_bits) = if let Some(total_mines) = self.mine_count
+        let (estimated_density, cached_fallback_density) = if let Some(total_mines) = self.mine_count
         {
             let border_pad = self.width_with_border as usize + 1;
             let total_unknowns = self.unknown_count as usize;
@@ -1799,7 +1798,7 @@ impl MineField {
                         let frontier = self.build_cached_frontier(exact.exterior_probability);
                         self.probabilities = Some(ProbabilityCache {
                             summary,
-                            fallback_density_bits: None,
+                            fallback_density: None,
                             exterior_probability: exact.exterior_probability,
                             frontier,
                         });
@@ -1821,13 +1820,13 @@ impl MineField {
                     .clamp(0.0, 1.0);
                 (normalize_fallback_density(est), None)
             } else {
-                (normalized_fallback, Some(normalized_fallback.to_bits()))
+                (normalized_fallback, Some(normalized_fallback))
             }
         } else {
             if !calculate_probabilities {
                 return (false, false);
             }
-            (normalized_fallback, Some(normalized_fallback.to_bits()))
+            (normalized_fallback, Some(normalized_fallback))
         };
 
         let Some(summary) = cache_summary else {
@@ -1840,7 +1839,7 @@ impl MineField {
         let frontier = self.build_cached_frontier(exterior_probability);
         self.probabilities = Some(ProbabilityCache {
             summary,
-            fallback_density_bits,
+            fallback_density: cached_fallback_density,
             exterior_probability,
             frontier,
         });
@@ -2177,7 +2176,7 @@ impl MineField {
 
     #[inline]
     fn partition_id(&self, idx: CellIdx) -> PartitionId {
-        self.partition_ids[idx.val() as usize]
+        self.partition_ids[idx]
     }
 
     /// Updates `partition_ids[idx]` and keeps [`FlagMask::IN_PARTITION`] in sync.
@@ -2204,11 +2203,15 @@ impl MineField {
                 self.partition_dirty_queue.push(&mut self.cells, idx);
             }
         }
+        if self.partitions.is_empty() {
+            self.partitions.clear();
+            self.next_partition_id = PartitionId::ONE;
+        }
     }
 
     #[inline]
     fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
-        self.partition_ids[idx.val() as usize] = pid;
+        self.partition_ids[idx] = pid;
         if pid != PartitionId::ZERO {
             self.cells[idx].flags.mark_mask(FlagMask::IN_PARTITION.mask());
         } else {
@@ -2269,8 +2272,10 @@ impl MineField {
         #[cfg(feature = "debug")]
         let debug = true;
 
-        if self.next_partition_id > PartitionId::COMPACT_THRESHOLD {
-            // in reality this should never happen, but just in case...
+        let slots_len = self.partitions.slots_len();
+        if self.next_partition_id > PartitionId::COMPACT_THRESHOLD
+            || slots_len > (self.partitions.len() * 2).max(512)
+        {
             self.compact_partition();
         }
 
@@ -4190,7 +4195,7 @@ mod tests {
         // Break both partitions in the same cycle by reverting both back to unknown
         field.update("_..._\n.....");
         assert!(field.desolve_queue.is_empty());
-        // next_partition_id should not experience runaway increments
+        // next_partition_id should not experience runaway increments (and resets to ONE when empty)
         assert!(field.next_partition_id <= pid_before.inc());
         assert_all_invariants(&field);
     }
