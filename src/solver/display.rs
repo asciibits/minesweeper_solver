@@ -1,17 +1,14 @@
 //! Terminal pretty-printing and [`Display`] formatting for [`MineField`].
 
 use crate::solver::{
-    CellIdx, PartitionId,
+    CellIdx,
     cell::{InferredValue, UserCellValue},
     coordinates,
 };
 
 use super::MineField;
 use colored::Colorize;
-use std::{
-    collections::HashMap,
-    fmt::{self, Display, Formatter},
-};
+use std::fmt::{self, Display, Formatter};
 
 pub(super) struct ColoredMineField<'a> {
     field: &'a MineField,
@@ -30,12 +27,7 @@ impl<'a> ColoredMineField<'a> {
     }
 
     /// Writes a single board row (prefixed by its starting linear cell index) and its cell values.
-    fn print_row(
-        &self,
-        row: u32,
-        f: &mut Formatter<'_>,
-        partition_ids: &HashMap<PartitionId, usize>,
-    ) -> fmt::Result {
+    fn print_row(&self, row: u32, f: &mut Formatter<'_>) -> fmt::Result {
         if self.field.width() == 0 {
             return Ok(());
         }
@@ -71,19 +63,6 @@ impl<'a> ColoredMineField<'a> {
                     8 => "8".bright_black().bold(),
                     _ => " ".clear().bold(),
                 },
-            };
-
-            let printable = if inferred.is_none()
-                && let Some(&i) = partition_ids.get(&self.field.partition_ids[idx])
-            {
-                match i % 3 {
-                    0 => printable.bold().on_bright_yellow(),
-                    1 => printable.bold().on_magenta(),
-                    2 => printable.bold().on_white(),
-                    _ => unreachable!(),
-                }
-            } else {
-                printable
             };
 
             write!(f, "{printable}")?;
@@ -230,14 +209,6 @@ impl<'a> ColoredMineField<'a> {
 
 impl Display for ColoredMineField<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let partition_ids: HashMap<PartitionId, usize> = self
-            .field
-            .partitions
-            .keys()
-            .enumerate()
-            .map(|(i, pid)| (pid, i))
-            .collect();
-
         if self.field.height_with_border == 2 {
             return Ok(());
         }
@@ -245,10 +216,10 @@ impl Display for ColoredMineField<'_> {
         // get the current partitions
         self.print_pre_header(f)?;
         self.print_header(f)?;
-        self.print_row(1, f, &partition_ids)?;
+        self.print_row(1, f)?;
         for row in 2..self.field.height_with_border - 1 {
             self.print_separator(row, f)?;
-            self.print_row(row, f, &partition_ids)?;
+            self.print_row(row, f)?;
         }
         self.print_footer(f)?;
 

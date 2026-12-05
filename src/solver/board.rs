@@ -109,6 +109,25 @@ impl PartialEq for Board {
 impl Eq for Board {}
 
 impl Board {
+    /// Creates an empty [`Board`] of dimensions `width` × `height` with zero mines and no walls
+    /// (every cell initialized to `Opened(0)`), suitable as reusable scratch before calling
+    /// `reset_random*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `width` ×
+    /// `height` fails board dimension validation.
+    pub fn empty(width: u32, height: u32) -> Result<Self, SolverError> {
+        MineField::validate_config(width, height, None)?;
+        Ok(Self {
+            width,
+            height,
+            mine_count: 0,
+            wall_count: 0,
+            cells: vec![MineOrCount::ZERO; width as usize * height as usize],
+        })
+    }
+
     /// Creates a [`Board`] of dimensions `width` × `height` with mines placed at `mines`
     /// (duplicates are counted once).
     ///
@@ -932,7 +951,19 @@ mod tests {
             "Display output should round-trip via Board::from_spec"
         );
 
-        let mut reusable = b1.clone();
+        let empty_board = Board::empty(3, 2).unwrap();
+        assert_eq!(empty_board.width(), 3);
+        assert_eq!(empty_board.height(), 2);
+        assert_eq!(empty_board.mine_count(), 0);
+        assert_eq!(empty_board.wall_count(), 0);
+        assert_eq!(empty_board.mines().count(), 0);
+        assert_eq!(
+            empty_board.cell_value(Point::new(2, 1)),
+            UserCellValue::Opened(0)
+        );
+        assert_eq!(Board::empty(0, 5), Err(SolverError::AreaTooSmall));
+
+        let mut reusable = Board::empty(6, 5).unwrap();
         reusable.reset_random_with_seed(12, 42).unwrap();
         assert_eq!(reusable, Board::random_with_seed(6, 5, 12, 42).unwrap());
         reusable
@@ -940,7 +971,7 @@ mod tests {
             .unwrap();
         assert_eq!(reusable, b1);
 
-        let mut reusable_4x4 = Board::random_with_seed(4, 4, 3, 1).unwrap();
+        let mut reusable_4x4 = Board::empty(4, 4).unwrap();
         reusable_4x4
             .reset_random_with_safe_cell_seed(15, Point::new(0, 0), 7)
             .unwrap();

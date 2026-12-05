@@ -78,6 +78,18 @@ impl From<Board> for Game {
 }
 
 impl Game {
+    /// Creates an empty [`Game`] of dimensions `width` × `height` with zero mines and all
+    /// [`MineField`] cells initialized to [`crate::CellValue::Unknown`], suitable as reusable
+    /// scratch before calling `reset_random*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `width` ×
+    /// `height` fails board dimension validation.
+    pub fn empty(width: u32, height: u32) -> Result<Self, SolverError> {
+        Board::empty(width, height).map(Self::from_board)
+    }
+
     /// Creates a [`Game`] wrapping an existing ground-truth [`Board`] with playable cells
     /// initialized to [`crate::CellValue::Unknown`] and any walls pre-populated as
     /// [`crate::CellValue::Wall`].
@@ -505,6 +517,35 @@ impl Game {
                 UserCell {
                     point,
                     value: board.cell_at_mut(idx).into(),
+                }
+            }))
+            .unwrap();
+        self
+    }
+
+    /// Reverts `points` on the underlying [`MineField`] back to [`UserCellValue::Unknown`],
+    /// triggering any necessary desolving of dependent solver inferences.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any point in `points` lies outside `width` × `height`.
+    #[track_caller]
+    pub fn hide_points(&mut self, points: impl IntoIterator<Item = Point>) -> &mut Self {
+        let width = self.board.width();
+        let height = self.board.height();
+        self.field
+            .set_cells(points.into_iter().map(|point| {
+                assert!(
+                    point.x < width && point.y < height,
+                    "point ({}, {}) is out of bounds for {}x{}",
+                    point.x,
+                    point.y,
+                    width,
+                    height
+                );
+                UserCell {
+                    point,
+                    value: UserCellValue::Unknown,
                 }
             }))
             .unwrap();
@@ -1112,17 +1153,17 @@ mod tests {
     #[test]
     fn test_deterministic_incremental_matches_fresh_rebuild() {
         let mut validation_metrics = AggregatedMetrics::default();
+        let (width, height) = (12, 10);
+        let mut builder = Game::empty(width, height).unwrap();
         for seed in 0..10u64 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let width = 12;
-            let height = 10;
             let start_pt = Point {
                 x: rng.random_range(0..width),
                 y: rng.random_range(0..height),
             };
-            let mut builder =
-                Game::random_with_zero_region(width, height, 22, start_pt, || rng.next_u64())
-                    .unwrap();
+            builder
+                .reset_random_with_zero_region(22, start_pt, || rng.next_u64())
+                .unwrap();
             builder.expand_points([start_pt]);
             builder.field.solve(SolveLevel::Basic);
             validate_incremental_field(&builder.field, &mut validation_metrics);
@@ -1227,6 +1268,7 @@ mod tests {
     }
 
     fn test_single_random_incremental_play_through(
+        game: &mut Game,
         config: PlaythroughConfig,
         metrics: &mut AggregatedMetrics,
         _validation_metrics: &mut AggregatedMetrics,
@@ -1246,80 +1288,78 @@ mod tests {
                 y: rng.random_range(0..height),
             },
         };
-        let mut builder = match start_mode {
+        match start_mode {
             StartMode::RandomZeroRegion => {
-                Game::random_with_zero_region(width, height, mine_count, start_pt, || {
-                    rng.next_u64()
-                })
-                .unwrap()
+                game.reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+                    .unwrap();
             }
             StartMode::SafeCorner | StartMode::RandomSafeCell => {
-                Game::random_with_safe_cell(width, height, mine_count, start_pt, || rng.next_u64())
-                    .unwrap()
+                game.reset_random_with_safe_cell(mine_count, start_pt, || rng.next_u64())
+                    .unwrap();
             }
-        };
-        builder.expand_points([start_pt]);
+        }
+        game.expand_points([start_pt]);
 
         let mut lost = false;
         let mut loop_count = 0;
         loop {
-            if builder.field.is_won() {
+            if game.field.is_won() {
                 if !lost {
-                    builder.field.metrics.set_outcome(GameOutcome::Won);
+                    game.field.metrics.set_outcome(GameOutcome::Won);
                 }
                 break;
             }
             #[cfg(feature = "debug-playthrough")]
             {
                 // DetailMineField::eprintln(&builder.field);
-                ColoredMineField::eprintln(&builder.field);
+                ColoredMineField::eprintln(&game.field);
             }
-            let mut inferred: Vec<_> = builder.field.inferred_safe_cells().collect();
+            let mut inferred: Vec<_> = game.field.inferred_safe_cells().collect();
             if inferred.is_empty() {
-                if builder.field.solve_until_safe(SolveLevel::Complete) {
-                    inferred = builder.field.inferred_safe_cells().collect();
+                if game.field.solve_until_safe(SolveLevel::Complete) {
+                    inferred = game.field.inferred_safe_cells().collect();
                 } else {
-                    builder.field.calculate_probabilities();
-                    inferred = builder.field.inferred_safe_cells().collect();
+                    game.field.calculate_probabilities();
+                    inferred = game.field.inferred_safe_cells().collect();
                 }
                 #[cfg(feature = "debug-playthrough")]
                 if !inferred.is_empty() {
                     // DetailMineField::eprintln(&builder.field);
-                    ColoredMineField::eprintln(&builder.field);
+                    ColoredMineField::eprintln(&game.field);
                 }
             }
             if inferred.is_empty() {
-                if let Some(mut pt) = best_guess(&builder.field) {
-                    builder.field.metrics.inc(Counter::HintsNeeded);
-                    if builder.cell_value(pt) == UserCellValue::Mine {
+                if let Some(mut pt) = best_guess(&game.field) {
+                    game.field.metrics.inc(Counter::HintsNeeded);
+                    if game.cell_value(pt) == UserCellValue::Mine {
                         lost = true;
-                        builder.field.metrics.set_outcome(GameOutcome::Lost);
+                        game.field.metrics.set_outcome(GameOutcome::Lost);
                         if !continue_after_loss {
                             break;
                         }
-                        let Some(hint_pt) = safe_hint(&builder) else {
+                        let Some(hint_pt) = safe_hint(game) else {
                             break;
                         };
                         pt = hint_pt;
                     }
-                    let idx = builder.field.cell_idx(pt);
-                    assert_eq!(builder.field.cells[idx].value, CellValue::UNKNOWN);
-                    builder.expand_points([pt]);
-                    assert_ne!(builder.field.cells[idx].value, CellValue::UNKNOWN);
+                    let idx = game.field.cell_idx(pt);
+                    assert_eq!(game.field.cells[idx].value, CellValue::UNKNOWN);
+                    game.expand_points([pt]);
+                    assert_ne!(game.field.cells[idx].value, CellValue::UNKNOWN);
                 } else {
                     if !lost {
-                        builder.field.metrics.set_outcome(GameOutcome::Won);
+                        game.field.metrics.set_outcome(GameOutcome::Won);
                     }
                     break;
                 }
             } else {
                 for &p in inferred.iter() {
                     assert_eq!(
-                        builder.field.cells[builder.field.cell_idx(p)].value,
+                        game.field.cells[game.field.cell_idx(p)].value,
                         CellValue::CLEARED
                     );
                 }
-                builder.expand_points(inferred);
+                game.expand_points(inferred);
             }
 
             // compare against a fresh (non incremental) MineField
@@ -1330,7 +1370,7 @@ mod tests {
                 panic!("Loop count exceeded limit: {loop_count}");
             }
         }
-        metrics.apply_metrics(&builder.field.metrics);
+        metrics.apply_metrics(&game.field.metrics);
     }
 
     #[test]
@@ -1349,8 +1389,10 @@ mod tests {
                 start_mode: mode,
                 continue_after_loss: false,
             };
+            let mut game = Game::empty(config.width, config.height).unwrap();
             for seed in 0..10u64 {
                 test_single_random_incremental_play_through(
+                    &mut game,
                     config,
                     &mut metrics,
                     &mut validation,
@@ -1376,14 +1418,18 @@ mod tests {
             continue_after_loss: true,
             ..stop_cfg
         };
+        let mut stop_game = Game::empty(stop_cfg.width, stop_cfg.height).unwrap();
+        let mut cont_game = Game::empty(cont_cfg.width, cont_cfg.height).unwrap();
         for seed in 0..25u64 {
             test_single_random_incremental_play_through(
+                &mut stop_game,
                 stop_cfg,
                 &mut stop_on_loss,
                 &mut validation,
                 &mut StdRng::seed_from_u64(seed),
             );
             test_single_random_incremental_play_through(
+                &mut cont_game,
                 cont_cfg,
                 &mut keep_playing,
                 &mut validation,
@@ -1423,9 +1469,11 @@ mod tests {
 
         let mut warmup_metrics = AggregatedMetrics::default();
         let mut warmup_validation = AggregatedMetrics::default();
+        let mut game = Game::empty(config.width, config.height).unwrap();
         for _ in 0..warmup_count {
             let seed = rng.next_u64();
             test_single_random_incremental_play_through(
+                &mut game,
                 config,
                 &mut warmup_metrics,
                 &mut warmup_validation,
@@ -1439,6 +1487,7 @@ mod tests {
             let seed = rng.next_u64(); // use _seed for determinism
             // eprintln!("Using random seed: {seed}");
             test_single_random_incremental_play_through(
+                &mut game,
                 config,
                 &mut metrics,
                 &mut validation_metrics,
@@ -1453,6 +1502,7 @@ mod tests {
     }
 
     fn hunt_single_no_guess_board(
+        game: &mut Game,
         width: u32,
         height: u32,
         mine_count: u32,
@@ -1463,31 +1513,30 @@ mod tests {
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        let mut builder =
-            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
-                .unwrap();
-        builder.expand_points([start_pt]);
+        game.reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+            .unwrap();
+        game.expand_points([start_pt]);
 
         let max_steps = (width * height) as usize;
         for _ in 0..max_steps {
-            if builder.field.is_won() {
-                builder.field.metrics.set_outcome(GameOutcome::Won);
-                metrics.apply_metrics(&builder.field.metrics);
+            if game.field.is_won() {
+                game.field.metrics.set_outcome(GameOutcome::Won);
+                metrics.apply_metrics(&game.field.metrics);
                 return true;
             }
 
-            let mut inferred: Vec<_> = builder.field.inferred_safe_cells().collect();
-            if inferred.is_empty() && builder.field.solve_until_safe(SolveLevel::Complete) {
-                inferred = builder.field.inferred_safe_cells().collect();
+            let mut inferred: Vec<_> = game.field.inferred_safe_cells().collect();
+            if inferred.is_empty() && game.field.solve_until_safe(SolveLevel::Complete) {
+                inferred = game.field.inferred_safe_cells().collect();
             }
             if inferred.is_empty() {
-                builder.field.metrics.inc(Counter::HintsNeeded);
-                builder.field.metrics.set_outcome(GameOutcome::Lost);
-                metrics.apply_metrics(&builder.field.metrics);
+                game.field.metrics.inc(Counter::HintsNeeded);
+                game.field.metrics.set_outcome(GameOutcome::Lost);
+                metrics.apply_metrics(&game.field.metrics);
                 return false;
             }
 
-            builder.expand_points(inferred);
+            game.expand_points(inferred);
         }
 
         unreachable!("no-guess playthrough exceeded board area")
@@ -1499,10 +1548,12 @@ mod tests {
         let rng = &mut rng();
         let (width, height, mine_count) = (30, 16, 99);
 
+        let mut game = Game::empty(width, height).unwrap();
         let mut warmup_metrics = AggregatedMetrics::default();
         for _ in 0..200 {
             let seed = rng.next_u64();
             hunt_single_no_guess_board(
+                &mut game,
                 width,
                 height,
                 mine_count,
@@ -1518,6 +1569,7 @@ mod tests {
         while found < target_no_guess {
             let seed = rng.next_u64();
             if hunt_single_no_guess_board(
+                &mut game,
                 width,
                 height,
                 mine_count,
@@ -1690,5 +1742,77 @@ mod tests {
         );
         assert!(std::panic::catch_unwind(|| Game::from_spec("*.\n..\n===\n..\n...\n")).is_err());
         assert!(std::panic::catch_unwind(|| Game::from_spec("*.\n..\n===\n..\n..\n..")).is_err());
+
+        // `Game::empty` and `Game::hide_points`:
+        let mut empty_game = Game::empty(4, 3).unwrap();
+        assert_eq!(empty_game.board().mine_count(), 0);
+        assert_eq!(empty_game.mine_field().mine_count(), Some(0));
+        assert_eq!(empty_game.mine_field().opened_count(), 0);
+        assert_eq!(
+            empty_game.mine_field().cell(Point::new(0, 0)).value,
+            UserCellValue::Unknown
+        );
+        assert_eq!(Game::empty(0, 4).unwrap_err(), SolverError::AreaTooSmall);
+
+        empty_game
+            .reset_random_with_zero_region_seed(2, Point::new(0, 0), 5)
+            .unwrap();
+        empty_game.expand_points([Point::new(0, 0)]);
+        assert!(empty_game.mine_field().opened_count() > 0);
+        empty_game.hide_points([Point::new(0, 0)]);
+        assert_eq!(
+            empty_game.mine_field().cell(Point::new(0, 0)).value,
+            UserCellValue::Unknown
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                empty_game.hide_points([Point::new(4, 0)]);
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn hunt_games_missing_logic_solve() -> Result<(), SolverError> {
+        let pt = Point::default();
+        let mut game = Game::empty(30, 16)?;
+        let mut inferred = Vec::with_capacity(48);
+
+        'game: loop {
+            let seed = rng().next_u64();
+            game.reset_random_with_zero_region_seed(99, pt, seed)?;
+            game.expand_points([pt]);
+            loop {
+                game.field.solve(SolveLevel::Subset);
+                if game.field.is_won() {
+                    // completed without finding candidate - keep searching
+                    continue 'game;
+                }
+                inferred.clear();
+                inferred.extend(game.field.inferred_safe_cells());
+                if inferred.is_empty() {
+                    // at a point where Subset solving is insufficient. Check complete
+                    game.field.solve(SolveLevel::Complete);
+                    inferred.extend(game.field.inferred_safe_cells());
+                    if inferred.is_empty() {
+                        // not a no-guess board, abandon
+                        continue 'game;
+                    }
+                    // got a viable cadidate. Print and exit
+                    eprintln!("Seed: {seed}");
+                    eprintln!("The game with the hard solve shown:");
+                    ColoredMineField::eprintln(&game.field);
+                    // now desolve the newly inferred and print
+                    game.hide_points(inferred.drain(..));
+                    eprintln!("The game without the hard solve shown:");
+                    ColoredMineField::eprintln(&game.field);
+                    break 'game;
+                } else {
+                    game.expand_points(inferred.drain(..));
+                }
+            }
+        }
+        Ok(())
     }
 }

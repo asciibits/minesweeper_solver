@@ -9,6 +9,7 @@ use test::Bencher;
 
 fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
+    let mut builder = Game::empty(width, height).unwrap();
     let mut seed = 0u64;
     while boards.len() < count {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -17,13 +18,13 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        let mut builder =
-            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
-                .unwrap();
+        builder
+            .reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+            .unwrap();
         builder.expand_points([start_pt]);
         builder.mine_field().solve(SolveLevel::Basic);
         if builder.safe_frontier_hint().is_some() {
-            boards.push(builder.into_mine_field());
+            boards.push(builder.mine_field().clone());
         }
     }
     boards
@@ -133,6 +134,7 @@ fn create_midgame_dense_boards(
     min_frontier_unknowns: usize,
 ) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
+    let mut game = Game::empty(width, height).unwrap();
     let mut seed = 0u64;
 
     while boards.len() < count {
@@ -142,31 +144,30 @@ fn create_midgame_dense_boards(
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        let mut builder =
-            Game::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
-                .unwrap();
-        builder.expand_points([start_pt]);
+        game.reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+            .unwrap();
+        game.expand_points([start_pt]);
 
         while boards.len() < count {
-            builder.mine_field().solve(SolveLevel::Basic);
-            let inferred: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
+            game.mine_field().solve(SolveLevel::Basic);
+            let inferred: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
             if !inferred.is_empty() {
-                builder.expand_points(inferred);
+                game.expand_points(inferred);
                 continue;
             }
 
-            if count_active_frontier_cells(builder.mine_field()).1 >= min_frontier_unknowns
-                && builder.safe_frontier_hint().is_some()
+            if count_active_frontier_cells(game.mine_field()).1 >= min_frontier_unknowns
+                && game.safe_frontier_hint().is_some()
             {
-                boards.push(builder.mine_field().clone());
+                boards.push(game.mine_field().clone());
             }
 
-            builder.mine_field().calculate_probabilities();
-            let partition_safe: Vec<Point> = builder.mine_field().inferred_safe_cells().collect();
+            game.mine_field().calculate_probabilities();
+            let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
             if !partition_safe.is_empty() {
-                builder.expand_points(partition_safe);
-            } else if let Some(pt) = builder.safe_frontier_hint() {
-                builder.expand_points([pt]);
+                game.expand_points(partition_safe);
+            } else if let Some(pt) = game.safe_frontier_hint() {
+                game.expand_points([pt]);
             } else {
                 break;
             }

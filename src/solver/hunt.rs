@@ -86,9 +86,7 @@ impl HuntCriteria {
         let levels = [SolveLevel::Basic, SolveLevel::Subset, SolveLevel::Complete];
         levels
             .into_iter()
-            .map(|level| {
-                self.min_inferences[level.index()].saturating_sub(stats.count(level))
-            })
+            .map(|level| self.min_inferences[level.index()].saturating_sub(stats.count(level)))
             .fold(0u32, u32::saturating_add)
     }
 }
@@ -159,7 +157,8 @@ impl HuntedBoard {
         self.attempts
     }
 
-    /// Per-[`SolveLevel`] inference statistics recorded while solving this board from [`Self::start`].
+    /// Per-[`SolveLevel`] inference statistics recorded while solving this board from
+    /// [`Self::start`].
     #[inline]
     pub const fn inference_stats(&self) -> &InferenceStats {
         &self.inference_stats
@@ -325,7 +324,7 @@ impl BoardHunter {
         criteria: HuntCriteria,
     ) -> Result<Self, SolverError> {
         MineField::validate_config(width, height, Some(mine_count))?;
-        let game = Game::random_with_seed(width, height, 0, 0)?;
+        let game = Game::empty(width, height)?;
         Ok(Self {
             width,
             height,
@@ -443,8 +442,8 @@ impl BoardHunter {
     /// # Errors
     ///
     /// Returns [`SolverError`] if `start` is out of bounds, `mine_count` does not fit outside
-    /// `start`'s 3×3 neighborhood, or `criteria` requires more inferences than playable cells outside
-    /// that neighborhood.
+    /// `start`'s 3×3 neighborhood, or `criteria` requires more inferences than playable cells
+    /// outside that neighborhood.
     pub fn hunt_with_options(
         &mut self,
         start: Point,
@@ -617,7 +616,8 @@ fn eval_candidate(
             };
         }
         if has_min_inferences
-            && criteria.remaining_deficit(field.inference_stats()) > field.remaining_inferable_count()
+            && criteria.remaining_deficit(field.inference_stats())
+                > field.remaining_inferable_count()
         {
             inferred.clear();
             return CandidateEval::Rejected;
