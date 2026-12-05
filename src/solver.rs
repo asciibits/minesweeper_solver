@@ -1644,7 +1644,7 @@ impl MineField {
     ) -> (bool, bool) {
         let was_cached = p.stats().is_some_and(|s| s.is_complete());
         let part_len = p.len();
-        let t = (!was_cached && !budget.check_exhausted()).then(|| self.metrics.start_timer());
+        let t = self.metrics.start_timer();
         let (outcome, steps_done) = p.solve_with_budget(
             &self.cells,
             &self.neighbor_offsets,
@@ -1655,10 +1655,10 @@ impl MineField {
             self.metrics.inc(Counter::PartitionCacheHits);
         } else if matches!(outcome, PartitionSolveOutcome::TooLarge) {
             self.metrics.inc(Counter::PartitionsSkippedTooLarge);
-        } else if let Some(timer) = t {
+        } else if matches!(outcome, PartitionSolveOutcome::Solved(_)) || steps_done > 0 {
             self.metrics.record_partition_solve(
                 part_len,
-                timer,
+                t,
                 steps_done,
                 matches!(outcome, PartitionSolveOutcome::Solved(_)),
             );
