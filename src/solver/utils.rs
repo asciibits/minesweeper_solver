@@ -2,18 +2,18 @@
 
 /// Returns the binomial coefficient $\binom{n}{k}$ ("`n` choose `k`") for up to $n, k = 8$.
 ///
-/// Returns `0` if if `k > n` within bounds.
+/// Returns `0` if `k > n` within bounds.
 ///
 /// # Panics
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub const fn choose(n: u8, k: u8) -> u8 {
+pub fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 
     /// Compile-time lookup table of binomial coefficients $\binom{n}{k}$ for $0 \le n, k \le 8$.
-    const PASCAL_TRIANGLE: [[u8; TRIANGLE_SIZE]; TRIANGLE_SIZE] = const {
+    static PASCAL_TRIANGLE: [[u8; TRIANGLE_SIZE]; TRIANGLE_SIZE] = const {
         let mut triangle = [[0u8; TRIANGLE_SIZE]; TRIANGLE_SIZE];
         let mut n = 0;
         while n < triangle.len() {

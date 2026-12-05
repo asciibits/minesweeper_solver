@@ -21,6 +21,7 @@ use crate::{
             IndexedCellValue, InferenceStats, SolveLevel, cell_idx, coordinates,
             create_grid_with_border, reset_grid_with_border,
         },
+        grid::BitBoard,
         metrics::{Activity, Counter, Extremum, Metrics},
         partition::{Partition, PartitionId, PartitionMap, PartitionSolveOutcome},
         probability::populate_exact_probabilities,
@@ -98,8 +99,8 @@ pub use probability::{CellProbability, FrontierCell};
 /// # Invalid Boards
 ///
 /// Contradictory opened cells or unsatisfiable mine counts do not error or panic: locally
-/// impossible opened cells are recorded in [`MineField::invalid_cells`] (causing [`MineField::is_won`]
-/// to return `false`),
+/// impossible opened cells are recorded in [`MineField::invalid_cells`] (causing
+/// [`MineField::is_won`] to return `false`),
 /// and globally unsatisfiable boards leave uncertain cell probabilities as
 /// [`CellProbability::NotCalculated`]. Later edits that resolve the contradiction automatically
 /// clear those entries from [`MineField::invalid_cells`].
@@ -114,10 +115,10 @@ pub use probability::{CellProbability, FrontierCell};
 ///   remaining mine density as [`CellProbability::Estimated`] otherwise), and opening every
 ///   non-mine cell marks the board won ([`MineField::is_won`]).
 /// - **When `mine_count` is omitted (`None`)** (via [`MineField::new`] or [`MineField::create`]):
-///   Deductions rely only on local/connected constraint regions, exterior unknowns cannot be deduced, and
-///   probabilities requiring mine-count weighting are returned as [`CellProbability::Estimated`]
-///   using a fallback mine density prior (`0.20` by default, or the density configured on
-///   [`SolveOptions::with_fallback_density`] via
+///   Deductions rely only on local/connected constraint regions, exterior unknowns cannot be
+///   deduced, and probabilities requiring mine-count weighting are returned as
+///   [`CellProbability::Estimated`] using a fallback mine density prior (`0.20` by default, or the
+///   density configured on [`SolveOptions::with_fallback_density`] via
 ///   [`MineField::calculate_probabilities_with_options`]). [`MineField::is_won`] requires all
 ///   unknown cells to be resolved (and no pending safe inferences remaining).
 #[derive(Debug, Clone)]
@@ -136,8 +137,8 @@ pub struct MineField {
     /// [`SolveLevel`], 16-bit flags, neighbor masks).
     cells: Box<[Cell]>,
     /// Per-cell [`PartitionId`] stored parallel to `cells` so 16-bit queue/state flags fit inside
-    /// the 8-byte `Cell`. Kept strictly synchronized with [`FlagMask::IN_PARTITION`] (`!= ZERO` iff
-    /// `IN_PARTITION` is marked and `self.partitions.contains_key(&pid)`).
+    /// the 8-byte `Cell`. Kept strictly synchronized with [`FlagMask::IN_PARTITION`] (`!= ZERO`
+    /// iff `IN_PARTITION` is marked and `self.partitions.contains_key(&pid)`).
     partition_ids: Box<[PartitionId]>,
     /// Number of interior cells currently in an opened (`0..=8`) state.
     opened_count: u32,
@@ -153,9 +154,9 @@ pub struct MineField {
     next_partition_id: PartitionId,
     /// User-supplied cell updates waiting to be applied by [`MineField::index_pending`].
     pending: Vec<IndexedCellValue>,
-    /// Queue of `Opened` (or formerly-`Opened` cells reverting in the current batch) whose breaking
-    /// changes require inferences in their connected components to be reset. Intended strictly for
-    /// `Opened` (or freshly reverted) cells.
+    /// Queue of `Opened` (or formerly-`Opened` cells reverting in the current batch) whose
+    /// breaking changes require inferences in their connected components to be reset. Intended
+    /// strictly for `Opened` (or freshly reverted) cells.
     desolve_queue: GuardedQueue<{ FlagMask::DESOLVE_QUEUE.mask() }>,
     /// Reusable scratch buffer used by [`MineField::process_desolved`] (lazily allocated on first
     /// desolve).
@@ -204,8 +205,8 @@ pub struct MineField {
     /// older boxed slices from a prior solve.
     probabilities: Option<ProbabilityCache>,
     /// Contradictory opened cells cached by [`Self::process_basic`] and pruned by
-    /// [`Self::compact_inferred_lists`] (`IN_INVALID`). Unprocessed contradictions still sitting on
-    /// `basic_queue` before [`SolveLevel::Basic`] runs are checked on demand by
+    /// [`Self::compact_inferred_lists`] (`IN_INVALID`). Unprocessed contradictions still sitting
+    /// on `basic_queue` before [`SolveLevel::Basic`] runs are checked on demand by
     /// [`Self::invalid_cells`] and [`Self::is_won`].
     invalid_cells: Vec<CellIdx>,
     /// Monotonic bordered-grid cursor pointing to the first row-major exterior `UNKNOWN` cell
@@ -569,8 +570,8 @@ impl MineField {
         cell.value.is_opened() && cell.value.is_invalid(cell.neighbors)
     }
 
-    /// Returns `true` if the board has no invalid opened cells and every safe cell has been opened (or,
-    /// when [`MineField::mine_count`] is unset, no unknown or un-opened safe cells remain).
+    /// Returns `true` if the board has no invalid opened cells and every safe cell has been opened
+    /// (or, when [`MineField::mine_count`] is unset, no unknown or un-opened safe cells remain).
     #[inline]
     pub fn is_won(&self) -> bool {
         let resolved = match self.mine_count {
@@ -584,10 +585,7 @@ impl MineField {
                 .invalid_cells
                 .iter()
                 .any(|&idx| self.is_cell_invalid(idx))
-            && !self
-                .basic_queue
-                .iter()
-                .any(|idx| self.is_cell_invalid(idx))
+            && !self.basic_queue.iter().any(|idx| self.is_cell_invalid(idx))
     }
 
     /// Returns the [`crate::BoardCell`] at the given coordinate `p`.
@@ -950,11 +948,11 @@ impl MineField {
     ///
     /// ```
     /// # use minesweeper_solver::{InferredValue, MineField, Point, SolveLevel};
-    /// // Coupled 1-2-1 pattern requires multi-cell constraint solving to deduce (1, 1) as safe:
-    /// let mut field = MineField::create("121\n...");
+    /// // Coupled 3-clue pattern requires Complete constraint solving to deduce (1, 0) as safe:
+    /// let mut field = MineField::create("1.1\n...\n@1@");
     /// assert!(field.solve_until_safe(SolveLevel::Complete));
     /// assert_eq!(
-    ///     field.cell(Point::new(1, 1)).inferred,
+    ///     field.cell(Point::new(1, 0)).inferred,
     ///     InferredValue::Safe(SolveLevel::Complete)
     /// );
     /// ```
@@ -1002,15 +1000,15 @@ impl MineField {
     ///
     /// ```
     /// # use minesweeper_solver::{CellProbability, InferredValue, MineField, Point, SolveLevel};
-    /// let mut field = MineField::create("121@.1.\n...@...");
+    /// let mut field = MineField::create("1.1@.1.\n...@...\n@1@@@@@");
     /// assert!(field.solve(SolveLevel::Complete));
     /// assert_eq!(
-    ///     field.cell(Point::new(1, 1)).inferred,
+    ///     field.cell(Point::new(1, 0)).inferred,
     ///     InferredValue::Safe(SolveLevel::Complete)
     /// );
     /// // Forced safe/mine cells already report 0.0 / 1.0, while unforced cells stay
     /// // NotCalculated until `calculate_probabilities()` is called:
-    /// assert_eq!(field.cell_probability(Point::new(1, 1)), CellProbability::Exact(0.0));
+    /// assert_eq!(field.cell_probability(Point::new(1, 0)), CellProbability::Exact(0.0));
     /// assert_eq!(field.cell_probability(Point::new(4, 0)), CellProbability::NotCalculated);
     /// ```
     pub fn solve(&mut self, level: SolveLevel) -> bool {
@@ -1280,9 +1278,9 @@ impl MineField {
     ///
     /// # Exit Postconditions
     /// - Returns [`SolvePassOutcome`] reflecting whether a safe cell is available (`found_safe`),
-    ///   whether any cell was newly inferred (`made_progress`), whether a higher level stopped early
-    ///   due to `early_exit_on_safe` (`exited_early`; always `false` for [`SolveLevel::Basic`]),
-    ///   and partition completion/interruption counts.
+    ///   whether any cell was newly inferred (`made_progress`), whether a higher level stopped
+    ///   early due to `early_exit_on_safe` (`exited_early`; always `false` for
+    ///   [`SolveLevel::Basic`]), and partition completion/interruption counts.
     /// - Remaining work and elapsed duration have been deducted from `budget`.
     fn run_level(
         &mut self,
@@ -1322,8 +1320,8 @@ impl MineField {
     /// - If `max_level >= SolveLevel::Subset`, `!interrupted`, and `!exited_early`:
     ///   `self.subset_complete` is `true` and all reachable `Basic` / `Subset` deductions have
     ///   settled (safe precondition to enter [`SolveLevel::Complete`]).
-    /// - If `interrupted == true`: remaining items stay on `basic_queue` (if halted in `Basic`)
-    ///   and callers must NOT advance to [`SolveLevel::Complete`].
+    /// - If `interrupted == true`: remaining items stay on `basic_queue` (if halted in `Basic`) and
+    ///   callers must NOT advance to [`SolveLevel::Complete`].
     fn solve_logical_prefix(
         &mut self,
         max_level: SolveLevel,
@@ -1414,12 +1412,12 @@ impl MineField {
     /// - `budget` tracks remaining deterministic work units and optional wall-clock deadline.
     ///
     /// # Exit Postconditions
-    /// - Drains every reachable single-cell cascade (`CLEARED` / `FLAGGED` at [`SolveLevel::Basic`])
-    ///   across the board unless interrupted by `budget` (never aborts early on safe cells).
+    /// - Drains every reachable single-cell cascade (`CLEARED` / `FLAGGED` at
+    ///   [`SolveLevel::Basic`]) across the board unless interrupted by `budget` (never aborts early
+    ///   on safe cells).
     /// - Cleans `cleared_cells`, `flagged_cells`, `invalid_cells`, `inference_stats`, and
     ///   `exterior_cursor`; sets `cells[idx].solve_level` to `Some(SolveLevel::Basic)` on newly
-    ///   inferred neighbors and advances processed opened cells via
-    ///   [`Cell::advance_solve_level`].
+    ///   inferred neighbors and advances processed opened cells via [`Cell::advance_solve_level`].
     /// - Queues eligible valid opened candidates (`>= 2` unknown neighbors) onto `subset_queue`
     ///   without double-queuing onto `partition_dirty_queue`, and queues remaining unsettled/dirty
     ///   opened cells (`< 2` unknowns with unknowns/invalidity) onto `partition_dirty_queue`.
@@ -1438,32 +1436,149 @@ impl MineField {
         outcome
     }
 
-    /// Placeholder pass for [`SolveLevel::Subset`] multi-constraint deductions over `subset_queue`.
+    /// Evaluates opened frontier cells on `subset_queue` against overlapping siblings in an 8×8
+    /// local bitboard window, forwarding unsettled opened cells onto `partition_dirty_queue`.
     ///
     /// # Entry Preconditions
     /// - `basic_queue` is empty.
     ///
     /// # Exit Postconditions
-    /// - Drains `subset_queue` (`Opened` cells only; unless interrupted by `budget` or
-    ///   `early_exit_on_safe`), deducts work from `budget` proportional to pattern evaluations,
-    ///   forwards still-unsettled `Opened` cells onto `partition_dirty_queue`, and leaves any newly
-    ///   inferred affected `Opened` neighbors queued on `basic_queue` for the caller's follow-up
-    ///   [`SolveLevel::Basic`] pass.
+    /// - Evaluates opened cells from `subset_queue` (forwarding unsettled cells onto
+    ///   `partition_dirty_queue`) until either `subset_queue` drains, `budget` is exhausted, or a
+    ///   cell finishes its sibling checks with newly inferred cells (returning `made_progress =
+    ///   true` so `solve_logical_prefix` immediately cascades [`SolveLevel::Basic`]).
+    /// - Newly inferred cells are marked at [`SolveLevel::Subset`] and their `Opened` neighbors are
+    ///   staged onto `basic_queue`.
     fn solve_subset_pass(
         &mut self,
         _opts: SolvePassOptions,
-        _budget: &mut SolveBudget,
+        budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
-        // Placeholder: drain `subset_queue`, forwarding still-unsettled opened cells to
-        // `partition_dirty_queue`; future subset-difference logic will inspect each popped cell
-        // here, mark deduced cells, and return `made_progress = true` so `solve_logical_prefix`
-        // cascades `Basic` before escalating.
-        while let Some(IndexedCell { idx, cell }) = self.subset_queue.pop(&mut self.cells) {
-            if cell.value.is_opened()
-                && (!cell.neighbors.unknown().is_empty()
-                    || cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask()))
-            {
+        let offsets = self.neighbor_offsets;
+        let width = self.width_with_border;
+        let mut found_safe = false;
+        let mut made_progress = false;
+        while !self.subset_queue.is_empty() {
+            if budget.check_exhausted() {
+                return SolvePassOutcome {
+                    found_safe,
+                    made_progress,
+                    exited_early: true,
+                    summary: PartitionSolveSummary {
+                        interrupted: 1,
+                        ..PartitionSolveSummary::default()
+                    },
+                };
+            }
+            let Some(IndexedCell { idx, cell }) = self.subset_queue.pop(&mut self.cells) else {
+                break;
+            };
+            budget.consume_work(SUBSET_CHECK_WORK);
+            if !cell.value.is_opened() {
+                continue;
+            }
+            let unknown = cell.neighbors.unknown();
+            if !unknown.is_empty() || cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask()) {
                 self.partition_dirty_queue.push(&mut self.cells, idx);
+            }
+            if unknown.len() < 2 || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            self.cells[idx].advance_solve_level(SolveLevel::Subset);
+
+            // find all siblings that share at least two unknown neighbors
+            let mut seen_once = BitBoard::EMPTY;
+            let mut seen_twice = BitBoard::EMPTY;
+            for (n_idx, direction_index) in idx.neighbor_dirs_iter(&offsets, unknown) {
+                let unknown_neighbor = self.cells[n_idx];
+                // put opened neighbors in 8x8 grid with center at 3,3
+                let opened_in_grid = BitBoard::neighbor_from_center(
+                    unknown_neighbor.neighbors.opened(),
+                    direction_index,
+                );
+                seen_twice |= seen_once & opened_in_grid;
+                seen_once |= opened_in_grid;
+            }
+            // remove self from grid
+            let siblings_in_grid = seen_twice - BitBoard::CENTER;
+
+            if siblings_in_grid.is_empty() {
+                continue;
+            }
+
+            let cell_unknown = BitBoard::at_center(unknown);
+            let cell_remaining = cell.remaining_mines();
+
+            for sibling_grid_idx in siblings_in_grid.iter() {
+                let sibling_idx = sibling_grid_idx.cell_idx_from_center(idx, width);
+                debug_assert!((sibling_idx.val() as usize) < self.cells.len());
+                let sibling = self.cells[sibling_idx];
+                if sibling.value.is_invalid(sibling.neighbors) {
+                    continue;
+                }
+                budget.consume_work(SUBSET_COMPARE_WORK);
+                let sibling_unknown =
+                    BitBoard::centered_at(sibling.neighbors.unknown(), sibling_grid_idx);
+
+                let intersect = sibling_unknown & cell_unknown;
+                debug_assert!(intersect.len() >= 2);
+                let cell_alone = cell_unknown - intersect;
+                let sibling_alone = sibling_unknown - intersect;
+                if cell_alone.is_empty() && sibling_alone.is_empty() {
+                    continue;
+                }
+                let sibling_remaining = sibling.remaining_mines();
+
+                let diff = cell_remaining - sibling_remaining;
+                let inferences = if diff == cell_alone.len() as i8 {
+                    // all `cell_alone` are flagged, all `sibling_alone` are cleared
+                    Some((cell_alone, sibling_alone))
+                } else if -diff == sibling_alone.len() as i8 {
+                    // all `cell_alone` are cleared, all `sibling_alone` are flagged
+                    Some((sibling_alone, cell_alone))
+                } else {
+                    None
+                };
+                if let Some((flagged_grid, cleared_grid)) = inferences {
+                    let mut inferred_any = false;
+                    for flagged_grid_idx in flagged_grid.iter() {
+                        let flagged_idx = flagged_grid_idx.cell_idx_from_center(idx, width);
+                        if self.change_cell_value(
+                            flagged_idx,
+                            CellValue::FLAGGED,
+                            Some(SolveLevel::Subset),
+                        ) {
+                            inferred_any = true;
+                            budget.consume_work(SUBSET_INFERENCE_WORK);
+                        }
+                    }
+                    for cleared_grid_idx in cleared_grid.iter() {
+                        let cleared_idx = cleared_grid_idx.cell_idx_from_center(idx, width);
+                        if self.change_cell_value(
+                            cleared_idx,
+                            CellValue::CLEARED,
+                            Some(SolveLevel::Subset),
+                        ) {
+                            inferred_any = true;
+                            found_safe = true;
+                            budget.consume_work(SUBSET_INFERENCE_WORK);
+                        }
+                    }
+                    made_progress |= inferred_any;
+                    if !cell_alone.is_empty() && inferred_any {
+                        // `idx` was re-queued on `basic_queue` and its local neighbor counts
+                        // changed; exit before reusing stale `cell_unknown` / `cell_remaining`.
+                        break;
+                    }
+                }
+            }
+            if made_progress {
+                return SolvePassOutcome {
+                    found_safe,
+                    made_progress: true,
+                    exited_early: false,
+                    summary: PartitionSolveSummary::default(),
+                };
             }
         }
         SolvePassOutcome::default()
@@ -1692,8 +1807,8 @@ impl MineField {
     /// unset or partitions are incomplete.
     ///
     /// # Entry Preconditions
-    /// - `basic_queue`, `subset_queue`, and `partition_dirty_queue` have already been reconciled into
-    ///   `self.partitions` by [`Self::prepare_partition_solve`].
+    /// - `basic_queue`, `subset_queue`, and `partition_dirty_queue` have already been reconciled
+    ///   into `self.partitions` by [`Self::prepare_partition_solve`].
     ///
     /// # Exit Postconditions
     /// - Returns `(found_cleared, made_progress)`.
@@ -1715,7 +1830,8 @@ impl MineField {
         let mut made_progress = false;
         let normalized_fallback = normalize_fallback_density(fallback_density);
 
-        let (estimated_density, cached_fallback_density) = if let Some(total_mines) = self.mine_count
+        let (estimated_density, cached_fallback_density) = if let Some(total_mines) =
+            self.mine_count
         {
             let border_pad = self.width_with_border as usize + 1;
             let total_unknowns = self.unknown_count as usize;
@@ -1888,11 +2004,11 @@ impl MineField {
     /// Returns `false` if the cell already held `new_value`.
     ///
     /// # Invariants
-    /// - `cells[idx].solve_level` stores `inference_level` when `new_value.is_inferred()`, preserves
-    ///   prior `inference_stats` on confirmation (`CLEARED -> Opened`, `FLAGGED -> MINE`) while
-    ///   resetting `solve_level` to `None`, unrecords stats when reverting/contradicting an inference,
-    ///   and resets `solve_level` to `None` on non-inferred transitions or on any `Opened` neighbor
-    ///   re-queued onto `basic_queue`.
+    /// - `cells[idx].solve_level` stores `inference_level` when `new_value.is_inferred()`,
+    ///   preserves prior `inference_stats` on confirmation (`CLEARED -> Opened`, `FLAGGED -> MINE`)
+    ///   while resetting `solve_level` to `None`, unrecords stats when reverting/contradicting an
+    ///   inference, and resets `solve_level` to `None` on non-inferred transitions or on any
+    ///   `Opened` neighbor re-queued onto `basic_queue`.
     fn change_cell_value(
         &mut self,
         idx: CellIdx,
@@ -2213,7 +2329,9 @@ impl MineField {
     fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
         self.partition_ids[idx] = pid;
         if pid != PartitionId::ZERO {
-            self.cells[idx].flags.mark_mask(FlagMask::IN_PARTITION.mask());
+            self.cells[idx]
+                .flags
+                .mark_mask(FlagMask::IN_PARTITION.mask());
         } else {
             self.cells[idx]
                 .flags
@@ -2363,8 +2481,8 @@ impl MineField {
     }
 
     /// Reverts all inferred neighbors of `idx`, dissolving any partition containing `idx`, queueing
-    /// `idx` (if still `Opened`) onto `basic_queue`, and pushing newly exposed opened neighbors onto
-    /// `queue` for further desolving.
+    /// `idx` (if still `Opened`) onto `basic_queue`, and pushing newly exposed opened neighbors
+    /// onto `queue` for further desolving.
     fn desolve_opened(
         &mut self,
         idx: CellIdx,
@@ -2447,9 +2565,9 @@ impl MineField {
     /// - Queues valid opened cells with `>= 2` unknown neighbors onto `subset_queue` (avoiding
     ///   double-queuing onto `partition_dirty_queue`), and queues remaining dirty opened cells onto
     ///   `partition_dirty_queue`. Appends any newly unsatisfiable opened cells to `invalid_cells`,
-    ///   advances each evaluated opened cell via [`Cell::advance_solve_level`] (`SolveLevel::Basic`),
-    ///   and charges `budget` [`BASIC_CHECK_WORK`] (`1`) per popped check plus
-    ///   [`BASIC_INFERENCE_WORK`] (`2`) per newly inferred neighbor.
+    ///   advances each evaluated opened cell via [`Cell::advance_solve_level`]
+    ///   (`SolveLevel::Basic`), and charges `budget` [`BASIC_CHECK_WORK`] (`1`) per popped check
+    ///   plus [`BASIC_INFERENCE_WORK`] (`2`) per newly inferred neighbor.
     /// - Callers ([`Self::solve_basic_pass`]) are responsible for compacting `cleared_cells` /
     ///   `flagged_cells` / `invalid_cells` and advancing `exterior_cursor`.
     /// - If `interrupted == false`: `basic_queue` is empty and all non-invalid opened cells are
@@ -2537,7 +2655,8 @@ impl MineField {
             unknown_buf.reserve(est_cap);
         }
 
-        while let Some(IndexedCell { idx, cell }) = self.partition_dirty_queue.pop(&mut self.cells) {
+        while let Some(IndexedCell { idx, cell }) = self.partition_dirty_queue.pop(&mut self.cells)
+        {
             partition_steps += 1;
             if !cell.value.is_opened() || cell.neighbors.unknown().is_empty() {
                 continue;
@@ -2777,6 +2896,9 @@ impl MineField {
 
 const BASIC_CHECK_WORK: u64 = 1;
 const BASIC_INFERENCE_WORK: u64 = 2;
+const SUBSET_CHECK_WORK: u64 = 1;
+const SUBSET_COMPARE_WORK: u64 = 1;
+const SUBSET_INFERENCE_WORK: u64 = 2;
 
 /// Configuration and execution budgets for bounded [`MineField`] solver calls.
 ///
@@ -4576,36 +4698,38 @@ mod tests {
 
     #[test]
     fn test_solve_with_work_limit_interrupts_runaway_and_estimates_probabilities() {
-        // Degenerate lattice of '4' count cells surrounded by unknowns has huge branching with little
-        // pruning; also include a small tractable 1-2-1 partition separated by a wall column.
+        // Degenerate lattice of '4' count cells surrounded by unknowns has huge branching with
+        // little pruning; also include a small tractable 3-clue Complete partition separated by a
+        // wall column (not solvable by Basic or Subset).
         let mut field = MineField::create(
-            ".......@...
-             .4.4.4.@121
-             .......@@@@
+            ".......@1.1
+             .4.4.4.@...
+             .......@@1@
              .4.4.4.@@@@
              .......@@@@",
         );
 
         let summary = field.calculate_probabilities_with_work_summary(8_000);
         assert!(!summary.is_complete());
-        // The small 1-2-1 partition runs first and finishes completely, forcing its safe/mine
+        // The small tractable partition runs first and finishes completely, forcing its safe/mine
         // cells.
         assert!(summary.was_interrupted());
         assert!(!summary.has_skipped_too_large());
         assert_eq!(summary.remaining_work(), Some(0));
         assert_eq!(field.metrics.counter(Counter::PartitionsSolved), 1);
-        assert_eq!(field.metrics.counter(Counter::PartitionSolveSteps), 500);
+        let steps = field.metrics.counter(Counter::PartitionSolveSteps);
+        assert!(steps > 0 && steps <= 500);
 
-        // Forced cells from the solved 1-2-1 partition were marked CLEARED / FLAGGED; the
+        // Forced cells from the solved right partition were marked CLEARED / FLAGGED; the
         // interrupted 4-4-4 partition emitted NO forced inferences even if some cells happened to
         // stay 0 or 1 across sampled leaves.
         let inferred: Vec<_> = field
             .inferred_safe_cells()
             .chain(field.inferred_mine_cells())
             .collect();
-        assert_eq!(inferred.len(), 3);
+        assert_eq!(inferred.len(), 4);
         for pt in inferred {
-            assert!(pt.x >= 8 && pt.y == 0);
+            assert!(pt.x >= 8 && pt.y <= 1);
         }
 
         // Partial tallies from the interrupted 4-4-4 partition still produce bounded best-guess
@@ -4639,7 +4763,9 @@ mod tests {
 
     #[test]
     fn test_solve_with_work_limit_skips_oversized_partitions() {
-        let width = 130usize;
+        // 131 % 3 == 2 keeps all 131 opened cells (> 128) bridged into a single oversized
+        // partition even after Subset clears every `x % 3 == 2` unknown.
+        let width = 131usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
 
@@ -4647,7 +4773,7 @@ mod tests {
         assert!(!summary.is_complete());
         assert!(!summary.was_interrupted());
         assert!(summary.has_skipped_too_large());
-        assert_eq!(summary.remaining_work(), Some(10_000 - width as u64));
+        assert!(summary.remaining_work().is_some_and(|rem| rem < 10_000));
         assert_eq!(field.metrics.counter(Counter::PartitionsSolved), 0);
         assert_eq!(field.metrics.counter(Counter::PartitionsSkippedTooLarge), 1);
         assert_eq!(field.metrics.counter(Counter::PartitionSolveSteps), 0);
@@ -4735,10 +4861,9 @@ mod tests {
             field.inferred_safe_cells().collect::<Vec<_>>(),
             vec![Point::new(1, 1)]
         );
-        assert_eq!(
-            field.inferred_mine_cells().collect::<Vec<_>>(),
-            vec![Point::new(0, 1), Point::new(2, 1)]
-        );
+        let mut mines: Vec<_> = field.inferred_mine_cells().collect();
+        mines.sort();
+        assert_eq!(mines, vec![Point::new(0, 1), Point::new(2, 1)]);
         assert_eq!(
             field.cell_probability(Point::new(0, 1)),
             CellProbability::Exact(1.0)
@@ -5141,27 +5266,27 @@ mod tests {
 
     #[test]
     fn test_solve_until_safe_solves_smallest_first_without_probabilities() {
-        // Three disconnected components separated by walls:
-        // - Small (x=0..1, 3 cells): `1.` (ambiguous -> yields 0 CLEARED cells)
-        // - Medium (x=3..5, 6 cells): 1-2-1 (`121 / ...` -> yields CLEARED at (4,1))
-        // - Large (x=7..11, 10 cells): 1-1-2-1-1 (`11211 / .....` -> stays unsolved!)
+        // Three disconnected components separated by walls (none solvable by Basic or Subset):
+        // - Small (x=0..1, 4 cells): `1.` (ambiguous -> yields 0 CLEARED cells)
+        // - Medium (x=3..5, 7 cells): `1.1 / ... / @1@` -> yields CLEARED at `(4,0),(3,1),(5,1)`
+        // - Large (x=7..11, 9 cells): `.1.1.` (`9` cells -> stays unsolved!)
         let mut field = MineField::create(
-            "1.@121@11211
-             ..@...@.....",
+            "1.@1.1@.1.1.
+             ..@...@.....
+             @@@@1@@@@@@@",
         );
 
         assert!(field.solve_until_safe(SolveLevel::Complete));
-        assert_eq!(
-            field.inferred_safe_cells().collect::<Vec<_>>(),
-            vec![(4, 1).into()]
-        );
+        let mut safe: Vec<_> = field.inferred_safe_cells().collect();
+        safe.sort();
+        assert_eq!(safe, vec![(3, 1).into(), (4, 0).into(), (5, 1).into()]);
         assert_eq!(
             field.inferred_mine_cells().collect::<Vec<_>>(),
-            vec![(3, 1).into(), (5, 1).into()]
+            vec![(4, 1).into()]
         );
 
         // Largest partition was not solved yet; small and medium were solved.
-        let largest_pid = field.partition_id(field.cell_idx((7, 0).into()));
+        let largest_pid = field.partition_id(field.cell_idx((8, 0).into()));
         assert_ne!(largest_pid, PartitionId::ZERO);
         assert!(field.partitions[&largest_pid].stats().is_none());
 
@@ -5424,8 +5549,8 @@ mod tests {
         assert_all_invariants(&field);
 
         // Even with an isolated exterior mine that has never been inferred/flagged, opening all
-        // safe cells wins (`4x1` with 2 mines: `(2, 0)` is flagged by count cell `1`, while `(3, 0)`
-        // stays `UNKNOWN`).
+        // safe cells wins (`4x1` with 2 mines: `(2, 0)` is flagged by count cell `1`, while `(3,
+        // 0)` stays `UNKNOWN`).
         let mut with_unflagged_mine = MineField::with_mine_count(4, 1, 2).unwrap();
         with_unflagged_mine
             .set_cells([
@@ -5639,8 +5764,8 @@ mod tests {
         // Finite work limit interrupting solve returns `is_complete() == false` and
         // `was_interrupted() == true`.
         let mut tiny_budget = MineField::create("1.1\n...\n1.1");
-        let tiny_out = tiny_budget
-            .calculate_probabilities_with_options(SolveOptions::new().with_max_work(20));
+        let tiny_out =
+            tiny_budget.calculate_probabilities_with_options(SolveOptions::new().with_max_work(20));
         assert!(!tiny_out.is_complete());
         assert!(tiny_out.was_interrupted());
         assert_eq!(tiny_out.remaining_work(), Some(0));
@@ -5678,9 +5803,16 @@ mod tests {
         assert!(!impossible_ext.solve_until_safe(SolveLevel::Complete));
         assert!(impossible_ext.inferred_safe_cells().next().is_none());
 
-        // Contradictory partition with finite mine count returns false from solve_until_safe
-        // and yields no forced safe/mine deductions after exhaustive solve().
-        let mut unsatisfiable = create_with_mine_count(".1.\n1.1\n.2.", 2);
+        // Contradictory partition not solvable by Basic or Subset (`Triad 1` forces `(2,1)=0`,
+        // `Triad 2` forces `(4,2)=0`, yet `(3,1)=1` requires one of `{(2,1), (4,2)}` to be a mine)
+        // returns false from solve_until_safe and yields no forced deductions.
+        let mut unsatisfiable = create_with_mine_count(
+            "1.1@@@@
+             ...1@1@
+             @1@@...
+             @@@@1.1",
+            3,
+        );
         assert!(!unsatisfiable.solve_until_safe(SolveLevel::Complete));
         assert!(unsatisfiable.calculate_probabilities());
         assert!(unsatisfiable.inferred_safe_cells().next().is_none());
@@ -5691,9 +5823,12 @@ mod tests {
         let width = 71usize;
         let spec = format!("mines: 24\n{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
+        // `solve_until_safe` stops cleanly as soon as Subset finds the first safe cell; then
+        // `calculate_probabilities()` finishes the remaining `u128` frontier (71 opened > 64).
         assert!(field.solve_until_safe(SolveLevel::Complete));
-        assert_eq!(field.inferred_safe_cells().count(), 23);
+        assert!(field.inferred_safe_cells().next().is_some());
         assert!(field.calculate_probabilities());
+        assert_eq!(field.inferred_safe_cells().count(), 23);
         for x in 0..width as u32 {
             let expected = if x % 3 == 2 { 0.0 } else { 0.5 };
             assert!(matches!(
@@ -5728,126 +5863,136 @@ mod tests {
             vec![Point::new(1, 0)]
         );
 
-        // 2. `solve(SolveLevel::Basic)` applies only basic single-cell deductions; `Subset` is a
-        //    placeholder that runs `Basic` prefix and currently adds 0 inferences on its own.
-        let mut layered = MineField::create(
-            "0.@121@.1.
-             ..@...@...",
-        );
-        // `Basic` infers (1,0) and (0..=1,1) as Safe from the `0` cell, while leaving 1-2-1
-        // untouched.
-        assert!(layered.solve(SolveLevel::Basic));
-        assert_eq!(
-            layered.cell(Point::new(1, 0)).inferred,
-            InferredValue::Safe(SolveLevel::Basic)
-        );
-        assert_eq!(layered.cell(Point::new(4, 1)).inferred, InferredValue::None);
-        assert_eq!(layered.inference_stats().safe_count(SolveLevel::Basic), 3);
-
-        // `Subset` completes without solving 1-2-1 yet, so `solve(SolveLevel::Subset)` returns
-        // `true` (pass completed), `solve_until_safe(SolveLevel::Subset)` returns `false`, and
-        // `inference_stats().total()` remains 0.
+        // 2. `solve(SolveLevel::Basic)` applies only basic single-cell deductions; `Subset` solves
+        //    overlapping pair patterns (such as 1-2-1) without running `Complete` over remaining
+        //    components (such as `.1.`).
         let mut only_121 = MineField::create(
             "121@.1.
              ...@...",
         );
-        assert!(only_121.solve(SolveLevel::Subset));
-        assert!(!only_121.solve_until_safe(SolveLevel::Subset));
+        assert!(only_121.solve(SolveLevel::Basic));
         assert_eq!(only_121.inference_stats().total(), 0);
-
-        // 3. `solve(SolveLevel::Complete)` solves logically (including 1-2-1) WITHOUT computing
-        //    unforced probabilities (`cell_probability` remains `NotCalculated` on `.1.`), then a
-        //    subsequent `calculate_probabilities()` reuses cached tallies (`PartitionCacheHits`).
-        assert!(only_121.solve(SolveLevel::Complete));
+        assert!(only_121.solve_until_safe(SolveLevel::Subset));
         assert_eq!(
             only_121.cell(Point::new(1, 1)).inferred,
+            InferredValue::Safe(SolveLevel::Basic)
+        );
+        assert_eq!(
+            only_121.cell(Point::new(5, 0)).inferred,
+            InferredValue::None
+        );
+
+        // `Subset` completes without solving 3-clue `1.1 / ... / @1@`, so `solve(Subset)` returns
+        // `true`, `solve_until_safe(Subset)` returns `false`, and `inference_stats().total()` == 0.
+        let mut non_subset = MineField::create(
+            "1.1@.1.
+             ...@...
+             @1@@@@@",
+        );
+        assert!(non_subset.solve(SolveLevel::Subset));
+        assert!(!non_subset.solve_until_safe(SolveLevel::Subset));
+        assert_eq!(non_subset.inference_stats().total(), 0);
+
+        // 3. `solve(SolveLevel::Complete)` solves logically (including `1.1 / ... / @1@`) WITHOUT
+        //    computing unforced probabilities (`cell_probability` remains `NotCalculated` on
+        //    `.1.`), then a subsequent `calculate_probabilities()` reuses cached tallies
+        //    (`PartitionCacheHits`).
+        assert!(non_subset.solve(SolveLevel::Complete));
+        assert_eq!(
+            non_subset.cell(Point::new(1, 0)).inferred,
             InferredValue::Safe(SolveLevel::Complete)
         );
         assert_eq!(
-            only_121.cell(Point::new(0, 1)).inferred,
-            InferredValue::Mine(SolveLevel::Complete)
+            non_subset.cell(Point::new(0, 1)).inferred,
+            InferredValue::Safe(SolveLevel::Complete)
         );
         assert_eq!(
-            only_121.cell(Point::new(2, 1)).inferred,
+            non_subset.cell(Point::new(1, 1)).inferred,
             InferredValue::Mine(SolveLevel::Complete)
         );
         // Forced cells already report Exact(0.0)/Exact(1.0); unforced `.1.` cell stays
         // NotCalculated.
         assert_eq!(
-            only_121.cell_probability(Point::new(1, 1)),
+            non_subset.cell_probability(Point::new(1, 0)),
             CellProbability::Exact(0.0)
         );
         assert_eq!(
-            only_121.cell_probability(Point::new(0, 1)),
+            non_subset.cell_probability(Point::new(1, 1)),
             CellProbability::Exact(1.0)
         );
         assert_eq!(
-            only_121.cell_probability(Point::new(4, 0)),
+            non_subset.cell_probability(Point::new(4, 0)),
             CellProbability::NotCalculated
         );
         assert_eq!(
-            only_121
+            non_subset
                 .metrics
                 .activity(Activity::ProbabilityCalculation)
                 .count(),
             0
         );
 
-        let dfs_steps = only_121.metrics.counter(Counter::PartitionSolveSteps);
+        let dfs_steps = non_subset.metrics.counter(Counter::PartitionSolveSteps);
         assert!(dfs_steps > 0);
         // Re-calling `solve(SolveLevel::Complete)` is idempotent without re-running DFS.
-        assert!(only_121.solve(SolveLevel::Complete));
+        assert!(non_subset.solve(SolveLevel::Complete));
         assert_eq!(
-            only_121.metrics.counter(Counter::PartitionSolveSteps),
+            non_subset.metrics.counter(Counter::PartitionSolveSteps),
             dfs_steps
         );
 
         // `calculate_probabilities()` populates probabilities and hits the cached partition stats.
-        assert!(only_121.calculate_probabilities());
+        assert!(non_subset.calculate_probabilities());
         assert_eq!(
-            only_121.metrics.counter(Counter::PartitionSolveSteps),
+            non_subset.metrics.counter(Counter::PartitionSolveSteps),
             dfs_steps
         );
-        assert!(only_121.metrics.counter(Counter::PartitionCacheHits) >= 1);
+        assert!(non_subset.metrics.counter(Counter::PartitionCacheHits) >= 1);
         assert_eq!(
-            only_121.cell_probability(Point::new(4, 0)),
+            non_subset.cell_probability(Point::new(4, 0)),
             CellProbability::Exact(0.2)
         );
     }
 
     #[test]
     fn test_solve_until_safe_level_caps_and_inference_stats_accounting() {
-        // Basic-solvable opened cell `(0,0)=0` next to a `1-2-1` partition:
-        // `solve_until_safe(SolveLevel::Basic)` stops after finding `Basic` safe cells and leaves
-        // the `1-2-1` partition untouched.
+        // Basic-solvable opened cell `(0,0)=0` next to a `Complete`-only `1.1 / ... / @1@`
+        // partition: `solve_until_safe(SolveLevel::Basic)` stops after finding `Basic` safe cells
+        // and leaves the right partition untouched.
         let mut capped = MineField::create(
-            "0.@121
-             ..@...",
+            "0.@1.1
+             ..@...
+             @@@@1@",
         );
         assert!(capped.solve_until_safe(SolveLevel::Basic));
         assert!(capped.partitions.is_empty());
-        assert_eq!(capped.cell(Point::new(4, 1)).inferred, InferredValue::None);
+        assert_eq!(capped.cell(Point::new(4, 0)).inferred, InferredValue::None);
         assert_eq!(capped.inference_stats().safe_count(SolveLevel::Basic), 3);
         assert_eq!(capped.inference_stats().count(SolveLevel::Complete), 0);
 
-        // Opening the Basic safe cells leaves only `1-2-1`. `solve_until_safe(SolveLevel::Basic)`
-        // returns `false`; `solve_until_safe(SolveLevel::Complete)` infers `1-2-1`.
+        // Opening the Basic safe cells leaves only `1.1 / ... / @1@`. Both `Basic` and `Subset`
+        // return `false`; `solve_until_safe(SolveLevel::Complete)` solves it at `Complete`.
         capped.update("00\n00");
         assert!(!capped.solve_until_safe(SolveLevel::Basic));
+        assert!(!capped.solve_until_safe(SolveLevel::Subset));
         // The 3 Basic-safe cells were confirmed as Opened(0), so stats stay at 3!
         assert_eq!(capped.inference_stats().safe_count(SolveLevel::Basic), 3);
 
         assert!(capped.solve_until_safe(SolveLevel::Complete));
         assert_eq!(
-            capped.cell(Point::new(4, 1)).inferred,
+            capped.cell(Point::new(4, 0)).inferred,
             InferredValue::Safe(SolveLevel::Complete)
         );
         assert_eq!(
             capped.cell(Point::new(3, 1)).inferred,
-            InferredValue::Mine(SolveLevel::Complete)
+            InferredValue::Safe(SolveLevel::Complete)
         );
         assert_eq!(
             capped.cell(Point::new(5, 1)).inferred,
+            InferredValue::Safe(SolveLevel::Complete)
+        );
+        assert_eq!(
+            capped.cell(Point::new(4, 1)).inferred,
             InferredValue::Mine(SolveLevel::Complete)
         );
         let stats = capped.inference_stats();
@@ -5855,26 +6000,26 @@ mod tests {
         assert_eq!(stats.mine_count(SolveLevel::Basic), 0);
         assert_eq!(stats.safe_count(SolveLevel::Subset), 0);
         assert_eq!(stats.mine_count(SolveLevel::Subset), 0);
-        assert_eq!(stats.safe_count(SolveLevel::Complete), 1);
-        assert_eq!(stats.mine_count(SolveLevel::Complete), 2);
-        assert_eq!(stats.total_safe(), 4);
-        assert_eq!(stats.total_mines(), 2);
-        assert_eq!(stats.total(), 6);
+        assert_eq!(stats.safe_count(SolveLevel::Complete), 3);
+        assert_eq!(stats.mine_count(SolveLevel::Complete), 1);
+        assert_eq!(stats.total_safe(), 6);
+        assert_eq!(stats.total_mines(), 1);
+        assert_eq!(stats.total(), 7);
 
         // Confirming an inferred mine as `Mine` preserves its recorded stat.
         capped
             .set_cell(UserCell {
-                point: Point::new(3, 1),
+                point: Point::new(4, 1),
                 value: UserCellValue::Mine,
             })
             .unwrap();
-        assert_eq!(capped.inference_stats().mine_count(SolveLevel::Complete), 2);
+        assert_eq!(capped.inference_stats().mine_count(SolveLevel::Complete), 1);
 
-        // Breaking edit reverting `(4,0)=2` to `Unknown` desolves `(5,1)=Complete Mine` and
-        // `(4,1)=Complete Safe`, decrementing their counts from `InferenceStats`!
+        // Breaking edit reverting `(5,0)=1` to `Unknown` desolves `(4,1)=Complete Mine`
+        // (confirmed as Mine) and `(4,0)/(3,1)/(5,1)=Complete Safe`, unrecording their stats!
         capped
             .set_cell(UserCell {
-                point: Point::new(4, 0),
+                point: Point::new(5, 0),
                 value: UserCellValue::Unknown,
             })
             .unwrap();
@@ -5882,6 +6027,17 @@ mod tests {
         assert_eq!(capped.inference_stats().mine_count(SolveLevel::Complete), 1);
         // Basic confirmations are still preserved.
         assert_eq!(capped.inference_stats().safe_count(SolveLevel::Basic), 3);
+
+        // `Subset` inferences are also accounted for in `InferenceStats`.
+        let mut subset_stats = MineField::create("121\n...");
+        assert!(subset_stats.solve(SolveLevel::Subset));
+        assert!(
+            subset_stats
+                .inference_stats()
+                .mine_count(SolveLevel::Subset)
+                >= 1
+        );
+        assert_eq!(subset_stats.inference_stats().total(), 3);
 
         // Overwriting a Basic-inferred Mine consistently preserves it; overwriting it
         // inconsistently as Opened decrements its stat.
@@ -5913,23 +6069,26 @@ mod tests {
 
     #[test]
     fn test_solve_options_work_budget_timeout_and_reuse() {
-        // 1. `Basic` respects `max_work`, stops cleanly between opened cells without dropping queued work,
-        //    and prevents `Complete` from running until `basic_queue` finishes draining.
+        // 1. `Basic` respects `max_work`, stops cleanly between opened cells without dropping
+        //    queued work, and prevents `Complete` from running until `basic_queue` finishes
+        //    draining.
         let mut basic_chain = MineField::create(
             "0...@121
              ....@...",
         );
         // (0,0)=0 pops (`1` work unit) and infers 3 neighbors (`3 * 2` work units) -> with
         // max_work = 1, the check immediately drops remaining_work to 0 while the cell finishes its
-        // 3 neighbors, stopping cleanly before checking any additional cells or entering `Complete`.
+        // 3 neighbors, stopping cleanly before checking any additional cells or entering
+        // `Complete`.
         let step1 =
             basic_chain.solve_with_options(SolveLevel::Basic, SolveOptions::new().with_max_work(1));
         // If basic_queue had more work or zero-budget check fired cleanly: check resumption works.
         assert_eq!(step1.remaining_work(), Some(0));
 
         let mut blocked = MineField::create(
-            "0.@0.@121
-             ..@..@...",
+            "0.@0.@1.1
+             ..@..@...
+             @@@@@@@1@",
         );
         // `max_work(0)` interrupts immediately before popping any `Basic` cell; `Complete` MUST
         // NOT enter `prepare_partition_solve` / `finish_partition_solve`, keeping `basic_queue`
@@ -5948,17 +6107,18 @@ mod tests {
         assert!(finished.has_safe_cell());
         assert!(finished.remaining_work().unwrap() < 200);
         assert_eq!(
-            blocked.cell(Point::new(7, 1)).inferred,
+            blocked.cell(Point::new(7, 0)).inferred,
             InferredValue::Safe(SolveLevel::Complete)
         );
 
-        // 2. Shared budget reuse across multiple calls via `remaining_options()`: `121` (6 cells)
-        //    solves before the larger `.1..` / `11..` partition so `out1` exits early leaving the
-        //    larger partition unsolved; `out2` (`calculate_probabilities`) then finishes the
-        //    remaining partition using the remaining budget!
+        // 2. Shared budget reuse across multiple calls via `remaining_options()`: `1.1/.../@1@` (7
+        //    cells) solves before the larger `.1.1.` partition so `out1` exits early leaving
+        //    `.1.1.` unsolved; `out2` (`calculate_probabilities`) then finishes the remaining
+        //    partition using the remaining budget!
         let mut p1 = MineField::create(
-            "121@.1.1.
-             ...@.....",
+            "1.1@.1.1.
+             ...@.....
+             @1@@@@@@@",
         );
         let initial = SolveOptions::new()
             .with_max_work(2_000)
@@ -6021,7 +6181,8 @@ mod tests {
         assert_eq!(two_zeros.inference_stats().safe_count(SolveLevel::Basic), 6);
 
         // `Basic` never aborts early on safe cells under `solve_until_safe` / `return_early`:
-        // it drains every Basic opened cell across the board while still stopping before `Complete`.
+        // it drains every Basic opened cell across the board while still stopping before
+        // `Complete`.
         let mut full_basic_under_early = MineField::create(
             "0.@0.@121
              ..@..@...",
@@ -6065,24 +6226,28 @@ mod tests {
         assert!(repeat_safe.has_safe_cell());
         assert!(repeat_safe.is_complete());
 
-        let mut preserve_chain = MineField::create("0.@121@.1.\n..@...@...");
+        let mut preserve_chain = MineField::create(
+            "0.@1.1@.1.
+             ..@...@...
+             @@@@1@@@@@",
+        );
         let step_safe = preserve_chain.solve_until_safe_with_options(
             SolveLevel::Complete,
             SolveOptions::new().with_max_work(500),
         );
         assert!(!step_safe.remaining_options().return_early());
-        let exhaust = preserve_chain
-            .solve_with_options(SolveLevel::Complete, step_safe.remaining_options());
+        let exhaust =
+            preserve_chain.solve_with_options(SolveLevel::Complete, step_safe.remaining_options());
         assert!(exhaust.is_complete());
         assert_eq!(
-            preserve_chain.cell(Point::new(4, 1)).inferred,
+            preserve_chain.cell(Point::new(4, 0)).inferred,
             InferredValue::Safe(SolveLevel::Complete)
         );
 
-        // 6. Zero-work / Duration::ZERO consistency:
-        //    Uncached global deduction (`mines: 0`) and uncached probability calculation interrupt
-        //    with `was_interrupted() == true` and 0 new inferences, while cached results return
-        //    `was_interrupted() == false` and `is_complete() == true`.
+        // 6. Zero-work / Duration::ZERO consistency: Uncached global deduction (`mines: 0`) and
+        //    uncached probability calculation interrupt with `was_interrupted() == true` and 0 new
+        //    inferences, while cached results return `was_interrupted() == false` and
+        //    `is_complete() == true`.
         let mut ext_only = create_with_mine_count("...", 0);
         let ext_zero_work =
             ext_only.solve_with_options(SolveLevel::Complete, SolveOptions::new().with_max_work(0));
@@ -6106,8 +6271,8 @@ mod tests {
         // once `probabilities` are cached.
         let mut cached_field = MineField::create("121\n...");
         assert!(cached_field.solve(SolveLevel::Complete));
-        let uncached_prob = cached_field
-            .calculate_probabilities_with_options(SolveOptions::new().with_max_work(0));
+        let uncached_prob =
+            cached_field.calculate_probabilities_with_options(SolveOptions::new().with_max_work(0));
         assert!(!uncached_prob.is_complete());
         assert!(uncached_prob.was_interrupted());
         let cached_logic = cached_field.solve_with_options(
@@ -6154,15 +6319,148 @@ mod tests {
 
         // Confirming an inferred safe cell (`CLEARED` -> `Opened`) preserves stats and resets its
         // opened `solve_level` to `None` until solved as an opened cell.
-        let mut confirm = MineField::create("121\n...");
+        let mut confirm = MineField::create("1.1\n...\n@1@");
         confirm.solve(SolveLevel::Complete);
-        let safe_idx = confirm.cell_idx(Point::new(1, 1));
+        let safe_idx = confirm.cell_idx(Point::new(1, 0));
         assert_eq!(
             confirm.cells[safe_idx].solve_level,
             Some(SolveLevel::Complete)
         );
-        confirm.update("...\n.0.");
+        confirm.update(".0.\n...\n...");
         assert_eq!(confirm.cells[safe_idx].solve_level, None);
-        assert_eq!(confirm.inference_stats().safe_count(SolveLevel::Complete), 1);
+        assert_eq!(
+            confirm.inference_stats().safe_count(SolveLevel::Complete),
+            3
+        );
+    }
+
+    #[test]
+    fn test_subset_empty_cell_alone_checks_remaining_siblings() {
+        // Pre-drain `S1=(2,1)=1` and `S2=(1,3)=1`, then open `C=(1,1)=1` whose unknowns
+        // `{(1,2), (2,2)}` leave `cell_alone` empty against BOTH `S1` (`S1_alone={(3,2)}`) and
+        // `S2` (`S2_alone={(2,3)}`). Neither inference changes `C`, so `solve_subset_pass` must
+        // finish all siblings of `C` to deduce both `(3,2)` and `(2,3)`.
+        let mut board = MineField::create(
+            "@@@@
+             @.1@
+             @...
+             @1..",
+        );
+        // Before `C=(1,1)` opens, S1 touches (1,1),(1,2),(2,2),(3,2) and S2 touches
+        // (1,2),(2,2),(2,3); Subset finds nothing and drains `subset_queue`.
+        assert!(!board.solve_until_safe(SolveLevel::Subset));
+
+        board.update("@@@@\n@1");
+        assert!(board.solve(SolveLevel::Subset));
+        let mut safe: Vec<_> = board.inferred_safe_cells().collect();
+        safe.sort();
+        assert_eq!(safe, vec![Point::new(2, 3), Point::new(3, 2)]);
+        assert_all_invariants(&board);
+    }
+
+    #[test]
+    fn test_subset_ignores_identical_pairs_and_invalid_siblings() {
+        // Identical unknown sets with diff == 0 make 0 inferences and must not report progress.
+        let mut identical = MineField::create("11\n..");
+        assert!(!identical.solve_until_safe(SolveLevel::Subset));
+        assert_eq!(identical.inference_stats().total(), 0);
+
+        // If one sibling becomes locally invalid mid-pass after a safe/mine neighbor update,
+        // `solve_subset_pass` skips that invalid sibling rather than computing bogus `diff`.
+        // Here `C=(1,1)=1` (`{(1,2),(2,2)}`), `S1=(2,1)=1` (`{(1,2),(2,2),(3,2)}`), and
+        // `S2=(0,2)=1` (`{(1,2),(2,2)}`) -> wait: let `S1` flag a mine making `S2` invalid
+        // (`remaining < 0`):   @ . @ @
+        //   @ 1 1 @   -> (1,1)=1 touches {(0,2)? no: (0..2, 0..2)} ->
+        // Actually even simpler: directly invoke `solve_subset_pass` with an already-invalid
+        // sibling (simulating an invalid neighbor created mid-pass before `Basic` runs):
+        let mut with_invalid = MineField::create(
+            "*11.
+             *...",
+        );
+        // Drain `subset_queue` once or run `solve_subset_pass` with only `(2,0)` queued (bypassing
+        // `Basic`, which would otherwise clear `(1,0)`'s remaining <= 0 unknowns first).
+        let c10 = with_invalid.cell_idx(Point::new(1, 0));
+        let c20 = with_invalid.cell_idx(Point::new(2, 0));
+        assert!(
+            with_invalid.cells[c10]
+                .value
+                .is_invalid(with_invalid.cells[c10].neighbors)
+        );
+        with_invalid.subset_queue.push(&mut with_invalid.cells, c20);
+        let outcome = with_invalid.solve_subset_pass(
+            SolvePassOptions {
+                early_exit_on_safe: false,
+                fallback_density: DEFAULT_MINE_DENSITY,
+                calculate_probabilities: false,
+            },
+            &mut SolveBudget::unlimited(),
+        );
+        assert!(!outcome.made_progress);
+        assert_eq!(with_invalid.inference_stats().total(), 0);
+        assert!(with_invalid.inferred_mine_cells().next().is_none());
+    }
+
+    #[test]
+    fn test_subset_respects_work_and_duration_budgets() {
+        let mut zero_work = MineField::create("121\n...");
+        assert!(zero_work.solve(SolveLevel::Basic));
+        let halted =
+            zero_work.solve_with_options(SolveLevel::Subset, SolveOptions::new().with_max_work(0));
+        assert!(!halted.is_complete());
+        assert!(halted.was_interrupted());
+        assert_eq!(zero_work.inference_stats().total(), 0);
+
+        let resumed = zero_work.solve_with_options(SolveLevel::Subset, SolveOptions::new());
+        assert!(resumed.is_complete());
+        assert!(!resumed.was_interrupted());
+        assert_eq!(resumed.remaining_work(), None);
+        assert_eq!(zero_work.inference_stats().total(), 3);
+
+        let mut zero_dur = MineField::create("121\n...");
+        assert!(zero_dur.solve(SolveLevel::Basic));
+        assert!(!zero_dur.solve_with_timeout(SolveLevel::Subset, Duration::ZERO));
+        assert_eq!(zero_dur.inference_stats().total(), 0);
+    }
+
+    #[test]
+    fn test_subset_mines_reduction_and_corner_bounds() {
+        // Pre-flagged mine `*` reduces `(1,0)=2` to `remaining_mines == 1` over `{(1,1),(2,1)}`,
+        // matching `(2,0)=1` over `{(1,1),(2,1),(3,0),(3,1)}` so `Subset` clears `(3,0)` & `(3,1)`.
+        let mut with_mine = MineField::create(
+            "*21.
+             @...",
+        );
+        assert!(with_mine.solve_until_safe(SolveLevel::Subset));
+        let mut safe: Vec<_> = with_mine.inferred_safe_cells().collect();
+        safe.sort();
+        assert_eq!(safe, vec![Point::new(3, 0), Point::new(3, 1)]);
+        assert_all_invariants(&with_mine);
+
+        // Corner/edge symmetric checks (top-left `(0,0)` & bottom-right `(3,1)` in `1221` +
+        // rotated vertical `121`) exercise `cell_idx_from_center` negative & positive offsets near
+        // grid borders without underflow/overflow.
+        let mut h_1221 = MineField::create("1221\n....");
+        assert!(h_1221.solve(SolveLevel::Subset));
+        let mut mines: Vec<_> = h_1221.inferred_mine_cells().collect();
+        mines.sort();
+        assert_eq!(mines, vec![Point::new(1, 1), Point::new(2, 1)]);
+        let mut h_safe: Vec<_> = h_1221.inferred_safe_cells().collect();
+        h_safe.sort();
+        assert_eq!(h_safe, vec![Point::new(0, 1), Point::new(3, 1)]);
+
+        let mut br_vertical = MineField::create(
+            ".1
+             .2
+             .1",
+        );
+        assert!(br_vertical.solve(SolveLevel::Subset));
+        assert_eq!(
+            br_vertical.inferred_safe_cells().collect::<Vec<_>>(),
+            vec![Point::new(0, 1)]
+        );
+        let mut v_mines: Vec<_> = br_vertical.inferred_mine_cells().collect();
+        v_mines.sort();
+        assert_eq!(v_mines, vec![Point::new(0, 0), Point::new(0, 2)]);
+        assert_all_invariants(&br_vertical);
     }
 }

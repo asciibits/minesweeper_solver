@@ -24,26 +24,26 @@ const SOLUTION_COUNTS: IndexArray<BucketIdx, u8, 16> =
     IndexArray::new([1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 21, 28, 35, 56, 70]);
 
 impl<T: BitWord> SolutionCountQueue<T> {
-    // these are the unique values of all nCk values for 1 <= k <= n <= 8
-    const SOL_COUNT_TO_BUCKET: [BucketIdx; 71] = {
-        let mut result = [BucketIdx::NONE; 71];
-        let counts = SOLUTION_COUNTS.as_array();
-        let mut i = 0;
-        while i < counts.len() {
-            result[counts[i] as usize] = BucketIdx(i as u8);
-            i += 1;
-        }
-        result
-    };
-
     #[inline]
     fn bucket_index(solution_count: u8) -> BucketIdx {
+        // these are the unique values of all nCk values for 1 <= k <= n <= 8
+        static SOL_COUNT_TO_BUCKET: [BucketIdx; 71] = const {
+            let mut result = [BucketIdx::NONE; 71];
+            let counts = SOLUTION_COUNTS.as_array();
+            let mut i = 0;
+            while i < counts.len() {
+                result[counts[i] as usize] = BucketIdx(i as u8);
+                i += 1;
+            }
+            result
+        };
+
         debug_assert!(
-            (solution_count as usize) < Self::SOL_COUNT_TO_BUCKET.len()
-                && Self::SOL_COUNT_TO_BUCKET[solution_count as usize] != BucketIdx::NONE,
+            (solution_count as usize) < SOL_COUNT_TO_BUCKET.len()
+                && SOL_COUNT_TO_BUCKET[solution_count as usize] != BucketIdx::NONE,
             "invalid solution_count {solution_count}: expected valid C(n, k) in 1..=70"
         );
-        Self::SOL_COUNT_TO_BUCKET[solution_count as usize]
+        SOL_COUNT_TO_BUCKET[solution_count as usize]
     }
 
     pub(super) fn new(unsolved_cells: &IndexBox<UnsolvedIdx, UnsolvedCell<T>>) -> Self {

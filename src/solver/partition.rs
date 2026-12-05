@@ -112,8 +112,7 @@ impl Partition {
     ///
     /// Postconditions:
     /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` steps.
-    /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0`
-    ///   steps.
+    /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0` steps.
     /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts
     ///   `dfs_steps.saturating_mul(WORK_PER_DFS_STEP)` work units (and any timeout flag) from
     ///   `budget`, and caches partial tallies if any search occurred.
@@ -482,7 +481,7 @@ impl<T: BitWord + TallyCount + FixedStackBuf> BitSetPartitionSolver<T> {
         let mut unsolved_vec = Vec::with_capacity(opened_members.len());
         for &opened_idx in opened_members.iter() {
             let cell = cells[opened_idx];
-            let remaining = cell.value.remaining_mines(cell.neighbors);
+            let remaining = cell.remaining_mines();
             let unknown_count = cell.neighbors.unknown().len();
             debug_assert!(
                 remaining > 0 && (remaining as u8) < unknown_count,
@@ -1371,8 +1370,8 @@ mod tests {
                 value: crate::CellValue::Opened(2),
             })
             .unwrap();
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        field.solve(crate::SolveLevel::Basic);
+        build_partitions_after_basic(&mut field);
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
     }
@@ -1404,7 +1403,7 @@ mod tests {
             .iter()
             .map(|&opened_idx| {
                 let cell = field.cells[opened_idx];
-                let missing = cell.value.remaining_mines(cell.neighbors) as u8;
+                let missing = cell.remaining_mines() as u8;
                 let mut mask = 0u32;
                 for n_idx in
                     opened_idx.neighbor_iter(&field.neighbor_offsets, cell.neighbors.unknown())
@@ -1437,11 +1436,29 @@ mod tests {
         expected
     }
 
+    /// Materializes `Basic`-reduced partitions without running `Subset` so `BitSetPartitionSolver`
+    /// tests can exercise partition patterns that `Subset` would otherwise solve beforehand.
+    fn build_partitions_after_basic(field: &mut MineField) {
+        field.solve(crate::SolveLevel::Basic);
+        while let Some(crate::solver::cell::IndexedCell { idx, cell }) =
+            field.subset_queue.pop(&mut field.cells)
+        {
+            if cell.value.is_opened()
+                && (!cell.neighbors.unknown().is_empty()
+                    || cell
+                        .flags
+                        .is_marked_mask(crate::solver::FlagMask::IN_PARTITION.mask()))
+            {
+                field.partition_dirty_queue.push(&mut field.cells, idx);
+            }
+        }
+        field.partition();
+    }
+
     fn assert_partition_matches_oracle(field: &mut MineField) {
         use std::collections::{BTreeMap, HashSet};
 
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        build_partitions_after_basic(field);
         let mut partitions = std::mem::take(&mut field.partitions);
         assert!(
             !partitions.is_empty(),
@@ -1543,15 +1560,14 @@ mod tests {
 
     #[test]
     fn test_bitset_partition_solver_unsatisfiable_partition_has_no_solutions() {
-        // Every opened cell is locally consistent (1<3, 1<3, 1<3, 2<3) so basic solving makes no progress,
-        // yet N+S = 3 != W+E = 2 has zero valid global solutions.
+        // Every opened cell is locally consistent (1<3, 1<3, 1<3, 2<3) so basic solving makes no
+        // progress, yet N+S = 3 != W+E = 2 has zero valid global solutions.
         let mut field = MineField::create(
             ".1.
              1.1
              .2.",
         );
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        build_partitions_after_basic(&mut field);
         assert_eq!(field.partitions.len(), 1);
         assert_partition_matches_oracle(&mut field);
         let stats = field.partitions.values().next().unwrap().stats().unwrap();
@@ -1568,8 +1584,7 @@ mod tests {
         let width = 71usize;
         let spec = format!("{}\n{}", "1".repeat(width), ".".repeat(width));
         let mut field = MineField::create(&spec);
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        build_partitions_after_basic(&mut field);
         assert_eq!(field.partitions.len(), 1);
 
         let partition = field.partitions.values_mut().next().unwrap();
@@ -1636,8 +1651,7 @@ mod tests {
              .42324.
              *.*.*.*",
         );
-        max_sibling_field.solve(crate::SolveLevel::Subset);
-        max_sibling_field.partition();
+        build_partitions_after_basic(&mut max_sibling_field);
         assert_eq!(max_sibling_field.partitions.len(), 1);
         let center_idx = max_sibling_field.cell_idx(Point { x: 3, y: 3 });
         let partition = max_sibling_field.partitions.values_mut().next().unwrap();
@@ -1694,8 +1708,7 @@ mod tests {
             .join("\n");
 
         let mut field = MineField::create(&spec);
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        build_partitions_after_basic(&mut field);
         assert_eq!(field.partitions.len(), 1);
         let partition = field.partitions.values_mut().next().unwrap();
         assert_eq!(partition.opened_members.len(), 39);
@@ -1731,8 +1744,7 @@ mod tests {
         // Direct work limit 0 and partial-work rollback of `locked_empty`, plus
         // `visit_forced_cells`.
         let mut field = MineField::create("121\n...");
-        field.solve(crate::SolveLevel::Subset);
-        field.partition();
+        build_partitions_after_basic(&mut field);
         let part = field.partitions.values_mut().next().unwrap();
         let mut budget0 = SolveBudget::from_work(0);
         let (outcome0, steps0) = part.solve_with_budget(
