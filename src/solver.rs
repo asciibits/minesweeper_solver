@@ -60,7 +60,9 @@ pub use probability::{CellProbability, FrontierCell};
 ///   [`MineField::solve`] with a target [`SolveLevel`] (such as [`SolveLevel::Basic`]); use their
 ///   `_with_timeout` or `_with_options` variants when bounding wall-clock time or algorithmic work.
 ///   These skip calculating probability distributions and populate
-///   [`MineField::inferred_safe_cells`] and [`MineField::inferred_mine_cells`].
+///   [`MineField::inferred_safe_cells`] and [`MineField::inferred_mine_cells`] (check
+///   [`MineField::has_inferred_safe_cells`], [`MineField::has_inferred_mine_cells`], or
+///   [`MineField::has_inferred_cells`] for constant-time existence queries).
 /// - **When probabilities are needed (e.g., to pick the safest guess):** Call
 ///   [`MineField::calculate_probabilities`] (or [`MineField::calculate_probabilities_with_timeout`]
 ///   / [`MineField::calculate_probabilities_with_options`] to bound latency or algorithmic work),
@@ -762,6 +764,17 @@ impl MineField {
         })
     }
 
+    /// Returns `true` if any unknown cell is currently deduced as safe ([`InferredValue::Safe`])
+    /// without draining [`MineField::inferred_safe_cells`].
+    #[inline]
+    pub fn has_inferred_safe_cells(&self) -> bool {
+        if self.dirty_cleared {
+            self.inferred_safe_cells().next().is_some()
+        } else {
+            !self.cleared_cells.is_empty()
+        }
+    }
+
     /// Returns an iterator over unknown [`Point`] coordinates currently deduced as safe
     /// ([`InferredValue::Safe`]).
     pub fn inferred_safe_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
@@ -779,6 +792,17 @@ impl MineField {
             .saturating_add(self.global_inferred.len() as u32)
     }
 
+    /// Returns `true` if any unknown cell is currently deduced as a mine ([`InferredValue::Mine`])
+    /// without draining [`MineField::inferred_mine_cells`].
+    #[inline]
+    pub fn has_inferred_mine_cells(&self) -> bool {
+        if self.dirty_flagged {
+            self.inferred_mine_cells().next().is_some()
+        } else {
+            !self.flagged_cells.is_empty()
+        }
+    }
+
     /// Returns an iterator over unknown [`Point`] coordinates currently deduced as mines
     /// ([`InferredValue::Mine`]).
     pub fn inferred_mine_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
@@ -786,6 +810,13 @@ impl MineField {
             .iter()
             .filter(|&&idx| self.cells[idx].value == CellValue::FLAGGED)
             .map(|&idx| self.coordinates(idx))
+    }
+
+    /// Returns `true` if any unknown cell is currently deduced as either safe or a mine
+    /// ([`MineField::has_inferred_safe_cells`] or [`MineField::has_inferred_mine_cells`]).
+    #[inline]
+    pub fn has_inferred_cells(&self) -> bool {
+        self.has_inferred_safe_cells() || self.has_inferred_mine_cells()
     }
 
     /// Returns an iterator over contradictory opened cell [`Point`] coordinates currently on the
@@ -1086,7 +1117,7 @@ impl MineField {
     ) -> (bool, bool, bool, bool) {
         if pass_opts.early_exit_on_safe
             && self.basic_queue.is_empty()
-            && self.inferred_safe_cells().next().is_some()
+            && self.has_inferred_safe_cells()
         {
             let complete = match level {
                 SolveLevel::Basic => true,
@@ -1104,7 +1135,7 @@ impl MineField {
                 false,
                 true,
                 false,
-                prefix.found_safe || self.inferred_safe_cells().next().is_some(),
+                prefix.found_safe || self.has_inferred_safe_cells(),
             );
         }
         if pass_opts.early_exit_on_safe && prefix.found_safe {
@@ -1122,7 +1153,7 @@ impl MineField {
                 true,
                 false,
                 false,
-                prefix.found_safe || self.inferred_safe_cells().next().is_some(),
+                prefix.found_safe || self.has_inferred_safe_cells(),
             );
         }
         if let Some(summary) = self.cached_complete_summary() {
@@ -1130,7 +1161,7 @@ impl MineField {
                 summary.is_complete(),
                 false,
                 summary.skipped_too_large > 0,
-                self.inferred_safe_cells().next().is_some(),
+                self.has_inferred_safe_cells(),
             );
         }
 
@@ -1207,7 +1238,7 @@ impl MineField {
                 false,
                 true,
                 false,
-                prefix.found_safe || self.inferred_safe_cells().next().is_some(),
+                prefix.found_safe || self.has_inferred_safe_cells(),
             );
         }
 
@@ -1218,7 +1249,7 @@ impl MineField {
                 summary.is_complete(),
                 false,
                 summary.skipped_too_large > 0,
-                self.inferred_safe_cells().next().is_some(),
+                self.has_inferred_safe_cells(),
             );
         }
 
@@ -1304,7 +1335,7 @@ impl MineField {
                     summary.interrupted = 1;
                 }
                 SolvePassOutcome {
-                    found_safe: basic.found_safe || self.inferred_safe_cells().next().is_some(),
+                    found_safe: basic.found_safe || self.has_inferred_safe_cells(),
                     made_progress: basic.made_progress,
                     exited_early: false,
                     summary,
@@ -1740,7 +1771,7 @@ impl MineField {
             self.complete_logical_summary = None;
         }
         SolvePassOutcome {
-            found_safe: found_cleared || self.inferred_safe_cells().next().is_some(),
+            found_safe: found_cleared || self.has_inferred_safe_cells(),
             made_progress,
             exited_early,
             summary,
@@ -3464,6 +3495,7 @@ mod tests {
         assert_eq!(field.unknown_count, unknown);
         assert_eq!(field.known_mine_count, known_mine);
         assert_eq!(field.wall_count, wall);
+        assert!(!field.dirty_cleared && !field.dirty_flagged);
         let border_pad = field.width_with_border + 1;
         let end = field.interior_end();
         let expected_exterior = (border_pad..end.val())
@@ -6487,5 +6519,89 @@ mod tests {
         v_mines.sort();
         assert_eq!(v_mines, vec![Point::new(0, 0), Point::new(0, 2)]);
         assert_all_invariants(&br_vertical);
+    }
+
+    #[test]
+    fn test_triple_cell_constraint_solve() {
+        let mut field = MineField::create(
+            "01.
+             12.
+             ...",
+        );
+        assert!(field.solve(SolveLevel::Subset));
+        assert!(!field.has_inferred_cells());
+        assert!(!field.has_inferred_safe_cells());
+        assert!(!field.has_inferred_mine_cells());
+
+        assert!(field.solve(SolveLevel::Complete));
+        assert!(field.has_inferred_cells());
+        assert!(field.has_inferred_safe_cells());
+        assert!(!field.has_inferred_mine_cells());
+        assert_eq!(
+            field.inferred_safe_cells().collect::<Vec<_>>(),
+            vec![Point::new(2, 2)]
+        );
+        assert_all_invariants(&field);
+    }
+
+    #[test]
+    fn test_has_inferred_cells_queries() {
+        // Unsolved ambiguous board reports no inferences.
+        let mut ambiguous = MineField::create("1.\n..");
+        assert!(ambiguous.solve(SolveLevel::Complete));
+        assert!(!ambiguous.has_inferred_safe_cells());
+        assert!(!ambiguous.has_inferred_mine_cells());
+        assert!(!ambiguous.has_inferred_cells());
+
+        // Mine-only deduction sets `has_inferred_mine_cells` and `has_inferred_cells` only.
+        let mut mine_only = MineField::create("1.\n@@");
+        assert!(mine_only.solve(SolveLevel::Basic));
+        assert!(!mine_only.has_inferred_safe_cells());
+        assert!(mine_only.has_inferred_mine_cells());
+        assert!(mine_only.has_inferred_cells());
+        // Confirming the flagged mine clears pending inferred mine queries.
+        mine_only
+            .set_cell(crate::Cell {
+                point: Point::new(1, 0),
+                value: UserCellValue::Mine,
+            })
+            .unwrap();
+        assert!(!mine_only.has_inferred_mine_cells());
+        assert!(!mine_only.has_inferred_cells());
+        assert_all_invariants(&mine_only);
+
+        // Safe-only deduction sets `has_inferred_safe_cells` and `has_inferred_cells` only.
+        let mut safe_only = MineField::create("0.");
+        assert!(safe_only.solve(SolveLevel::Basic));
+        assert!(safe_only.has_inferred_safe_cells());
+        assert!(!safe_only.has_inferred_mine_cells());
+        assert!(safe_only.has_inferred_cells());
+        // Opening the deduced safe cell clears pending inferred safe queries.
+        safe_only
+            .set_cell(crate::Cell {
+                point: Point::new(1, 0),
+                value: UserCellValue::Opened(0),
+            })
+            .unwrap();
+        assert!(!safe_only.has_inferred_safe_cells());
+        assert!(!safe_only.has_inferred_cells());
+        assert_all_invariants(&safe_only);
+
+        // Both safe and mine inferences (including Subset deductions) are reported and reverted
+        // cleanly on conflicting edits.
+        let mut both = MineField::create("121\n...");
+        assert!(both.solve(SolveLevel::Subset));
+        assert!(both.has_inferred_safe_cells());
+        assert!(both.has_inferred_mine_cells());
+        assert!(both.has_inferred_cells());
+        both.set_cell(crate::Cell {
+            point: Point::new(0, 0),
+            value: UserCellValue::Unknown,
+        })
+        .unwrap();
+        assert!(!both.has_inferred_safe_cells());
+        assert!(both.solve(SolveLevel::Basic));
+        assert!(!both.has_inferred_cells());
+        assert_all_invariants(&both);
     }
 }
