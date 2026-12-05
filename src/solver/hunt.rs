@@ -7,8 +7,8 @@ use std::{
 
 use crate::CellValue;
 use crate::solver::{
-    Board, InferenceStats, MineField, Point, SolveBudget, SolveLevel, SolveOptions, SolverError,
-    game::Game, utils::splitmix64,
+    Board, DifficultyLevel, InferenceStats, LevelGranularity, MineField, Point, SolveBudget,
+    SolveOptions, SolverError, game::Game, utils::splitmix64,
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
@@ -16,25 +16,25 @@ const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Requires the board to be completely solvable without guessing from the starting position
-/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum per-[`SolveLevel`] cell
+/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum per-[`DifficultyLevel`] cell
 /// inference counts via [`HuntCriteria::with_min_inferences`].
 ///
 /// # Examples
 ///
 /// ```
-/// use minesweeper_solver::{HuntCriteria, SolveLevel};
+/// use minesweeper_solver::{DifficultyLevel, HuntCriteria};
 ///
-/// // No-guess board with at least 4 Subset inferences and 2 Complete inferences:
+/// // No-guess board with at least 4 Pair inferences and 2 Complex inferences:
 /// let criteria = HuntCriteria::no_guess()
-///     .with_min_inferences(SolveLevel::Subset, 4)
-///     .with_min_inferences(SolveLevel::Complete, 2);
-/// assert_eq!(criteria.min_inferences(SolveLevel::Subset), 4);
-/// assert_eq!(criteria.min_inferences(SolveLevel::Complete), 2);
+///     .with_min_inferences(DifficultyLevel::Pair, 4)
+///     .with_min_inferences(DifficultyLevel::Complex, 2);
+/// assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
+/// assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 2);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HuntCriteria {
-    min_inferences: [u32; SolveLevel::COUNT],
+    min_inferences: [u32; DifficultyLevel::COUNT],
 }
 
 impl HuntCriteria {
@@ -43,7 +43,7 @@ impl HuntCriteria {
     #[inline]
     pub const fn no_guess() -> Self {
         Self {
-            min_inferences: [0; SolveLevel::COUNT],
+            min_inferences: [0; DifficultyLevel::COUNT],
         }
     }
 
@@ -51,15 +51,26 @@ impl HuntCriteria {
     /// from the configured starting position.
     #[inline]
     #[must_use]
-    pub const fn with_min_inferences(mut self, level: SolveLevel, min: u32) -> Self {
+    pub const fn with_min_inferences(mut self, level: DifficultyLevel, min: u32) -> Self {
         self.min_inferences[level.index()] = min;
         self
     }
 
     /// Returns the configured minimum cell inference count required at `level`.
     #[inline]
-    pub const fn min_inferences(&self, level: SolveLevel) -> u32 {
+    pub const fn min_inferences(&self, level: DifficultyLevel) -> u32 {
         self.min_inferences[level.index()]
+    }
+
+    #[inline]
+    pub(super) const fn level_granularity(&self) -> LevelGranularity {
+        if self.min_inferences[DifficultyLevel::TripleLinear.index()] > 0
+            || self.min_inferences[DifficultyLevel::TripleCoupled.index()] > 0
+        {
+            LevelGranularity::Detailed
+        } else {
+            LevelGranularity::Fast
+        }
     }
 
     #[inline]
@@ -75,7 +86,13 @@ impl HuntCriteria {
 
     #[inline]
     fn matches(&self, stats: &InferenceStats) -> bool {
-        let levels = [SolveLevel::Basic, SolveLevel::Subset, SolveLevel::Complete];
+        let levels = [
+            DifficultyLevel::Basic,
+            DifficultyLevel::Pair,
+            DifficultyLevel::TripleLinear,
+            DifficultyLevel::TripleCoupled,
+            DifficultyLevel::Complex,
+        ];
         levels
             .into_iter()
             .all(|level| stats.count(level) >= self.min_inferences[level.index()])
@@ -83,7 +100,13 @@ impl HuntCriteria {
 
     #[inline]
     fn remaining_deficit(&self, stats: &InferenceStats) -> u32 {
-        let levels = [SolveLevel::Basic, SolveLevel::Subset, SolveLevel::Complete];
+        let levels = [
+            DifficultyLevel::Basic,
+            DifficultyLevel::Pair,
+            DifficultyLevel::TripleLinear,
+            DifficultyLevel::TripleCoupled,
+            DifficultyLevel::Complex,
+        ];
         levels
             .into_iter()
             .map(|level| self.min_inferences[level.index()].saturating_sub(stats.count(level)))
@@ -157,7 +180,7 @@ impl HuntedBoard {
         self.attempts
     }
 
-    /// Per-[`SolveLevel`] inference statistics recorded while solving this board from
+    /// Per-[`DifficultyLevel`] inference statistics recorded while solving this board from
     /// [`Self::start`].
     #[inline]
     pub const fn inference_stats(&self) -> &InferenceStats {
@@ -587,8 +610,8 @@ enum CandidateEval {
 /// - `start` has a mine-free 3×3 neighborhood (`Opened(0)`).
 ///
 /// # Exit Postconditions
-/// - Returns `Qualified(inference_stats)` if `game` reaches `is_won()` using
-///   [`SolveLevel::Complete`] without guessing and meets all [`HuntCriteria`] thresholds.
+/// - Returns `Qualified(inference_stats)` if `game` reaches `is_won()` without guessing and meets
+///   all [`HuntCriteria`] thresholds.
 /// - Returns `Rejected` if the candidate stalls (requires a guess) or can no longer satisfy
 ///   `criteria` before `budget` expires.
 /// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
@@ -603,6 +626,7 @@ fn eval_candidate(
     inferred: &mut Vec<Point>,
     budget: &mut SolveBudget,
 ) -> CandidateEval {
+    let granularity = criteria.level_granularity();
     game.expand_points([start]);
     for _ in 0..max_rounds {
         let field = game.mine_field();
@@ -626,8 +650,7 @@ fn eval_candidate(
         inferred.clear();
         inferred.extend(field.inferred_safe_cells());
         if inferred.is_empty() {
-            let (found_safe, interrupted) =
-                field.solve_until_safe_with_budget(SolveLevel::Complete, budget);
+            let (found_safe, interrupted) = field.solve_until_safe_with_budget(granularity, budget);
             if interrupted {
                 return CandidateEval::Interrupted;
             }
@@ -650,7 +673,10 @@ fn eval_candidate(
 mod tests {
     use super::*;
 
-    fn verify_no_guess_playable(board: &HuntedBoard) {
+    fn verify_no_guess_playable_with_granularity(
+        board: &HuntedBoard,
+        granularity: LevelGranularity,
+    ) {
         assert_eq!(board.cell_value(board.start()), CellValue::Opened(0));
         assert_eq!(board.mines().count(), board.mine_count() as usize);
 
@@ -663,7 +689,11 @@ mod tests {
             let mut safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
             if safe.is_empty() {
                 assert!(
-                    game.mine_field().solve_until_safe(SolveLevel::Complete),
+                    game.mine_field()
+                        .solve_until_safe_with_options(
+                            SolveOptions::new().with_level_granularity(granularity)
+                        )
+                        .has_safe_cell(),
                     "hunted board stalled and required a guess"
                 );
                 safe = game.mine_field().inferred_safe_cells().collect();
@@ -675,6 +705,10 @@ mod tests {
             game.expand_points(safe);
         }
         assert_eq!(game.mine_field().inference_stats(), board.inference_stats());
+    }
+
+    fn verify_no_guess_playable(board: &HuntedBoard) {
+        verify_no_guess_playable_with_granularity(board, LevelGranularity::Fast);
     }
 
     #[test]
@@ -854,20 +888,33 @@ mod tests {
     #[test]
     fn test_hunt_criteria_min_inferences_by_level_and_validation() {
         let criteria = HuntCriteria::no_guess()
-            .with_min_inferences(SolveLevel::Subset, 4)
-            .with_min_inferences(SolveLevel::Complete, 2);
-        assert_eq!(criteria.min_inferences(SolveLevel::Basic), 0);
-        assert_eq!(criteria.min_inferences(SolveLevel::Subset), 4);
-        assert_eq!(criteria.min_inferences(SolveLevel::Complete), 2);
+            .with_min_inferences(DifficultyLevel::Pair, 4)
+            .with_min_inferences(DifficultyLevel::Complex, 2);
+        assert_eq!(criteria.min_inferences(DifficultyLevel::Basic), 0);
+        assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
+        assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 2);
+        assert_eq!(criteria.level_granularity(), LevelGranularity::Fast);
         assert_ne!(criteria, HuntCriteria::no_guess());
 
-        // Hunt a 16x16/40 board with at least 4 Subset inferences and 2 Complete inferences.
+        // Hunt a 16x16/40 board with at least 4 Pair inferences and 2 Complex inferences.
         let mut hunter = BoardHunter::new(16, 16, 40, criteria).unwrap();
         let start = Point::new(8, 8);
         let board_a = hunter.hunt_with_seed(start, 42).unwrap();
-        assert!(board_a.inference_stats().count(SolveLevel::Subset) >= 4);
-        assert!(board_a.inference_stats().count(SolveLevel::Complete) >= 2);
+        assert!(board_a.inference_stats().count(DifficultyLevel::Pair) >= 4);
+        assert!(board_a.inference_stats().count(DifficultyLevel::Complex) >= 2);
         verify_no_guess_playable(&board_a);
+
+        // Requesting TripleLinear automatically enables Detailed attribution granularity during hunting.
+        let triple_criteria = HuntCriteria::no_guess()
+            .with_min_inferences(DifficultyLevel::TripleLinear, 1);
+        assert_eq!(
+            triple_criteria.level_granularity(),
+            LevelGranularity::Detailed
+        );
+        let mut triple_hunter = BoardHunter::new(16, 16, 40, triple_criteria).unwrap();
+        let triple_board = triple_hunter.hunt_with_seed(start, 7).unwrap();
+        assert!(triple_board.inference_stats().count(DifficultyLevel::TripleLinear) >= 1);
+        verify_no_guess_playable_with_granularity(&triple_board, LevelGranularity::Detailed);
 
         let mut hunter_b = BoardHunter::new(16, 16, 40, criteria).unwrap();
         let board_b = hunter_b.hunt_with_seed(start, 42).unwrap();
@@ -886,8 +933,8 @@ mod tests {
             4,
             1,
             HuntCriteria::no_guess()
-                .with_min_inferences(SolveLevel::Subset, 5)
-                .with_min_inferences(SolveLevel::Complete, 3),
+                .with_min_inferences(DifficultyLevel::Pair, 5)
+                .with_min_inferences(DifficultyLevel::Complex, 3),
         )
         .unwrap();
         assert_eq!(
@@ -902,8 +949,8 @@ mod tests {
 
         too_high.set_criteria(
             HuntCriteria::no_guess()
-                .with_min_inferences(SolveLevel::Subset, u32::MAX)
-                .with_min_inferences(SolveLevel::Complete, 1),
+                .with_min_inferences(DifficultyLevel::Pair, u32::MAX)
+                .with_min_inferences(DifficultyLevel::Complex, 1),
         );
         assert_eq!(
             too_high.hunt_with_seed(Point::new(1, 1), 0),
@@ -920,7 +967,7 @@ mod tests {
             4,
             4,
             0,
-            HuntCriteria::no_guess().with_min_inferences(SolveLevel::Basic, 1),
+            HuntCriteria::no_guess().with_min_inferences(DifficultyLevel::Basic, 1),
         )
         .unwrap();
         assert_eq!(

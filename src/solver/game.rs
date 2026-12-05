@@ -664,7 +664,7 @@ impl Display for Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SolveLevel;
+    use crate::solver::SolveDepth;
     use crate::solver::CellValue;
     #[cfg(any(debug_assertions, feature = "debug-playthrough"))]
     use crate::solver::display::ColoredMineField;
@@ -790,7 +790,7 @@ mod tests {
         // leaving only (3, 2) unexposed (and inferred as Mine once the Basic solver runs!)
         builder.expand_points([Point { x: 0, y: 0 }]);
         let mut field = builder.into_mine_field();
-        field.solve(SolveLevel::Basic);
+        field.solve_depth(SolveDepth::Basic);
         for y in 0..3 {
             for x in 0..4 {
                 let pt = Point { x, y };
@@ -1165,7 +1165,7 @@ mod tests {
                 .reset_random_with_zero_region(22, start_pt, || rng.next_u64())
                 .unwrap();
             builder.expand_points([start_pt]);
-            builder.field.solve(SolveLevel::Basic);
+            builder.field.solve_depth(SolveDepth::Basic);
             validate_incremental_field(&builder.field, &mut validation_metrics);
 
             // Step through incremental playthrough, validating against rebuild_from_scratch at each
@@ -1179,7 +1179,7 @@ mod tests {
                 } else {
                     break;
                 }
-                builder.field.solve(SolveLevel::Basic);
+                builder.field.solve_depth(SolveDepth::Basic);
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
 
@@ -1196,7 +1196,7 @@ mod tests {
                 .collect();
             if !revert_pts.is_empty() {
                 builder.field.set_cells(revert_pts).unwrap();
-                builder.field.solve(SolveLevel::Basic);
+                builder.field.solve_depth(SolveDepth::Basic);
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
         }
@@ -1243,7 +1243,7 @@ mod tests {
         // safe_frontier_hint returns None
         let mut solved_builder = Game::from_spec("...");
         solved_builder.expose_points([Point { x: 0, y: 0 }]);
-        solved_builder.mine_field().solve(SolveLevel::Basic);
+        solved_builder.mine_field().solve_depth(SolveDepth::Basic);
         assert_eq!(solved_builder.safe_frontier_hint(), None);
     }
 
@@ -1316,7 +1316,7 @@ mod tests {
             }
             let mut inferred: Vec<_> = game.field.inferred_safe_cells().collect();
             if inferred.is_empty() {
-                if game.field.solve_until_safe(SolveLevel::Complete) {
+                if game.field.solve_until_safe() {
                     inferred = game.field.inferred_safe_cells().collect();
                 } else {
                     game.field.calculate_probabilities();
@@ -1526,7 +1526,7 @@ mod tests {
             }
 
             let mut inferred: Vec<_> = game.field.inferred_safe_cells().collect();
-            if inferred.is_empty() && game.field.solve_until_safe(SolveLevel::Complete) {
+            if inferred.is_empty() && game.field.solve_until_safe() {
                 inferred = game.field.inferred_safe_cells().collect();
             }
             if inferred.is_empty() {
@@ -1616,8 +1616,8 @@ mod tests {
             .map(UserCell::from)
             .collect();
         fresh.set_cells(revealed).unwrap();
-        fresh.solve_until_safe(SolveLevel::Complete);
-        builder.mine_field().solve_until_safe(SolveLevel::Complete);
+        fresh.solve_until_safe();
+        builder.mine_field().solve_until_safe();
 
         let mut actual_cleared: Vec<_> = builder.mine_field().inferred_safe_cells().collect();
         let mut expected_cleared: Vec<_> = fresh.inferred_safe_cells().collect();
@@ -1784,7 +1784,7 @@ mod tests {
             game.reset_random_with_zero_region_seed(99, pt, seed)?;
             game.expand_points([pt]);
             loop {
-                game.field.solve(SolveLevel::Subset);
+                game.field.solve_depth(SolveDepth::Pair);
                 if game.field.is_won() {
                     // completed without finding candidate - keep searching
                     continue 'game;
@@ -1792,8 +1792,8 @@ mod tests {
                 inferred.clear();
                 inferred.extend(game.field.inferred_safe_cells());
                 if inferred.is_empty() {
-                    // at a point where Subset solving is insufficient. Check complete
-                    game.field.solve(SolveLevel::Complete);
+                    // at a point where Pair solving is insufficient. Check complete
+                    game.field.solve();
                     inferred.extend(game.field.inferred_safe_cells());
                     if inferred.is_empty() {
                         // not a no-guess board, abandon

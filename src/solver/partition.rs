@@ -22,7 +22,7 @@ define_u8_idx! {
 /// Abstract work units charged per DFS recursion/pop step in [`BitSetPartitionSolver`].
 ///
 /// Calibrated so `1` work unit corresponds to roughly `2.5–3 ns` (~10–20 CPU cycles) in optimized
-/// release builds, equalizing a ~40 ns DFS step (`16` units) with [`SolveLevel::Basic`]
+/// release builds, equalizing a ~40 ns DFS step (`16` units) with [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)
 /// checks (`1` unit) and neighbor inferences (`2` units).
 pub(super) const WORK_PER_DFS_STEP: u64 = 16;
 
@@ -105,7 +105,7 @@ impl Partition {
     /// stats and returning `(outcome, dfs_steps)`.
     ///
     /// Each DFS step charges [`WORK_PER_DFS_STEP`] (`16`) abstract work units against `budget`
-    /// (~2.5–3 ns per unit, equalized with [`SolveLevel::Basic`](super::SolveLevel::Basic)).
+    /// (~2.5–3 ns per unit, equalized with [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)).
     ///
     /// Preconditions:
     /// - Every opened member is unreduced (`0 < remaining < unknown_count`).
@@ -365,7 +365,7 @@ impl PartitionStatsByMineCount {
                 if is_cleared {
                     CellValue::CLEARED
                 } else {
-                    CellValue::FLAGGED
+                    CellValue::INF_MINE
                 },
             );
         }
@@ -1326,7 +1326,7 @@ mod tests {
                     .....
                     1...1";
         let mut field = MineField::create(spec);
-        field.solve(crate::SolveLevel::Subset);
+        field.solve_depth(crate::solver::SolveDepth::Pair);
         field.partition();
         assert!(!field.partitions.is_empty());
         let orig_partition_count = field.partitions.len();
@@ -1370,7 +1370,7 @@ mod tests {
                 value: crate::CellValue::Opened(2),
             })
             .unwrap();
-        field.solve(crate::SolveLevel::Basic);
+        field.solve_depth(crate::solver::SolveDepth::Basic);
         build_partitions_after_basic(&mut field);
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
@@ -1436,10 +1436,10 @@ mod tests {
         expected
     }
 
-    /// Materializes `Basic`-reduced partitions without running `Subset` so `BitSetPartitionSolver`
-    /// tests can exercise partition patterns that `Subset` would otherwise solve beforehand.
+    /// Materializes `Basic`-reduced partitions without running `Pair` so `BitSetPartitionSolver`
+    /// tests can exercise partition patterns that `Pair` would otherwise solve beforehand.
     fn build_partitions_after_basic(field: &mut MineField) {
-        field.solve(crate::SolveLevel::Basic);
+        field.solve_depth(crate::solver::SolveDepth::Basic);
         while let Some(crate::solver::cell::IndexedCell { idx, cell }) =
             field.subset_queue.pop(&mut field.cells)
         {

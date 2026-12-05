@@ -2,7 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point, SolveLevel};
+use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
@@ -22,7 +22,6 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             .reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
             .unwrap();
         builder.expand_points([start_pt]);
-        builder.mine_field().solve(SolveLevel::Basic);
         if builder.safe_frontier_hint().is_some() {
             boards.push(builder.mine_field().clone());
         }
@@ -115,7 +114,6 @@ fn create_random_strip_boards(
         // Rows 0 and 1 are mine-free, so expanding (0, 0) reveals the full top strip plus any
         // connected zero pockets extending into rows 2+.
         builder.expand_points([Point { x: 0, y: 0 }]);
-        builder.mine_field().solve(SolveLevel::Basic);
 
         let (opened, unknown) = count_active_frontier_cells(builder.mine_field());
         if opened <= 128 && unknown <= 128 && builder.safe_frontier_hint().is_some() {
@@ -149,22 +147,14 @@ fn create_midgame_dense_boards(
         game.expand_points([start_pt]);
 
         while boards.len() < count {
-            game.mine_field().solve(SolveLevel::Basic);
-            let inferred: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
-            if !inferred.is_empty() {
-                game.expand_points(inferred);
-                continue;
-            }
-
             if count_active_frontier_cells(game.mine_field()).1 >= min_frontier_unknowns
                 && game.safe_frontier_hint().is_some()
             {
                 boards.push(game.mine_field().clone());
             }
 
-            game.mine_field().calculate_probabilities();
-            let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
-            if !partition_safe.is_empty() {
+            if game.mine_field().solve_until_safe() {
+                let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
                 game.expand_points(partition_safe);
             } else if let Some(pt) = game.safe_frontier_hint() {
                 game.expand_points([pt]);
@@ -270,7 +260,6 @@ fn create_u128_strip_boards(count: usize, width: u32, height: u32) -> Vec<MineFi
 
         let mut builder = Game::from_points(width, height, mines).unwrap();
         builder.expand_points([Point { x: 0, y: 0 }]);
-        builder.mine_field().solve(SolveLevel::Basic);
         boards.push(builder.into_mine_field());
     }
 
