@@ -10,7 +10,7 @@ use std::{
 
 use crate::solver::{
     bitset::BitSetIterator,
-    grid::{DirectionSet, Point},
+    grid::{BitBoardIdx, DirectionSet, Point},
 };
 
 /// Returns the `(x, y)` [`Point`] for linear cell index `idx` in a grid of width `width`.
@@ -89,10 +89,8 @@ pub(crate) mod api {
         /// Fast single-cell deductions where all remaining unknown neighbors are forced mines or
         /// safe.
         Basic = 1,
-        /// Constraint-subset deductions across overlapping opened cells.
-        ///
-        /// Currently a placeholder that produces no additional deductions beyond
-        /// [`SolveLevel::Basic`].
+        /// Pairwise constraint-subset deductions across overlapping opened cells sharing at least
+        /// two unknown neighbors.
         Subset = 2,
         /// Exhaustive constraint solving across connected frontier regions and global mine counts
         /// (without computing marginal probabilities).
@@ -291,6 +289,19 @@ impl CellIdx {
         })
     }
 
+    pub(super) fn neighbor_dirs_iter<'a>(
+        &self,
+        offsets: &'a [i32; 8],
+        directions: DirectionSet,
+    ) -> impl Iterator<Item = (CellIdx, u8)> + use<'a> {
+        let idx = self.0 as i32;
+        BitSetIterator(directions.mask()).map(move |i| {
+            let index = idx + offsets[i as usize];
+            debug_assert!(index >= 0);
+            (CellIdx(index as u32), i)
+        })
+    }
+
     #[inline]
     #[must_use]
     pub(super) fn val(&self) -> u32 {
@@ -301,6 +312,13 @@ impl CellIdx {
     #[must_use]
     pub(super) fn inc(&self) -> Self {
         Self(self.0 + 1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn offset(&self, offset: i32) -> Self {
+        debug_assert!(self.0 as i32 > -offset);
+        Self(self.0.wrapping_add_signed(offset))
     }
 
     /// Applies an in-place XOR across all 8 neighbor [`NeighborSets`] structs using a
@@ -316,7 +334,7 @@ impl CellIdx {
         prev_value: CellValue,
         new_value: CellValue,
     ) {
-        const TOGGLE_MASKS: [[u32; 8]; 16] = {
+        static TOGGLE_MASKS: [[u32; 8]; 16] = const {
             let mut table = [[0u32; 8]; 16];
             let mut bits = 0usize;
             while bits < 16 {
@@ -374,6 +392,18 @@ impl From<CellIdx> for usize {
     }
 }
 
+impl BitBoardIdx {
+    // Given the CellIdx for the center of the grid (3, 3) and the width of the board, return the
+    // CellIdx for this GridIdx
+    #[inline]
+    pub fn cell_idx_from_center(&self, center: CellIdx, width: u32) -> CellIdx {
+        let Point { x, y } = Point::from(*self);
+        let (x, y) = (x as i32, y as i32);
+        let offset = (y - 3) * width as i32 + (x - 3);
+        center.offset(offset)
+    }
+}
+
 impl Display for CellIdx {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -397,8 +427,8 @@ impl Display for CellIdx {
 ///
 /// - `is_safe()` (test-only helper): value $\le 9$ (all opened cells `0..=8` and inferred cleared
 ///   `9`).
-/// - [`Self::is_opened`]: value $< 9$ (`0..=8`). Use [`Self::mine_count`] or [`Self::is_opened`]
-///   to identify true opened cells.
+/// - [`Self::is_opened`]: value $< 9$ (`0..=8`). Use [`Self::mine_count`] or [`Self::is_opened`] to
+///   identify true opened cells.
 /// - [`Self::is_mine`]: value $\ge 14$ (user mine `14` and inferred flag `15`).
 /// - [`Self::is_wall`]: value $== 10$ ([`Self::WALL`]).
 /// - [`Self::is_inferred`]: `value & 0b1001 == 0b1001` (matches only `9` and `15`).
@@ -639,6 +669,11 @@ impl Cell {
     #[inline]
     pub(super) fn reset_solve_level(&mut self) {
         self.solve_level = None;
+    }
+
+    #[inline]
+    pub(super) fn remaining_mines(&self) -> i8 {
+        self.value.remaining_mines(self.neighbors)
     }
 }
 

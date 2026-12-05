@@ -87,7 +87,7 @@ const DIRECTION_NAMES: [&str; 8] = ["NW", "N", "NE", "W", "E", "SW", "S", "SE"];
 ///
 /// Opposite directions use bit-reversed masks (`mask.reverse_bits()`), allowing O(1)
 /// reversal via [`Direction::reverse`].
-pub const ALL_DIRECTIONS: [Direction; 8] = [
+pub(super) const ALL_DIRECTIONS: [Direction; 8] = [
     // NW
     Direction(0b000_00_001),
     // N
@@ -107,25 +107,25 @@ pub const ALL_DIRECTIONS: [Direction; 8] = [
 ];
 
 /// North-West (`dx = -1, dy = -1`).
-pub const NW: Direction = ALL_DIRECTIONS[0];
+pub(super) const NW: Direction = ALL_DIRECTIONS[0];
 /// North (`dx = 0, dy = -1`).
-pub const N: Direction = ALL_DIRECTIONS[1];
+pub(super) const N: Direction = ALL_DIRECTIONS[1];
 /// North-East (`dx = 1, dy = -1`).
-pub const NE: Direction = ALL_DIRECTIONS[2];
+pub(super) const NE: Direction = ALL_DIRECTIONS[2];
 /// West (`dx = -1, dy = 0`).
-pub const W: Direction = ALL_DIRECTIONS[3];
+pub(super) const W: Direction = ALL_DIRECTIONS[3];
 /// East (`dx = 1, dy = 0`).
-pub const E: Direction = ALL_DIRECTIONS[4];
+pub(super) const E: Direction = ALL_DIRECTIONS[4];
 /// South-West (`dx = -1, dy = 1`).
-pub const SW: Direction = ALL_DIRECTIONS[5];
+pub(super) const SW: Direction = ALL_DIRECTIONS[5];
 /// South (`dx = 0, dy = 1`).
-pub const S: Direction = ALL_DIRECTIONS[6];
+pub(super) const S: Direction = ALL_DIRECTIONS[6];
 /// South-East (`dx = 1, dy = 1`).
-pub const SE: Direction = ALL_DIRECTIONS[7];
+pub(super) const SE: Direction = ALL_DIRECTIONS[7];
 
 /// A compact 8-bit set of [`Direction`]s representing a subset of a cell's 8 neighbors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DirectionSet(u8);
+pub(super) struct DirectionSet(u8);
 
 impl DirectionSet {
     pub const EMPTY: DirectionSet = DirectionSet(0);
@@ -206,8 +206,8 @@ impl DirectionSet {
     ///
     /// In short, this provides a way to compare two distinct point/DirectionSet pairs to see if
     /// they point at the same set of neighbors.
-    pub(super) fn normalize_in_grid(&self) -> (i8, i8, DirectionSet) {
-        const NORMALIZE_TABLE: [(u8, DirectionSet); 256] = const {
+    pub fn normalize_in_grid(&self) -> (i8, i8, DirectionSet) {
+        static NORMALIZE_TABLE: [(u8, DirectionSet); 256] = const {
             let mut table = [(0u8, DirectionSet::EMPTY); 256];
             // initialize 0 (i.e. DirectionSet::EMPTY) to have offsets 2x2, yielding a dx/dy of 0/0
             table[0] = (2u8 << 4 | 2u8, DirectionSet::EMPTY);
@@ -419,9 +419,180 @@ impl Display for DirectionSet {
     }
 }
 
+/// An 8×8 bitboard window (`(0..8, 0..8)` row-major in `u64`, with `(3, 3)` as center), used as
+/// scratch space to align [`DirectionSet`] neighborhoods and perform set operations in
+/// [`SolveLevel::Subset`](super::SolveLevel::Subset).
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) struct BitBoard(u64);
+
+impl BitBoard {
+    /// Empty 8×8 grid (`0`).
+    pub const EMPTY: BitBoard = BitBoard(0);
+    /// Single cell at the center coordinate `(3, 3)` (`GridIdx(27)`).
+    pub const CENTER: BitBoard = BitBoard(1 << 27);
+
+    /// Expands an 8-bit `DirectionSet` (`NW..SE`) into the 3×3 neighborhood anchored with its
+    /// top-left `(NW)` bit at `(0, 0)` (only bits `0..=18` can be set, so the LUT fits in `u32`).
+    #[inline]
+    fn to_8x8(directions: DirectionSet) -> u64 {
+        static DIRECTION_GRID_LOOKUP: [u32; 256] = const {
+            let mut grid = [0u32; 256];
+            let mut i = 0u32;
+            while i < 256 {
+                grid[i as usize] = (i & 0b111)
+                    | ((i & 0b1000) << 5)
+                    | ((i & 0b10000) << 6)
+                    | ((i & 0b11100000) << 11);
+                i += 1;
+            }
+            grid
+        };
+        DIRECTION_GRID_LOOKUP[directions.mask() as usize] as u64
+    }
+
+    /// Places `directions` centered at `idx`.
+    ///
+    /// `idx` must lie in the interior `6×6` (`1..=6 × 1..=6`) so the shifted `3×3` neighborhood
+    /// never wraps across 8-bit row boundaries.
+    #[inline]
+    pub fn centered_at(directions: DirectionSet, idx: BitBoardIdx) -> Self {
+        // center position can't be on a border
+        debug_assert!(idx.0 & 0x7 != 0 && idx.0 & 7 != 7 && idx.0 >= 8 && idx.0 < 56);
+        Self(Self::to_8x8(directions) << (idx.0 - 9))
+    }
+
+    /// Places `directions` centered at [`Grid::CENTER`] `(3, 3)`.
+    #[inline]
+    pub fn at_center(directions: DirectionSet) -> Self {
+        Self::centered_at(directions, BitBoardIdx(27))
+    }
+
+    /// Places `directions` centered on the neighbor at `direction_index` (`0..8`, `NW..SE`)
+    /// relative to [`Grid::CENTER`] `(3, 3)`.
+    #[inline]
+    pub fn neighbor_from_center(directions: DirectionSet, direction_index: u8) -> Self {
+        const POSITION_FOR_DIRECTION: [BitBoardIdx; 8] = [
+            BitBoardIdx(18),
+            BitBoardIdx(19),
+            BitBoardIdx(20),
+            BitBoardIdx(26),
+            BitBoardIdx(28),
+            BitBoardIdx(34),
+            BitBoardIdx(35),
+            BitBoardIdx(36),
+        ];
+        Self::centered_at(directions, POSITION_FOR_DIRECTION[direction_index as usize])
+    }
+
+    /// Returns the number of set cells in the 8×8 window.
+    #[inline]
+    pub fn len(&self) -> u8 {
+        self.0.count_ones() as u8
+    }
+
+    /// Returns `true` if no cells are set in the 8×8 window.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Iterates over all set [`GridIdx`] positions in row-major order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = BitBoardIdx> {
+        BitSetIterator(self.0).map(BitBoardIdx)
+    }
+
+    /// Returns `true` if `idx` (`0..64`) is set in the 8×8 window.
+    #[inline]
+    pub fn is_set(&self, idx: BitBoardIdx) -> bool {
+        (self.0 >> idx.0) & 1 != 0
+    }
+}
+
+impl BitAnd for BitBoard {
+    type Output = BitBoard;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        BitBoard(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for BitBoard {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl BitOr for BitBoard {
+    type Output = BitBoard;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        BitBoard(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for BitBoard {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl Sub for BitBoard {
+    type Output = BitBoard;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self::Output {
+        BitBoard(self.0 & !rhs.0)
+    }
+}
+
+impl SubAssign for BitBoard {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 &= !rhs.0;
+    }
+}
+
+impl Display for BitBoard {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for y in 0..8 {
+            write!(f, "{:2} ", y * 8)?;
+            for x in 0..8 {
+                if self.is_set(BitBoardIdx(y * 8 + x)) {
+                    write!(f, " X")?;
+                } else {
+                    write!(f, " .")?;
+                }
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bit index (`0..64`, `y * 8 + x`) within a [`Grid`].
+#[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct BitBoardIdx(u8);
+
+impl From<BitBoardIdx> for Point {
+    fn from(value: BitBoardIdx) -> Self {
+        Point {
+            x: value.0 as u32 & 0x7,
+            y: value.0 as u32 >> 3,
+        }
+    }
+}
+
+impl Display for BitBoardIdx {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A single compass direction represented by a bitmask
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub struct Direction(u8);
+pub(super) struct Direction(u8);
 
 impl Direction {
     #[inline]
@@ -510,7 +681,7 @@ impl Sub<DirectionSet> for Direction {
 
 /// An iterator over the [`Direction`]s contained in a [`DirectionSet`].
 #[derive(Debug, Clone, Copy)]
-pub struct DirectionSetIterator(BitSetIterator<u8>);
+pub(super) struct DirectionSetIterator(BitSetIterator<u8>);
 
 impl Iterator for DirectionSetIterator {
     type Item = Direction;
@@ -746,5 +917,61 @@ mod tests {
             norm_pts.sort_unstable();
             assert_eq!(norm_pts, orig_pts, "mismatch for mask {mask}");
         }
+    }
+
+    #[test]
+    fn test_grid_8x8_alignment_and_set_ops() {
+        assert!(BitBoard::EMPTY.is_empty());
+        assert_eq!(BitBoard::EMPTY.len(), 0);
+        assert!(BitBoard::CENTER.is_set(BitBoardIdx(27)));
+        assert_eq!(Point::from(BitBoardIdx(27)), Point::new(3, 3));
+
+        // Every direction placed via `at_center` matches `Point(3, 3).neighbor(d)`, and
+        // `from_center(ALL, dir_idx)` places the 8-ring around that stepped neighbor (including
+        // `Grid::CENTER`).
+        let center = Point::new(3, 3);
+        for d in ALL_DIRECTIONS {
+            let at_c = BitBoard::at_center(!!d);
+            assert_eq!(at_c.len(), 1);
+            let pt = Point::from(at_c.iter().next().unwrap());
+            assert_eq!(pt, center.neighbor(d));
+
+            let ring = BitBoard::neighbor_from_center(DirectionSet::ALL, d.index());
+            assert_eq!(ring.len(), 8);
+            assert!((ring & BitBoard::CENTER) == BitBoard::CENTER);
+            let stepped = center.neighbor(d);
+            let mut actual: Vec<_> = ring.iter().map(Point::from).collect();
+            let mut expected: Vec<_> = DirectionSet::ALL
+                .iter()
+                .map(|n| stepped.neighbor(n))
+                .collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+
+        // Verify all 256 `DirectionSet` masks preserve exact relative `(x, y)` coordinates under
+        // `at_center` and set operations (`&`, `|`, `-`).
+        for raw in 0u8..=u8::MAX {
+            let dirs = DirectionSet::from_mask(raw);
+            let grid = BitBoard::at_center(dirs);
+            assert_eq!(grid.len(), dirs.len());
+            let mut actual: Vec<_> = grid.iter().map(Point::from).collect();
+            let mut expected: Vec<_> = dirs.iter().map(|d| center.neighbor(d)).collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+
+        let union = BitBoard::at_center(NW | N) | BitBoard::at_center(N | SE);
+        assert_eq!(union, BitBoard::at_center(NW | N | SE));
+        assert_eq!(
+            union & BitBoard::at_center(N | SE),
+            BitBoard::at_center(N | SE)
+        );
+        assert_eq!(
+            union - BitBoard::at_center(!!N),
+            BitBoard::at_center(NW | SE)
+        );
     }
 }

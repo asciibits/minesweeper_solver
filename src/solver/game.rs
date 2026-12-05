@@ -512,7 +512,8 @@ impl Game {
     }
 
     /// Reveals `points` on the underlying [`MineField`] and recursively flood-fills any revealed
-    /// `0`-count cells to expose their entire connected zero-region and its adjacent count boundary.
+    /// `0`-count cells to expose their entire connected zero-region and its adjacent count
+    /// boundary.
     ///
     /// # Panics
     ///

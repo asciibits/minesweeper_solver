@@ -216,7 +216,8 @@ fn create_u128_complex_boards() -> Vec<MineField> {
     }
 
     // 2. Coupled 2-edge unknown waves (35..44 opened cells, 70..88 unknowns > 64 -> u128):
-    // top/bottom unknown rows share constraint columns of multi-cell groups with periodic branching.
+    // top/bottom unknown rows share constraint columns of multi-cell groups with periodic
+    // branching.
     for variant in 0..6usize {
         let wave_w = 35 + variant * 2; // 70..=90 unknowns (> 64, <= 128)
         let wave_clues: String = (0..wave_w)
