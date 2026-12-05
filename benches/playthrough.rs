@@ -272,15 +272,21 @@ fn play_board(
     }
 }
 
-fn create_prepared_board(seed: u64, width: u32, height: u32, mine_count: u32) -> PreparedBoard {
+fn create_prepared_board(
+    board: &mut Board,
+    seed: u64,
+    width: u32,
+    height: u32,
+    mine_count: u32,
+) -> PreparedBoard {
     let mut rng = StdRng::seed_from_u64(seed);
     let start_pt = Point {
         x: rng.random_range(0..width),
         y: rng.random_range(0..height),
     };
-    let board =
-        Board::random_with_zero_region(width, height, mine_count, start_pt, || rng.next_u64())
-            .unwrap();
+    board
+        .reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+        .unwrap();
     let mut values = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -301,8 +307,9 @@ fn bench_replay(
     height: u32,
     mine_count: u32,
 ) {
+    let mut reusable_board = Board::empty(width, height).unwrap();
     let boards: Vec<PreparedBoard> = (0..game_count)
-        .map(|seed| create_prepared_board(seed, width, height, mine_count))
+        .map(|seed| create_prepared_board(&mut reusable_board, seed, width, height, mine_count))
         .collect();
     let mut scratch = RevealScratch::new(width, height);
 
