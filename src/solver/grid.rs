@@ -428,7 +428,7 @@ pub(super) struct BitBoard(u64);
 impl BitBoard {
     /// Empty 8×8 grid (`0`).
     pub const EMPTY: BitBoard = BitBoard(0);
-    /// Single cell at the center coordinate `(3, 3)` (`GridIdx(27)`).
+    /// Single cell at the center coordinate `(3, 3)` (`BitBoardIdx(27)`).
     pub const CENTER: BitBoard = BitBoard(1 << 27);
 
     /// Expands an 8-bit `DirectionSet` (`NW..SE`) into the 3×3 neighborhood anchored with its
@@ -461,14 +461,14 @@ impl BitBoard {
         Self(Self::to_8x8(directions) << (idx.0 - 9))
     }
 
-    /// Places `directions` centered at [`Grid::CENTER`] `(3, 3)`.
+    /// Places `directions` centered at [`BitBoard::CENTER`] `(3, 3)`.
     #[inline]
     pub fn at_center(directions: DirectionSet) -> Self {
         Self::centered_at(directions, BitBoardIdx(27))
     }
 
     /// Places `directions` centered on the neighbor at `direction_index` (`0..8`, `NW..SE`)
-    /// relative to [`Grid::CENTER`] `(3, 3)`.
+    /// relative to [`BitBoard::CENTER`] `(3, 3)`.
     #[inline]
     pub fn neighbor_from_center(directions: DirectionSet, direction_index: u8) -> Self {
         const POSITION_FOR_DIRECTION: [BitBoardIdx; 8] = [

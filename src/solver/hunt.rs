@@ -7,26 +7,89 @@ use std::{
 
 use crate::CellValue;
 use crate::solver::{
-    Board, MineField, Point, SolveBudget, SolveLevel, SolveOptions, SolverError, game::Game,
-    utils::splitmix64,
+    Board, InferenceStats, MineField, Point, SolveBudget, SolveLevel, SolveOptions, SolverError,
+    game::Game, utils::splitmix64,
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
-/// Currently supports no-guess generation via [`HuntCriteria::no_guess`]; future criteria fields
-/// will be added in a backwards-compatible manner.
+/// Requires the board to be completely solvable without guessing from the starting position
+/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum per-[`SolveLevel`] cell
+/// inference counts via [`HuntCriteria::with_min_inferences`].
+///
+/// # Examples
+///
+/// ```
+/// use minesweeper_solver::{HuntCriteria, SolveLevel};
+///
+/// // No-guess board with at least 4 Subset inferences and 2 Complete inferences:
+/// let criteria = HuntCriteria::no_guess()
+///     .with_min_inferences(SolveLevel::Subset, 4)
+///     .with_min_inferences(SolveLevel::Complete, 2);
+/// assert_eq!(criteria.min_inferences(SolveLevel::Subset), 4);
+/// assert_eq!(criteria.min_inferences(SolveLevel::Complete), 2);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct HuntCriteria {}
+pub struct HuntCriteria {
+    min_inferences: [u32; SolveLevel::COUNT],
+}
 
 impl HuntCriteria {
     /// Requires the generated board to be completely solvable without guessing from the
-    /// configured starting position.
+    /// configured starting position, with no minimum per-level inference thresholds.
     #[inline]
     pub const fn no_guess() -> Self {
-        Self {}
+        Self {
+            min_inferences: [0; SolveLevel::COUNT],
+        }
+    }
+
+    /// Requires at least `min` cell inferences (safe + mine) at `level` while solving the board
+    /// from the configured starting position.
+    #[inline]
+    #[must_use]
+    pub const fn with_min_inferences(mut self, level: SolveLevel, min: u32) -> Self {
+        self.min_inferences[level.index()] = min;
+        self
+    }
+
+    /// Returns the configured minimum cell inference count required at `level`.
+    #[inline]
+    pub const fn min_inferences(&self, level: SolveLevel) -> u32 {
+        self.min_inferences[level.index()]
+    }
+
+    #[inline]
+    const fn total_min_inferences(&self) -> u32 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i < self.min_inferences.len() {
+            sum = sum.saturating_add(self.min_inferences[i]);
+            i += 1;
+        }
+        sum
+    }
+
+    #[inline]
+    fn matches(&self, stats: &InferenceStats) -> bool {
+        let levels = [SolveLevel::Basic, SolveLevel::Subset, SolveLevel::Complete];
+        levels
+            .into_iter()
+            .all(|level| stats.count(level) >= self.min_inferences[level.index()])
+    }
+
+    #[inline]
+    fn remaining_deficit(&self, stats: &InferenceStats) -> u32 {
+        let levels = [SolveLevel::Basic, SolveLevel::Subset, SolveLevel::Complete];
+        levels
+            .into_iter()
+            .map(|level| {
+                self.min_inferences[level.index()].saturating_sub(stats.count(level))
+            })
+            .fold(0u32, u32::saturating_add)
     }
 }
 
@@ -38,12 +101,13 @@ impl Default for HuntCriteria {
 }
 
 /// A generated Minesweeper [`Board`] satisfying a [`BoardHunter`]'s criteria, paired with hunt
-/// metadata (`start` and `attempts`).
+/// metadata (`start`, `attempts`, and [`InferenceStats`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntedBoard {
     board: Board,
     start: Point,
     attempts: u64,
+    inference_stats: InferenceStats,
 }
 
 impl From<HuntedBoard> for Board {
@@ -93,6 +157,12 @@ impl HuntedBoard {
     #[inline]
     pub fn attempts(&self) -> u64 {
         self.attempts
+    }
+
+    /// Per-[`SolveLevel`] inference statistics recorded while solving this board from [`Self::start`].
+    #[inline]
+    pub const fn inference_stats(&self) -> &InferenceStats {
+        &self.inference_stats
     }
 
     /// Returns the ground-truth [`CellValue`] (`Mine` or `Opened(0..=8)`) at `point`.
@@ -372,19 +442,36 @@ impl BoardHunter {
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `start` is out of bounds or `mine_count` does not fit outside
-    /// `start`'s 3×3 neighborhood.
+    /// Returns [`SolverError`] if `start` is out of bounds, `mine_count` does not fit outside
+    /// `start`'s 3×3 neighborhood, or `criteria` requires more inferences than playable cells outside
+    /// that neighborhood.
     pub fn hunt_with_options(
         &mut self,
         start: Point,
         options: SolveOptions,
         mut next_u64: impl FnMut() -> u64,
     ) -> Result<HuntOutcome, SolverError> {
-        Board::validate_zero_region(self.width, self.height, self.mine_count, start)?;
+        let (_, reserved_len) =
+            Board::validate_zero_region(self.width, self.height, self.mine_count, start)?;
+        let required_inferences = self.criteria.total_min_inferences();
+        let inferable_cells = if self.mine_count == 0 {
+            0
+        } else {
+            (self.width * self.height).saturating_sub(reserved_len as u32)
+        };
+        if required_inferences > inferable_cells {
+            return Err(SolverError::TooManyInferencesForReservedRegion {
+                required: required_inferences,
+                available: inferable_cells,
+                width: self.width,
+                height: self.height,
+            });
+        }
 
         let normalized_options = options.normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
         let max_rounds = (self.width * self.height) as usize;
+        let has_min_inferences = required_inferences > 0;
         let mut attempts = 0u64;
 
         loop {
@@ -403,18 +490,21 @@ impl BoardHunter {
             // Charge one DFS-step equivalent per candidate attempt for board reset + initial open.
             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
-            match eval_no_guess(
+            match eval_candidate(
                 &mut self.game,
                 start,
                 max_rounds,
+                self.criteria,
+                has_min_inferences,
                 &mut self.inferred,
                 &mut budget,
             ) {
-                CandidateEval::Qualified => {
+                CandidateEval::Qualified(inference_stats) => {
                     let board = HuntedBoard {
                         board: self.game.board().clone(),
                         start,
                         attempts,
+                        inference_stats,
                     };
                     return Ok(HuntOutcome {
                         board: Some(board),
@@ -484,29 +574,33 @@ impl BoardHunter {
 }
 
 enum CandidateEval {
-    Qualified,
+    Qualified(InferenceStats),
     Rejected,
     Interrupted,
 }
 
 /// Evaluates whether `game` is completely solvable without guessing from `start` within
-/// `max_rounds` flood-fill rounds while deducting work and deadline checks from `budget`.
+/// `max_rounds` flood-fill rounds while satisfying `criteria` and deducting work and deadline
+/// checks from `budget`.
 ///
 /// # Entry Preconditions
 /// - `game` holds a freshly reset [`Board`] with an unrevealed [`MineField`] (`opened_count == 0`).
 /// - `start` has a mine-free 3×3 neighborhood (`Opened(0)`).
 ///
 /// # Exit Postconditions
-/// - Returns `Qualified` if `game` reaches `is_won()` using [`SolveLevel::Complete`] without
-///   guessing.
-/// - Returns `Rejected` if the candidate stalls (requires a guess) before `budget` expires.
+/// - Returns `Qualified(inference_stats)` if `game` reaches `is_won()` using
+///   [`SolveLevel::Complete`] without guessing and meets all [`HuntCriteria`] thresholds.
+/// - Returns `Rejected` if the candidate stalls (requires a guess) or can no longer satisfy
+///   `criteria` before `budget` expires.
 /// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
 ///   immediately rather than testing more candidates).
 /// - Leaves `inferred` cleared on exit.
-fn eval_no_guess(
+fn eval_candidate(
     game: &mut Game,
     start: Point,
     max_rounds: usize,
+    criteria: HuntCriteria,
+    has_min_inferences: bool,
     inferred: &mut Vec<Point>,
     budget: &mut SolveBudget,
 ) -> CandidateEval {
@@ -515,7 +609,18 @@ fn eval_no_guess(
         let field = game.mine_field();
         if field.is_won() {
             inferred.clear();
-            return CandidateEval::Qualified;
+            let stats = *field.inference_stats();
+            return if !has_min_inferences || criteria.matches(&stats) {
+                CandidateEval::Qualified(stats)
+            } else {
+                CandidateEval::Rejected
+            };
+        }
+        if has_min_inferences
+            && criteria.remaining_deficit(field.inference_stats()) > field.remaining_inferable_count()
+        {
+            inferred.clear();
+            return CandidateEval::Rejected;
         }
 
         inferred.clear();
@@ -569,6 +674,7 @@ mod tests {
             }
             game.expand_points(safe);
         }
+        assert_eq!(game.mine_field().inference_stats(), board.inference_stats());
     }
 
     #[test]
@@ -742,6 +848,89 @@ mod tests {
                 .hunt_with_seed_with_timeout(start, 7, Duration::from_secs(5))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn test_hunt_criteria_min_inferences_by_level_and_validation() {
+        let criteria = HuntCriteria::no_guess()
+            .with_min_inferences(SolveLevel::Subset, 4)
+            .with_min_inferences(SolveLevel::Complete, 2);
+        assert_eq!(criteria.min_inferences(SolveLevel::Basic), 0);
+        assert_eq!(criteria.min_inferences(SolveLevel::Subset), 4);
+        assert_eq!(criteria.min_inferences(SolveLevel::Complete), 2);
+        assert_ne!(criteria, HuntCriteria::no_guess());
+
+        // Hunt a 16x16/40 board with at least 4 Subset inferences and 2 Complete inferences.
+        let mut hunter = BoardHunter::new(16, 16, 40, criteria).unwrap();
+        let start = Point::new(8, 8);
+        let board_a = hunter.hunt_with_seed(start, 42).unwrap();
+        assert!(board_a.inference_stats().count(SolveLevel::Subset) >= 4);
+        assert!(board_a.inference_stats().count(SolveLevel::Complete) >= 2);
+        verify_no_guess_playable(&board_a);
+
+        let mut hunter_b = BoardHunter::new(16, 16, 40, criteria).unwrap();
+        let board_b = hunter_b.hunt_with_seed(start, 42).unwrap();
+        assert_eq!(board_a, board_b);
+
+        // Updating criteria via set_criteria on an existing hunter works cleanly too.
+        let mut relaxed = BoardHunter::no_guess(16, 16, 40).unwrap();
+        relaxed.set_criteria(criteria);
+        let board_c = relaxed.hunt_with_seed(start, 42).unwrap();
+        assert_eq!(board_c, board_a);
+
+        // Exceeding playable cells outside the reserved 3x3 neighborhood returns
+        // TooManyInferencesForReservedRegion (and handles u32 saturation cleanly).
+        let mut too_high = BoardHunter::new(
+            4,
+            4,
+            1,
+            HuntCriteria::no_guess()
+                .with_min_inferences(SolveLevel::Subset, 5)
+                .with_min_inferences(SolveLevel::Complete, 3),
+        )
+        .unwrap();
+        assert_eq!(
+            too_high.hunt_with_seed(Point::new(1, 1), 0),
+            Err(SolverError::TooManyInferencesForReservedRegion {
+                required: 8,
+                available: 7,
+                width: 4,
+                height: 4,
+            })
+        );
+
+        too_high.set_criteria(
+            HuntCriteria::no_guess()
+                .with_min_inferences(SolveLevel::Subset, u32::MAX)
+                .with_min_inferences(SolveLevel::Complete, 1),
+        );
+        assert_eq!(
+            too_high.hunt_with_seed(Point::new(1, 1), 0),
+            Err(SolverError::TooManyInferencesForReservedRegion {
+                required: u32::MAX,
+                available: 7,
+                width: 4,
+                height: 4,
+            })
+        );
+
+        // Zero mines flood-fills the whole board with 0 inferences, so any >0 requirement fails.
+        let mut zero_mines = BoardHunter::new(
+            4,
+            4,
+            0,
+            HuntCriteria::no_guess().with_min_inferences(SolveLevel::Basic, 1),
+        )
+        .unwrap();
+        assert_eq!(
+            zero_mines.hunt_with_seed(Point::new(0, 0), 0),
+            Err(SolverError::TooManyInferencesForReservedRegion {
+                required: 1,
+                available: 0,
+                width: 4,
+                height: 4,
+            })
         );
     }
 }

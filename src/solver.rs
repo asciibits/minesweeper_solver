@@ -771,6 +771,14 @@ impl MineField {
             .map(|&idx| self.coordinates(idx))
     }
 
+    /// Upper bound on cells that can still receive new [`SolveLevel`] inferences (`UNKNOWN` plus
+    /// revertible `global_inferred` cells).
+    #[inline]
+    pub(super) fn remaining_inferable_count(&self) -> u32 {
+        self.unknown_count
+            .saturating_add(self.global_inferred.len() as u32)
+    }
+
     /// Returns an iterator over unknown [`Point`] coordinates currently deduced as mines
     /// ([`InferredValue::Mine`]).
     pub fn inferred_mine_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
@@ -3310,6 +3318,14 @@ pub enum SolverError {
         width: u32,
         height: u32,
     },
+    /// The requested minimum inference count exceeds the playable cells outside the reserved
+    /// safe/zero region.
+    TooManyInferencesForReservedRegion {
+        required: u32,
+        available: u32,
+        width: u32,
+        height: u32,
+    },
     /// A cell coordinate lies outside the board's `width` and `height`.
     CoordinatesOutOfBounds { p: Point, width: u32, height: u32 },
     /// An opened cell count exceeds the maximum possible 8 neighbors.
@@ -3343,6 +3359,15 @@ impl fmt::Display for SolverError {
             } => write!(
                 f,
                 "The mine count ({mine_count}) exceeds the {available} cells available outside the reserved region on a {width} x {height} board."
+            ),
+            SolverError::TooManyInferencesForReservedRegion {
+                required,
+                available,
+                width,
+                height,
+            } => write!(
+                f,
+                "The required inference count ({required}) exceeds the {available} inferable cells available outside the reserved region on a {width} x {height} board."
             ),
             SolverError::CoordinatesOutOfBounds { p, width, height } => write!(
                 f,
