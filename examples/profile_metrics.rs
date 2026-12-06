@@ -145,9 +145,6 @@ fn test_single_random_incremental_play_through(
             game.expand_points(inferred);
         }
 
-        // compare against a fresh (non incremental) MineField
-        // validate_incremental_field(&builder.field, _validation_metrics);
-
         loop_count += 1;
         if loop_count >= width * height {
             panic!("Loop count exceeded limit: {loop_count}");
