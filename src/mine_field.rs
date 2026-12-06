@@ -1,54 +1,33 @@
 //! Core Minesweeper solver state and partition orchestration.
-use cell::{UserCell, UserCellValue};
-use grid::Point;
 use std::{
     cmp::max,
-    error::Error,
     fmt::{self, Display},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg(test)]
 use std::collections::HashMap;
 
 #[cfg(test)]
-use crate::solver::cell::NeighborSets;
+use crate::cell::NeighborSets;
 use crate::{
-    InferredValue,
-    solver::{
-        cell::{
-            BoardCell, Cell, CellIdx, CellValue, FlagMask, GuardedQueue, IndexedCell,
-            IndexedCellValue, InferenceStats, cell_idx, coordinates, create_grid_with_border,
-            reset_grid_with_border,
-        },
-        grid::{BitBoard, BitBoardIdx, DirectionSet},
-        metrics::{Activity, Counter, Extremum, Metrics},
-        partition::{
-            Partition, PartitionForcedOutcome, PartitionId, PartitionMap, PartitionSolveOutcome,
-        },
-        probability::populate_exact_probabilities,
+    CellProbability, FrontierCell, InferredValue, LevelGranularity, SolveDepth, SolveOptions,
+    SolveOutcome, SolverError,
+    cell::{
+        BoardCell, Cell, CellIdx, CellValue, DifficultyLevel, FlagMask, GuardedQueue, IndexedCell,
+        IndexedCellValue, InferenceStats, UserCell, UserCellValue, cell_idx, coordinates,
+        create_grid_with_border, reset_grid_with_border,
     },
+    grid::{BitBoard, BitBoardIdx, DirectionSet, Point},
+    metrics::{Activity, Counter, Extremum, Metrics},
+    options::{
+        BasicPassOutcome, PartitionSolveSummary, PrefixOutcome, SolveBudget, SolvePassOutcome,
+    },
+    partition::{
+        Partition, PartitionForcedOutcome, PartitionId, PartitionMap, PartitionSolveOutcome,
+    },
+    probability::populate_exact_probabilities,
 };
-
-mod bitset;
-pub(crate) mod board;
-pub(crate) mod cell;
-#[cfg(any(test, feature = "debug"))]
-mod display;
-pub(crate) mod game;
-pub(crate) mod grid;
-mod hunt;
-mod metrics;
-mod partition;
-mod priority_queue;
-mod probability;
-mod utils;
-
-pub use board::Board;
-pub use cell::api::{DifficultyLevel, LevelGranularity};
-pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
-pub use probability::{CellProbability, FrontierCell};
-pub use utils::{EntropySource, OsRandom, StartConstraint};
 
 /// Represents the current visible state of an in-progress Minesweeper game, along with deduced
 /// safe/mine cells and calculated probabilities.
@@ -132,21 +111,21 @@ pub use utils::{EntropySource, OsRandom, StartConstraint};
 pub struct MineField {
     /// Width of the board in cells, including the shared border column of `WALL` cells (`width +
     /// 1`).
-    width_with_border: u32,
+    pub(crate) width_with_border: u32,
     /// Height of the board in cells, including the top and bottom border rows of `WALL` cells
     /// (`height + 2`).
-    height_with_border: u32,
+    pub(crate) height_with_border: u32,
     /// Precomputed signed index offsets for all 8 compass neighbors (`NW..SE`).
-    neighbor_offsets: [i32; 8],
+    pub(crate) neighbor_offsets: [i32; 8],
     /// Total number of mines on the board.
-    mine_count: Option<u32>,
+    pub(crate) mine_count: Option<u32>,
     /// Row-major contiguous array of packed 8-byte per-cell state (value, monotonic solved
     /// [`DifficultyLevel`], 16-bit flags, neighbor masks).
-    cells: Box<[Cell]>,
+    pub(crate) cells: Box<[Cell]>,
     /// Per-cell [`PartitionId`] stored parallel to `cells` so 16-bit queue/state flags fit inside
     /// the 8-byte `Cell`. Kept strictly synchronized with [`FlagMask::IN_PARTITION`] (`!= ZERO`
     /// iff `IN_PARTITION` is marked and `self.partitions.contains_key(&pid)`).
-    partition_ids: Box<[PartitionId]>,
+    pub(crate) partition_ids: Box<[PartitionId]>,
     /// Number of interior cells currently in an opened (`0..=8`) state.
     opened_count: u32,
     /// Number of interior cells currently in [`CellValue::UNKNOWN`] state.
@@ -156,15 +135,15 @@ pub struct MineField {
     /// Number of interior cells currently set to `WALL`.
     wall_count: u32,
     /// Active board partitions keyed by [`PartitionId`].
-    partitions: PartitionMap,
+    pub(crate) partitions: PartitionMap,
     /// Next unique ID to assign to a newly walked partition.
-    next_partition_id: PartitionId,
+    pub(crate) next_partition_id: PartitionId,
     /// User-supplied cell updates waiting to be applied by [`MineField::index_pending`].
-    pending: Vec<IndexedCellValue>,
+    pub(crate) pending: Vec<IndexedCellValue>,
     /// Queue of `Opened` (or formerly-`Opened` cells reverting in the current batch) whose
     /// breaking changes require inferences in their connected components to be reset. Intended
     /// strictly for `Opened` (or freshly reverted) cells.
-    desolve_queue: GuardedQueue<{ FlagMask::DESOLVE_QUEUE.mask() }>,
+    pub(crate) desolve_queue: GuardedQueue<{ FlagMask::DESOLVE_QUEUE.mask() }>,
     /// Reusable scratch buffer used by [`MineField::process_desolved`] (lazily allocated on first
     /// desolve).
     desolve_buf: Vec<CellIdx>,
@@ -178,23 +157,23 @@ pub struct MineField {
     /// Queue of `Opened` ([`CellValue::is_opened`]) cells whose neighbors may have become
     /// trivially solvable at [`DifficultyLevel::Basic`]. Intended only for `Opened` cells (any
     /// entry overwritten to non-`Opened` before draining is skipped).
-    basic_queue: GuardedQueue<{ FlagMask::BASIC_QUEUE.mask() }>,
+    pub(crate) basic_queue: GuardedQueue<{ FlagMask::BASIC_QUEUE.mask() }>,
     /// Queue of unsettled `Opened` cells (`>= 2` unknown neighbors, valid) staged for
     /// [`DifficultyLevel::Pair`] pairwise deduction. Intended only for `Opened` cells (any
     /// entry overwritten before draining is skipped).
-    subset_queue: GuardedQueue<{ FlagMask::SUBSET_QUEUE.mask() }>,
+    pub(crate) subset_queue: GuardedQueue<{ FlagMask::SUBSET_QUEUE.mask() }>,
     /// Queue of dirty `Opened` frontier cells staged for partition rebuilding in
     /// [`Self::partition`]. Intended only for `Opened` cells (any entry overwritten or resolved
     /// before draining is skipped).
-    partition_dirty_queue: GuardedQueue<{ FlagMask::PARTITION_DIRTY.mask() }>,
+    pub(crate) partition_dirty_queue: GuardedQueue<{ FlagMask::PARTITION_DIRTY.mask() }>,
     /// Performance and step counters recorded during solving.
-    metrics: Metrics,
+    pub(crate) metrics: Metrics,
     /// Per-[`DifficultyLevel`] inference accounting maintained across the lifetime of the game.
     inference_stats: InferenceStats,
     /// Deduced safe (`CLEARED`) cell indices kept up to date across solve passes.
-    cleared_cells: Vec<CellIdx>,
+    pub(crate) cleared_cells: Vec<CellIdx>,
     /// Deduced mine (`INF_MINE`) cell indices kept up to date across solve passes.
-    flagged_cells: Vec<CellIdx>,
+    pub(crate) flagged_cells: Vec<CellIdx>,
     /// Whether `cleared_cells` / `flagged_cells` contain stale entries awaiting compaction.
     dirty_cleared: bool,
     dirty_flagged: bool,
@@ -215,7 +194,7 @@ pub struct MineField {
     /// [`Self::compact_inferred_lists`] (`IN_INVALID`). Unprocessed contradictions still sitting
     /// on `basic_queue` before [`DifficultyLevel::Basic`] runs are checked on demand by
     /// [`Self::invalid_cells`] and [`Self::is_won`].
-    invalid_cells: Vec<CellIdx>,
+    pub(crate) invalid_cells: Vec<CellIdx>,
     /// Monotonic bordered-grid cursor pointing to the first row-major exterior `UNKNOWN` cell
     /// (or `interior_end()` when none remain).
     exterior_cursor: CellIdx,
@@ -229,10 +208,10 @@ struct ProbabilityCache {
     frontier: Vec<FrontierCell>,
 }
 
-const MAX_SIZE: u32 = u32::MAX >> 9;
-const DEFAULT_MINE_DENSITY: f64 = 0.20;
+pub(crate) const MAX_SIZE: u32 = u32::MAX >> 9;
+pub(crate) const DEFAULT_MINE_DENSITY: f64 = 0.20;
 
-fn normalize_fallback_density(density: f64) -> f64 {
+pub(crate) fn normalize_fallback_density(density: f64) -> f64 {
     if density.is_nan() {
         DEFAULT_MINE_DENSITY
     } else {
@@ -330,7 +309,7 @@ impl MineField {
         Self::new_helper(width, height, Some(mine_count))
     }
     /// Validates board dimensions (accounting for border `WALL` padding) and optional `mine_count`.
-    pub(super) fn validate_config(
+    pub(crate) fn validate_config(
         width: u32,
         height: u32,
         mine_count: Option<u32>,
@@ -811,7 +790,7 @@ impl MineField {
     /// Upper bound on cells that can still receive new [`DifficultyLevel`] inferences (`UNKNOWN`
     /// plus revertible `global_inferred` cells).
     #[inline]
-    pub(super) fn remaining_inferable_count(&self) -> u32 {
+    pub(crate) fn remaining_inferable_count(&self) -> u32 {
         self.unknown_count
             .saturating_add(self.global_inferred.len() as u32)
     }
@@ -1088,7 +1067,7 @@ impl MineField {
         )
     }
 
-    pub(super) fn solve_until_safe_with_budget(
+    pub(crate) fn solve_until_safe_with_budget(
         &mut self,
         granularity: LevelGranularity,
         budget: &mut SolveBudget,
@@ -2464,7 +2443,7 @@ impl MineField {
                         } else {
                             None
                         };
-                        Some(crate::solver::probability::ExactGlobalOutcome {
+                        Some(crate::probability::ExactGlobalOutcome {
                             exterior_probability: if calculate_probabilities
                                 && exterior_unknowns > 0
                             {
@@ -2834,7 +2813,7 @@ impl MineField {
             infer_idx: CellIdx,
             new_value: CellValue,
         ) {
-            use crate::solver::display::ColoredMineField;
+            use crate::display::ColoredMineField;
 
             eprintln!(
                 "\nBoard validation failure (source idx: {source_idx}, neighbor idx: {n_idx}, infer idx: {infer_idx}, new_value: {new_value}.\nPost-change:"
@@ -2846,9 +2825,9 @@ impl MineField {
             DetailMineField::eprintln(pre_change);
             panic!();
         }
-        use crate::solver::display::DetailMineField;
+        use crate::display::DetailMineField;
         for (idx, cell) in self.cells.iter().copied().enumerate() {
-            use crate::solver::grid::DirectionSet;
+            use crate::grid::DirectionSet;
 
             if cell.value.is_wall() {
                 continue;
@@ -2921,7 +2900,7 @@ impl MineField {
     }
 
     #[inline]
-    fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
+    pub(crate) fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
         self.partition_ids[idx] = pid;
         if pid != PartitionId::ZERO {
             self.cells[idx]
@@ -2936,7 +2915,7 @@ impl MineField {
 
     /// Remaps active [`PartitionId`] values densely from `PartitionId::ONE`, clearing any stale
     /// non-zero IDs (and [`FlagMask::IN_PARTITION`]) not present in `self.partitions`.
-    pub(super) fn compact_partition(&mut self) {
+    pub(crate) fn compact_partition(&mut self) {
         let mut id_map = vec![PartitionId::ZERO; self.partitions.slots_len()];
         let mut new_partitions = PartitionMap::with_capacity(self.partitions.len() + 1);
         let mut new_pid = PartitionId::ONE;
@@ -2978,9 +2957,9 @@ impl MineField {
     ///   from dissolved partitions are queued on `self.partition_dirty_queue` when not already
     ///   queued on `basic_queue` or `subset_queue`.
     /// - No new [`DifficultyLevel`] inferences are run automatically.
-    fn apply_updates(&mut self) {
+    pub(crate) fn apply_updates(&mut self) {
         #[cfg(feature = "debug")]
-        use crate::solver::display::{ColoredMineField, DetailMineField};
+        use crate::display::{ColoredMineField, DetailMineField};
 
         #[cfg(feature = "debug")]
         let debug = true;
@@ -3237,7 +3216,7 @@ impl MineField {
     /// # Exit Postconditions
     /// - `partition_dirty_queue` is empty, every stale entry in `partition_ids` is cleared, and
     ///   `self.partitions` matches every active frontier component.
-    fn partition(&mut self) {
+    pub(crate) fn partition(&mut self) {
         if self.partition_dirty_queue.is_empty() {
             return;
         }
@@ -3340,7 +3319,7 @@ impl MineField {
     }
 
     /// Get the cell index for the given x/y coordinates.
-    fn cell_idx(&self, Point { x, y }: Point) -> CellIdx {
+    pub(crate) fn cell_idx(&self, Point { x, y }: Point) -> CellIdx {
         CellIdx::from(cell_idx(
             Point { x: x + 1, y: y + 1 },
             self.width_with_border,
@@ -3354,7 +3333,7 @@ impl MineField {
 
     /// Strips an optional `mines: <N>` header line from `spec`, returning `(Some(N), rest)` or
     /// `(None, spec)`.
-    pub(super) fn try_split_spec_mine_count(
+    pub(crate) fn try_split_spec_mine_count(
         spec: &str,
     ) -> Result<(Option<u32>, &str), SolverError> {
         let mut offset = 0;
@@ -3382,12 +3361,12 @@ impl MineField {
     /// Strips an optional `mines: <N>` header line from `spec`, returning `(Some(N), rest)` or
     /// `(None, spec)`.
     #[track_caller]
-    pub(super) fn split_spec_mine_count(spec: &str) -> (Option<u32>, &str) {
+    pub(crate) fn split_spec_mine_count(spec: &str) -> (Option<u32>, &str) {
         Self::try_split_spec_mine_count(spec).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Parses `grid_spec` into trimmed non-empty `(Point, char)` pairs.
-    pub(super) fn spec_coords(grid_spec: &str) -> impl Iterator<Item = (Point, char)> + '_ {
+    pub(crate) fn spec_coords(grid_spec: &str) -> impl Iterator<Item = (Point, char)> + '_ {
         grid_spec
             .split('\n')
             .map(|s| s.trim())
@@ -3406,9 +3385,9 @@ impl MineField {
             })
     }
 
-    /// Maps a single [`MineField`]/[`Board`] spec character to its [`UserCellValue`] (or `None`
+    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`] (or `None`
     /// for skipped `'.'`/`' '`).
-    pub(super) fn try_spec_char_to_value(c: char) -> Result<Option<UserCellValue>, SolverError> {
+    pub(crate) fn try_spec_char_to_value(c: char) -> Result<Option<UserCellValue>, SolverError> {
         match c {
             '*' => Ok(Some(UserCellValue::Mine)),
             n @ '0'..='8' => Ok(Some(UserCellValue::Opened(n as u8 - b'0'))),
@@ -3421,10 +3400,10 @@ impl MineField {
         }
     }
 
-    /// Maps a single [`MineField`]/[`Board`] spec character to its [`UserCellValue`] (or `None`
+    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`] (or `None`
     /// for skipped `'.'`/`' '`).
     #[track_caller]
-    pub(super) fn spec_char_to_value(c: char) -> Option<UserCellValue> {
+    pub(crate) fn spec_char_to_value(c: char) -> Option<UserCellValue> {
         Self::try_spec_char_to_value(c).unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -3438,7 +3417,7 @@ impl MineField {
 
     /// Parses `field_spec` and returns the inferred `(width, height)` board dimensions along with
     /// all non-skipped [`Cell`] updates.
-    pub(super) fn try_cells_and_size_from_spec(
+    pub(crate) fn try_cells_and_size_from_spec(
         field_spec: &str,
     ) -> Result<(u32, u32, Vec<UserCell>), SolverError> {
         let mut width = 0;
@@ -3485,7 +3464,7 @@ impl MineField {
     /// Rebuilds a fresh [`MineField`] from the non-inferred known cells of this field and solves it
     /// from scratch.
     #[cfg(test)]
-    pub(super) fn rebuild_from_scratch(&self) -> Self {
+    pub(crate) fn rebuild_from_scratch(&self) -> Self {
         let mut field = Self::new_helper(self.width(), self.height(), self.mine_count).unwrap();
         for y in 0..self.height() {
             for x in 0..self.width() {
@@ -3525,617 +3504,6 @@ const SUBSET_INFERENCE_WORK: u64 = 2;
 /// solving, global deduction, or probability computation remains, `max_work(0)` or
 /// `Duration::ZERO` stops without producing additional inferences and reports
 /// `was_interrupted() == true`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[must_use]
-pub struct SolveLimits {
-    max_work: Option<u64>,
-    max_duration: Option<Duration>,
-}
-
-impl SolveLimits {
-    /// Creates an unbounded [`SolveLimits`] with no work or duration limit.
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            max_work: None,
-            max_duration: None,
-        }
-    }
-
-    /// Caps deterministic work units consumed by the operation.
-    #[inline]
-    pub const fn with_max_work(mut self, max_work: u64) -> Self {
-        self.max_work = Some(max_work);
-        self
-    }
-
-    /// Caps wall-clock duration for the operation.
-    #[inline]
-    pub const fn with_max_duration(mut self, max_duration: Duration) -> Self {
-        self.max_duration = Some(max_duration);
-        self
-    }
-
-    /// Returns the configured work-unit cap, if any.
-    #[inline]
-    pub const fn max_work(&self) -> Option<u64> {
-        self.max_work
-    }
-
-    /// Returns the configured wall-clock duration cap, if any.
-    #[inline]
-    pub const fn max_duration(&self) -> Option<Duration> {
-        self.max_duration
-    }
-}
-
-impl From<SolveLimits> for SolveOptions {
-    #[inline]
-    fn from(limits: SolveLimits) -> Self {
-        let mut opts = Self::new();
-        opts.max_work = limits.max_work;
-        opts.max_duration = limits.max_duration;
-        opts
-    }
-}
-
-/// Execution options governing solver depth, early exit, difficulty attribution, and resource
-/// budgets.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[must_use]
-pub struct SolveOptions {
-    solve_depth: SolveDepth,
-    return_early: bool,
-    max_work: Option<u64>,
-    max_duration: Option<Duration>,
-    fallback_density: f64,
-    level_granularity: LevelGranularity,
-}
-
-impl Default for SolveOptions {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SolveOptions {
-    /// Extracts the work and duration limits into a [`SolveLimits`].
-    #[inline]
-    pub const fn limits(&self) -> SolveLimits {
-        SolveLimits {
-            max_work: self.max_work,
-            max_duration: self.max_duration,
-        }
-    }
-    /// Creates default options with [`SolveDepth::Complete`], no budget limits,
-    /// `return_early = false`, [`LevelGranularity::Fast`], and the default `0.20` fallback mine
-    /// density.
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            solve_depth: SolveDepth::Complete,
-            return_early: false,
-            max_work: None,
-            max_duration: None,
-            fallback_density: DEFAULT_MINE_DENSITY,
-            level_granularity: LevelGranularity::Fast,
-        }
-    }
-
-    /// Limits [`MineField::solve_with_options`] to at most `depth` ([`SolveDepth::Basic`],
-    /// [`SolveDepth::Pair`], or [`SolveDepth::Complete`]; defaults to [`SolveDepth::Complete`]).
-    ///
-    /// Ignored by [`MineField::calculate_probabilities_with_options`], which always evaluates the
-    /// complete board.
-    #[inline]
-    pub const fn with_solve_depth(mut self, depth: SolveDepth) -> Self {
-        self.solve_depth = depth;
-        self
-    }
-
-    /// When `true`, skips higher solver passes ([`SolveDepth::Pair`], [`SolveDepth::Complete`])
-    /// as soon as at least one safe cell is available after draining [`SolveDepth::Basic`] across
-    /// the board (ignored by [`MineField::calculate_probabilities_with_options`], which populates
-    /// probabilities across the full board).
-    #[inline]
-    pub const fn with_return_early(mut self, return_early: bool) -> Self {
-        self.return_early = return_early;
-        self
-    }
-
-    /// Limits solver execution to at most `work` deterministic work units.
-    ///
-    /// One work unit represents an abstract, time-equalized measure of solver effort calibrated to
-    /// roughly a single [`DifficultyLevel::Basic`] opened-cell check (~10–20 CPU cycles, or ~2.5–3
-    /// ns in optimized release builds on modern desktop CPUs):
-    /// - `Basic`: `1` unit per opened-cell queue check plus `2` units per newly inferred neighbor.
-    /// - `Pair`: `1` unit per opened-cell queue check, `1` unit per overlapping sibling comparison,
-    ///   plus `2` units per newly inferred neighbor.
-    /// - Partition DFS: `16` units per constraint-search DFS step (since one DFS pop costs ~40 ns
-    ///   on average).
-    /// - [`BoardHunter`]: `16` units per candidate board reset + initial reveal, plus solver work.
-    ///
-    /// Unlike [`SolveOptions::with_max_duration`], work units are **deterministic across builds,
-    /// CPU speeds, and system load**, making them ideal for reproducible client tests, fuzzing,
-    /// and benchmarks. Actual wall-clock time per unit varies across debug vs. release builds and
-    /// board structure—for real-time latency bounds in production, prefer
-    /// [`SolveOptions::with_max_duration`] or the `_with_timeout` methods.
-    #[inline]
-    pub const fn with_max_work(mut self, work: u64) -> Self {
-        self.max_work = Some(work);
-        self
-    }
-
-    /// Limits solver execution to approximately `duration` of wall-clock time.
-    #[inline]
-    pub const fn with_max_duration(mut self, duration: Duration) -> Self {
-        self.max_duration = Some(duration);
-        self
-    }
-
-    /// Sets the [`DifficultyLevel`] attribution granularity used when labeling complex forced
-    /// deductions (defaults to [`LevelGranularity::Fast`]).
-    #[inline]
-    pub const fn with_level_granularity(mut self, granularity: LevelGranularity) -> Self {
-        self.level_granularity = granularity;
-        self
-    }
-
-    /// Sets the prior mine density (clamped to `0.0..=1.0`, defaulting to `0.20` if `NaN`) used
-    /// when estimating probabilities without a known [`MineField::mine_count`] or after an
-    /// interrupted search.
-    #[inline]
-    pub fn with_fallback_density(mut self, density: f64) -> Self {
-        self.fallback_density = normalize_fallback_density(density);
-        self
-    }
-
-    /// Returns the configured maximum [`SolveDepth`].
-    #[inline]
-    pub const fn solve_depth(&self) -> SolveDepth {
-        self.solve_depth
-    }
-
-    /// Returns whether early exit on the first safe cell is enabled.
-    #[inline]
-    pub const fn return_early(&self) -> bool {
-        self.return_early
-    }
-
-    /// Returns the configured work-unit cap, if any.
-    #[inline]
-    pub const fn max_work(&self) -> Option<u64> {
-        self.max_work
-    }
-
-    /// Returns the configured wall-clock duration cap, if any.
-    #[inline]
-    pub const fn max_duration(&self) -> Option<Duration> {
-        self.max_duration
-    }
-
-    /// Returns the configured difficulty-attribution granularity.
-    #[inline]
-    pub const fn level_granularity(&self) -> LevelGranularity {
-        self.level_granularity
-    }
-
-    /// Returns the fallback mine density prior.
-    #[inline]
-    pub const fn fallback_density(&self) -> f64 {
-        self.fallback_density
-    }
-
-    #[inline]
-    pub(super) fn normalize(self) -> Self {
-        Self {
-            fallback_density: normalize_fallback_density(self.fallback_density),
-            ..self
-        }
-    }
-}
-
-/// Completion summary and remaining budget returned by [`MineField::solve_with_options`] and
-/// [`MineField::calculate_probabilities_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SolveOutcome {
-    complete: bool,
-    interrupted: bool,
-    skipped_too_large: bool,
-    has_safe_cell: bool,
-    remaining_work: Option<u64>,
-    remaining_duration: Option<Duration>,
-    options: SolveOptions,
-}
-
-impl SolveOutcome {
-    /// Returns `true` if all requested work up to the target level completed without hitting a
-    /// budget limit or skipping an oversized region (`128` opened or `128` unknown cells).
-    #[inline]
-    pub const fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    /// Returns `true` if solving stopped early because `max_work` or `max_duration` expired.
-    #[inline]
-    pub const fn was_interrupted(&self) -> bool {
-        self.interrupted
-    }
-
-    /// Returns `true` if at least one active frontier region exceeded the solver's size limit
-    /// (`128` opened or `128` unknown cells) and was skipped.
-    #[inline]
-    pub const fn has_skipped_too_large(&self) -> bool {
-        self.skipped_too_large
-    }
-
-    /// Returns `true` if at least one safe cell is currently known via
-    /// [`MineField::inferred_safe_cells`].
-    #[inline]
-    pub const fn has_safe_cell(&self) -> bool {
-        self.has_safe_cell
-    }
-
-    /// Returns remaining work units if `max_work` was set, or `None` when unlimited.
-    #[inline]
-    pub const fn remaining_work(&self) -> Option<u64> {
-        self.remaining_work
-    }
-
-    /// Returns remaining wall-clock duration if `max_duration` was set, or `None` when unlimited.
-    #[inline]
-    pub const fn remaining_duration(&self) -> Option<Duration> {
-        self.remaining_duration
-    }
-
-    /// Returns a [`SolveOptions`] carrying the remaining work and duration budgets (alongside the
-    /// previous `solve_depth`, `return_early`, `level_granularity`, and `fallback_density`
-    /// settings) for reuse on a subsequent call.
-    #[inline]
-    pub const fn remaining_options(&self) -> SolveOptions {
-        self.options
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SolveBudget {
-    max_work: Option<u64>,
-    remaining_work: u64,
-    max_duration: Option<Duration>,
-    start: Option<Instant>,
-    pub(super) deadline: Option<Instant>,
-    pub(super) timed_out: bool,
-    pub(super) work_exhausted: bool,
-    clock_countdown: u32,
-}
-
-impl SolveBudget {
-    const CLOCK_CHECK_WORK_INTERVAL: u32 =
-        (partition::DFS_CLOCK_CHECK_INTERVAL * partition::WORK_PER_DFS_STEP) as u32;
-
-    #[cfg(test)]
-    pub(super) fn unlimited() -> Self {
-        Self {
-            max_work: None,
-            remaining_work: u64::MAX,
-            max_duration: None,
-            start: None,
-            deadline: None,
-            timed_out: false,
-            work_exhausted: false,
-            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL,
-        }
-    }
-
-    pub(super) fn from_options(options: SolveOptions) -> Self {
-        let max_work = options.max_work;
-        let remaining_work = max_work.unwrap_or(u64::MAX);
-        let work_exhausted = remaining_work == 0;
-        let (start, deadline, timed_out) = if let Some(dur) = options.max_duration {
-            let now = Instant::now();
-            if dur.is_zero() {
-                (Some(now), Some(now), true)
-            } else {
-                (Some(now), now.checked_add(dur), false)
-            }
-        } else {
-            (None, None, false)
-        };
-        Self {
-            max_work,
-            remaining_work,
-            max_duration: options.max_duration,
-            start,
-            deadline,
-            timed_out,
-            work_exhausted,
-            clock_countdown: Self::CLOCK_CHECK_WORK_INTERVAL,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_work(work: u64) -> Self {
-        Self::from_options(SolveOptions::new().with_max_work(work))
-    }
-
-    #[inline]
-    pub(super) fn is_limited(&self) -> bool {
-        self.max_work.is_some() || self.deadline.is_some()
-    }
-
-    #[inline]
-    pub(super) fn remaining_work_limit(&self) -> u64 {
-        self.remaining_work
-    }
-
-    #[inline]
-    pub(super) fn check_exhausted(&mut self) -> bool {
-        if self.work_exhausted || self.timed_out {
-            return true;
-        }
-        if let Some(deadline) = self.deadline
-            && Instant::now() >= deadline
-        {
-            self.timed_out = true;
-            return true;
-        }
-        false
-    }
-
-    #[inline]
-    pub(super) fn consume_work_only(&mut self, work: u64) {
-        if self.max_work.is_some() {
-            self.remaining_work = self.remaining_work.saturating_sub(work);
-            if self.remaining_work == 0 {
-                self.work_exhausted = true;
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn consume_work(&mut self, work: u64) {
-        self.consume_work_only(work);
-        if self.deadline.is_some() && !self.timed_out {
-            let step = work.min(u64::from(u32::MAX)) as u32;
-            if self.clock_countdown <= step {
-                self.clock_countdown = Self::CLOCK_CHECK_WORK_INTERVAL;
-                if let Some(deadline) = self.deadline
-                    && Instant::now() >= deadline
-                {
-                    self.timed_out = true;
-                }
-            } else {
-                self.clock_countdown -= step;
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn mark_timed_out(&mut self) {
-        self.timed_out = true;
-    }
-
-    pub(super) fn remaining_options_for(&self, options: SolveOptions) -> SolveOptions {
-        SolveOptions {
-            max_work: self.max_work.map(|_| self.remaining_work),
-            max_duration: self.remaining_duration_opt(),
-            ..options
-        }
-    }
-
-    fn remaining_duration_opt(&self) -> Option<Duration> {
-        match (self.max_duration, self.start) {
-            (Some(dur), Some(start)) => {
-                if self.timed_out {
-                    Some(Duration::ZERO)
-                } else {
-                    Some(dur.saturating_sub(start.elapsed()))
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn into_outcome(
-        self,
-        options: SolveOptions,
-        complete: bool,
-        interrupted: bool,
-        skipped_too_large: bool,
-        has_safe_cell: bool,
-    ) -> SolveOutcome {
-        let next_options = self.remaining_options_for(options);
-        SolveOutcome {
-            complete,
-            interrupted,
-            skipped_too_large,
-            has_safe_cell,
-            remaining_work: next_options.max_work,
-            remaining_duration: next_options.max_duration,
-            options: next_options,
-        }
-    }
-}
-
-/// Maximum algorithmic pass depth for [`MineField::solve_with_options`].
-///
-/// Distinct from [`DifficultyLevel`], which classifies the human difficulty tier of each deduced
-/// cell (including post-hoc [`DifficultyLevel::TripleLinear`] and
-/// [`DifficultyLevel::TripleCoupled`] attribution produced inside [`SolveDepth::Complete`] under
-/// [`LevelGranularity::Detailed`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum SolveDepth {
-    /// Single-clue neighbor reductions (`Basic`) only.
-    Basic = 1,
-    /// Single-clue (`Basic`) and overlapping two-clue (`Pair`) reductions.
-    Pair = 2,
-    /// Exhaustive frontier partition solving and global `mine_count` deductions in addition to
-    /// `Basic` and `Pair` (default).
-    #[default]
-    Complete = 3,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct BasicPassOutcome {
-    found_safe: bool,
-    made_progress: bool,
-    interrupted: bool,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct PrefixOutcome {
-    found_safe: bool,
-    made_progress: bool,
-    interrupted: bool,
-    exited_early: bool,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SolvePassOutcome {
-    found_safe: bool,
-    made_progress: bool,
-    exited_early: bool,
-    summary: PartitionSolveSummary,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct PartitionSolveSummary {
-    interrupted: usize,
-    skipped_too_large: usize,
-}
-
-impl PartitionSolveSummary {
-    fn is_complete(&self) -> bool {
-        self.interrupted == 0 && self.skipped_too_large == 0
-    }
-}
-
-/// Errors that can occur when constructing, updating, or hunting a Minesweeper board.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SolverError {
-    /// The requested board dimensions exceed the maximum supported cell count.
-    AreaTooLarge {
-        /// Requested board width in cells.
-        width: u32,
-        /// Requested board height in cells.
-        height: u32,
-    },
-    /// The requested board dimensions include a zero width or height.
-    AreaTooSmall,
-    /// The requested mine count is greater than the total number of cells.
-    MineCountTooLarge {
-        /// Requested total mine count.
-        mine_count: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
-    },
-    /// The requested mine count exceeds the cells available outside the reserved safe/zero region.
-    TooManyMinesForReservedRegion {
-        /// Requested total mine count.
-        mine_count: u32,
-        /// Number of playable cells available outside the reserved safe/zero region.
-        available: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
-    },
-    /// The requested minimum inference count exceeds the playable cells outside the reserved
-    /// safe/zero region.
-    TooManyInferencesForReservedRegion {
-        /// Total minimum inferences required across all [`DifficultyLevel`]s.
-        required: u32,
-        /// Maximum inferable cells outside the reserved safe/zero region.
-        available: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
-    },
-    /// A cell coordinate lies outside the board's `width` and `height`.
-    CoordinatesOutOfBounds {
-        /// Out-of-bounds cell coordinate.
-        point: Point,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
-    },
-    /// An opened cell count exceeds the maximum possible 8 neighbors.
-    InvalidOpenedCount {
-        /// Coordinate of the cell with the invalid count.
-        point: Point,
-        /// Invalid adjacent mine count (`> 8`).
-        count: u8,
-    },
-    /// An ASCII board or field specification could not be parsed or failed consistency checks.
-    InvalidSpec {
-        /// Human-readable description of the parse or validation failure.
-        message: String,
-    },
-}
-
-impl fmt::Display for SolverError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SolverError::AreaTooLarge { width, height } => write!(
-                f,
-                "The mine field area ({width} x {height}) must be below {} (with a little padding for borders).",
-                MAX_SIZE
-            ),
-            SolverError::AreaTooSmall => write!(f, "The width and height must both be >= 1"),
-            SolverError::MineCountTooLarge {
-                mine_count,
-                width,
-                height,
-            } => {
-                write!(
-                    f,
-                    "The mine count ({mine_count}) must be less than or equal to the area of the mine field ({width} x {height})."
-                )
-            }
-            SolverError::TooManyMinesForReservedRegion {
-                mine_count,
-                available,
-                width,
-                height,
-            } => write!(
-                f,
-                "The mine count ({mine_count}) exceeds the {available} cells available outside the reserved region on a {width} x {height} board."
-            ),
-            SolverError::TooManyInferencesForReservedRegion {
-                required,
-                available,
-                width,
-                height,
-            } => write!(
-                f,
-                "The required inference count ({required}) exceeds the {available} inferable cells available outside the reserved region on a {width} x {height} board."
-            ),
-            SolverError::CoordinatesOutOfBounds {
-                point: p,
-                width,
-                height,
-            } => write!(
-                f,
-                "The provided coordinates {p} are outside the mine field ({width} x {height})."
-            ),
-            SolverError::InvalidOpenedCount { point: p, count } => write!(
-                f,
-                "The opened cell count ({count}) at {p} must be in 0..=8."
-            ),
-            SolverError::InvalidSpec { message } => f.write_str(message),
-        }
-    }
-}
-
-impl Error for SolverError {}
-
 impl std::str::FromStr for MineField {
     type Err = SolverError;
 
@@ -4148,7 +3516,7 @@ impl std::str::FromStr for MineField {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::{
+    use crate::{
         cell::InferredValue,
         grid::{DirectionSet, E, W},
     };
@@ -7701,7 +7069,7 @@ mod tests {
         let mut game = crate::Game::empty(12, 8).unwrap();
         for seed in 0..60u64 {
             let start = Point::new((seed as u32) % 12, ((seed >> 4) as u32) % 8);
-            game.reset_random(20, StartConstraint::ZeroRegion(start), seed)
+            game.reset_random(20, crate::StartConstraint::ZeroRegion(start), seed)
                 .unwrap();
             game.expand_points([start]);
             for _ in 0..10 {

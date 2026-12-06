@@ -6,9 +6,9 @@ use std::{
 };
 
 use crate::CellValue;
-use crate::solver::{
-    Board, DifficultyLevel, EntropySource, InferenceStats, LevelGranularity, MineField, Point,
-    SolveBudget, SolveLimits, SolveOptions, SolverError, game::Game,
+use crate::{
+    EntropySource, InferenceStats, LevelGranularity, MineField, Point, SolveLimits, SolveOptions,
+    SolverError, board::Board, cell::DifficultyLevel, game::Game, options::SolveBudget,
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
@@ -63,7 +63,7 @@ impl HuntCriteria {
     }
 
     #[inline]
-    pub(super) const fn level_granularity(&self) -> LevelGranularity {
+    pub(crate) const fn level_granularity(&self) -> LevelGranularity {
         if self.min_inferences[DifficultyLevel::TripleLinear.index()] > 0
             || self.min_inferences[DifficultyLevel::TripleCoupled.index()] > 0
         {
@@ -213,6 +213,13 @@ impl HuntedBoard {
     #[inline]
     pub fn into_game(self) -> Game {
         self.board.into_game()
+    }
+}
+
+impl AsRef<Board> for HuntedBoard {
+    #[inline]
+    fn as_ref(&self) -> &Board {
+        &self.board
     }
 }
 
@@ -732,7 +739,7 @@ mod tests {
         );
 
         let mut rng_state = 12345u64;
-        let mut next = || crate::solver::utils::splitmix64(&mut rng_state);
+        let mut next = || crate::utils::splitmix64(&mut rng_state);
         let hunted = hunter.hunt(start, &mut next).unwrap();
         assert_eq!(hunted.to_string(), hunted.board().to_string());
         let expected_board = hunted.board().clone();

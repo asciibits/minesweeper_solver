@@ -8,7 +8,7 @@
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub(super) fn choose(n: u8, k: u8) -> u8 {
+pub(crate) fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 
@@ -35,7 +35,7 @@ pub(super) fn choose(n: u8, k: u8) -> u8 {
 
 /// Generates a deterministic 64-bit pseudo-random value and advances `state`.
 #[inline]
-pub(super) fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

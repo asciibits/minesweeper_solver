@@ -8,27 +8,27 @@ use std::{
     ops::{Index, IndexMut},
 };
 
-use crate::solver::{
+use crate::{
     bitset::BitSetIterator,
     grid::{BitBoardIdx, DirectionSet, Point},
 };
 
 /// Returns the `(x, y)` [`Point`] for linear cell index `idx` in a grid of width `width`.
 /// This is the inverse of [`cell_idx`].
-pub(super) fn coordinates(idx: u32, width: u32) -> Point {
+pub(crate) fn coordinates(idx: u32, width: u32) -> Point {
     Point::from_index(idx, width)
 }
 
 /// Returns the linear cell index for coordinate `p` in a grid of width `width`.
 /// This is the inverse of [`coordinates`].
-pub(super) fn cell_idx(p: Point, width: u32) -> u32 {
+pub(crate) fn cell_idx(p: Point, width: u32) -> u32 {
     p.to_index(width)
 }
 
 pub(crate) mod api {
     use std::fmt::{self, Display, Formatter};
 
-    use crate::solver::grid::Point;
+    use crate::grid::Point;
 
     /// A single cell on the Minesweeper board, pairing its [`Point`] coordinates with its
     /// [`CellValue`].
@@ -44,6 +44,33 @@ pub(crate) mod api {
         /// Creates a new [`Cell`] at `point` initialized to [`CellValue::Unknown`].
         #[inline]
         pub const fn new(point: Point) -> Cell {
+            Cell {
+                point,
+                value: CellValue::Unknown,
+            }
+        }
+
+        /// Creates a new [`Cell`] at `point` with [`CellValue::Opened(count)`](CellValue::Opened).
+        #[inline]
+        pub const fn opened(point: Point, count: u8) -> Cell {
+            Cell {
+                point,
+                value: CellValue::Opened(count),
+            }
+        }
+
+        /// Creates a new [`Cell`] at `point` with [`CellValue::Mine`].
+        #[inline]
+        pub const fn mine(point: Point) -> Cell {
+            Cell {
+                point,
+                value: CellValue::Mine,
+            }
+        }
+
+        /// Creates a new [`Cell`] at `point` with [`CellValue::Unknown`].
+        #[inline]
+        pub const fn unknown(point: Point) -> Cell {
             Cell {
                 point,
                 value: CellValue::Unknown,
@@ -148,8 +175,8 @@ pub(crate) mod api {
     /// reveals, and decremented if stale inferences are invalidated by inconsistent edits.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct InferenceStats {
-        pub(super) safe_by_level: [u32; DifficultyLevel::COUNT],
-        pub(super) mine_by_level: [u32; DifficultyLevel::COUNT],
+        pub(crate) safe_by_level: [u32; DifficultyLevel::COUNT],
+        pub(crate) mine_by_level: [u32; DifficultyLevel::COUNT],
     }
 
     impl InferenceStats {
@@ -270,14 +297,14 @@ pub(crate) mod api {
     }
 }
 
-pub(super) use api::{
+pub(crate) use api::{
     BoardCell, Cell as UserCell, CellValue as UserCellValue, DifficultyLevel, InferenceStats,
     InferredValue,
 };
 
 impl InferenceStats {
     #[inline]
-    pub(super) fn record(&mut self, value: CellValue, level: DifficultyLevel) {
+    pub(crate) fn record(&mut self, value: CellValue, level: DifficultyLevel) {
         if value == CellValue::CLEARED {
             self.safe_by_level[level.index()] += 1;
         } else if value == CellValue::INF_MINE {
@@ -288,7 +315,7 @@ impl InferenceStats {
     }
 
     #[inline]
-    pub(super) fn unrecord(&mut self, value: CellValue, level: DifficultyLevel) {
+    pub(crate) fn unrecord(&mut self, value: CellValue, level: DifficultyLevel) {
         if value == CellValue::CLEARED {
             self.safe_by_level[level.index()] = self.safe_by_level[level.index()].saturating_sub(1);
         } else if value == CellValue::INF_MINE {
@@ -299,7 +326,7 @@ impl InferenceStats {
 
 impl BoardCell {
     #[inline]
-    pub(super) fn from_cell_state(
+    pub(crate) fn from_cell_state(
         point: Point,
         value: CellValue,
         inferred_level: Option<DifficultyLevel>,
@@ -315,15 +342,15 @@ impl BoardCell {
 
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
-pub(super) struct CellIdx(u32);
+pub(crate) struct CellIdx(u32);
 
 impl CellIdx {
-    pub(super) fn neighbor_offsets(width: u32) -> [i32; 8] {
+    pub(crate) fn neighbor_offsets(width: u32) -> [i32; 8] {
         let w = width as i32;
         [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]
     }
 
-    pub(super) fn neighbor_iter<'a>(
+    pub(crate) fn neighbor_iter<'a>(
         &self,
         offsets: &'a [i32; 8],
         directions: DirectionSet,
@@ -336,7 +363,7 @@ impl CellIdx {
         })
     }
 
-    pub(super) fn neighbor_dirs_iter<'a>(
+    pub(crate) fn neighbor_dirs_iter<'a>(
         &self,
         offsets: &'a [i32; 8],
         directions: DirectionSet,
@@ -351,19 +378,19 @@ impl CellIdx {
 
     #[inline]
     #[must_use]
-    pub(super) fn val(&self) -> u32 {
+    pub(crate) fn val(&self) -> u32 {
         self.0
     }
 
     #[inline]
     #[must_use]
-    pub(super) fn inc(&self) -> Self {
+    pub(crate) fn inc(&self) -> Self {
         Self(self.0 + 1)
     }
 
     #[inline]
     #[must_use]
-    pub(super) fn offset(&self, offset: i32) -> Self {
+    pub(crate) fn offset(&self, offset: i32) -> Self {
         debug_assert!(self.0 as i32 > -offset);
         Self(self.0.wrapping_add_signed(offset))
     }
@@ -375,7 +402,7 @@ impl CellIdx {
     /// Lane `k` (`0..=7`, corresponding to NW..SE) toggles bit `7 - k` in the neighbor because
     /// from that neighbor's point of view, `idx` lies in the opposite compass direction.
     #[inline]
-    pub(super) fn update_neighbors(
+    pub(crate) fn update_neighbors(
         &self,
         cells: &mut [Cell],
         width: u32,
@@ -483,24 +510,24 @@ impl Display for CellIdx {
 /// - [`Self::cell_type`]: calculated via `value.saturating_sub(8)` mapped to [`CellType`].
 #[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct CellValue(u8);
+pub(crate) struct CellValue(u8);
 
 impl CellValue {
     const INFERRED_MASK: u8 = 0b1001;
 
     /// The solver deduced the cell is safe.
-    pub(super) const CLEARED: Self = Self(0b1001);
+    pub(crate) const CLEARED: Self = Self(0b1001);
     /// Nothing is known about the cell.
-    pub(super) const UNKNOWN: Self = Self(0b1100);
+    pub(crate) const UNKNOWN: Self = Self(0b1100);
     /// Cell is an interior wall.
-    pub(super) const WALL: Self = Self(0b1010);
+    pub(crate) const WALL: Self = Self(0b1010);
     /// The cell is provided as a mine.
-    pub(super) const MINE: Self = Self(0b1110);
+    pub(crate) const MINE: Self = Self(0b1110);
     /// The solver deduced the cell is a mine.
-    pub(super) const INF_MINE: Self = Self(0b1111);
+    pub(crate) const INF_MINE: Self = Self(0b1111);
 
     /// Creates the value of a revealed, user-supplied count cell.
-    pub(super) fn for_mine_count(mine_count: u8) -> CellValue {
+    pub(crate) fn for_mine_count(mine_count: u8) -> CellValue {
         assert!(
             mine_count <= 8,
             "invalid opened mine count {mine_count}: expected 0..=8"
@@ -510,38 +537,38 @@ impl CellValue {
 
     #[inline]
     #[cfg(test)]
-    pub(super) fn is_safe(&self) -> bool {
+    pub(crate) fn is_safe(&self) -> bool {
         self.0 <= Self::CLEARED.0
     }
 
     #[inline]
-    pub(super) fn is_opened(&self) -> bool {
+    pub(crate) fn is_opened(&self) -> bool {
         self.0 < Self::CLEARED.0
     }
 
     #[inline]
-    pub(super) fn is_mine(&self) -> bool {
+    pub(crate) fn is_mine(&self) -> bool {
         self.0 >= Self::MINE.0
     }
 
     #[inline]
-    pub(super) fn is_inferred(&self) -> bool {
+    pub(crate) fn is_inferred(&self) -> bool {
         self.0 & Self::INFERRED_MASK == Self::INFERRED_MASK
     }
 
     #[inline]
-    pub(super) fn is_unknown(&self) -> bool {
+    pub(crate) fn is_unknown(&self) -> bool {
         *self == Self::UNKNOWN
     }
 
     #[inline]
-    pub(super) fn is_wall(&self) -> bool {
+    pub(crate) fn is_wall(&self) -> bool {
         *self == Self::WALL
     }
 
     /// For open cells, this returns the mine count.
     #[inline]
-    pub(super) fn mine_count(&self) -> u8 {
+    pub(crate) fn mine_count(&self) -> u8 {
         debug_assert!(self.is_opened());
         self.0
     }
@@ -555,7 +582,7 @@ impl CellValue {
 
     /// Returns the high-level [`CellType`] classification for this cell value.
     #[inline]
-    pub(super) fn cell_type(&self) -> CellType {
+    pub(crate) fn cell_type(&self) -> CellType {
         static CELL_TYPES: [CellType; 16] = [
             CellType::Opened,
             CellType::Opened,
@@ -577,7 +604,7 @@ impl CellValue {
         CELL_TYPES[(self.0 & 0xf) as usize]
     }
 
-    pub(super) fn remaining_mines(&self, neighbors: NeighborSets) -> i8 {
+    pub(crate) fn remaining_mines(&self, neighbors: NeighborSets) -> i8 {
         // only valid for count cells
         debug_assert!(self.is_opened());
         self.mine_count() as i8 - neighbors.mines.len() as i8
@@ -586,7 +613,7 @@ impl CellValue {
     /// Returns `true` if this cell's count cannot be satisfied by its neighbors, i.e. it needs
     /// more mines than it has unknown neighbors left to hold, or it has more
     /// mines than remaining spaces
-    pub(super) fn is_invalid(&self, neighbors: NeighborSets) -> bool {
+    pub(crate) fn is_invalid(&self, neighbors: NeighborSets) -> bool {
         // only valid for count cells
         debug_assert!(self.is_opened());
         let mine_neighbors = neighbors.mines.len() as i8;
@@ -598,7 +625,7 @@ impl CellValue {
 
     /// Returns the inferred neighbor value (`CLEARED` or `INF_MINE`) if all remaining
     /// unknown neighbors of this opened count cell are forced, or `None` otherwise.
-    pub(super) fn infer_neighbors(&self, neighbors: NeighborSets) -> Option<CellValue> {
+    pub(crate) fn infer_neighbors(&self, neighbors: NeighborSets) -> Option<CellValue> {
         // only valid for count cells
         debug_assert!(self.is_opened());
 
@@ -640,7 +667,7 @@ impl From<BoardCell> for CellValue {
 
 impl CellValue {
     #[inline]
-    pub(super) fn into_user_state(
+    pub(crate) fn into_user_state(
         self,
         inferred_level: Option<DifficultyLevel>,
     ) -> (UserCellValue, InferredValue) {
@@ -681,23 +708,23 @@ impl Display for CellValue {
 /// so `MineField` only pays one bounds check and one base-pointer load per cell access.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(C, align(8))]
-pub(super) struct Cell {
-    pub(super) value: CellValue,
+pub(crate) struct Cell {
+    pub(crate) value: CellValue,
     /// When `value.is_inferred()` (`CLEARED` / `INF_MINE`), stores the [`DifficultyLevel`] that
     /// deduced this inference; `None` for all non-inferred states.
-    pub(super) inferred_level: Option<DifficultyLevel>,
-    pub(super) flags: CellFlags,
-    pub(super) neighbors: NeighborSets,
+    pub(crate) inferred_level: Option<DifficultyLevel>,
+    pub(crate) flags: CellFlags,
+    pub(crate) neighbors: NeighborSets,
 }
 
 impl Cell {
-    pub(super) const UNKNOWN: Self = Self {
+    pub(crate) const UNKNOWN: Self = Self {
         value: CellValue::UNKNOWN,
         inferred_level: None,
         flags: CellFlags::new(),
         neighbors: NeighborSets::all_unknown(),
     };
-    pub(super) const WALL: Self = Self {
+    pub(crate) const WALL: Self = Self {
         value: CellValue::WALL,
         inferred_level: None,
         flags: CellFlags::new(),
@@ -705,7 +732,7 @@ impl Cell {
     };
 
     #[inline]
-    pub(super) fn remaining_mines(&self) -> i8 {
+    pub(crate) fn remaining_mines(&self) -> i8 {
         self.value.remaining_mines(self.neighbors)
     }
 }
@@ -742,7 +769,7 @@ impl IndexMut<CellIdx> for [Cell] {
     }
 }
 
-pub(super) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
+pub(crate) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
     const {
         assert!(size_of::<Cell>() == 8 && align_of::<Cell>() == 8);
     }
@@ -754,7 +781,7 @@ pub(super) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
 
 /// Resets an already-allocated bordered grid for a `width` × `height` board back to its initial
 /// all-`UNKNOWN` (plus border `WALL`) state in a single sequential row-by-row pass.
-pub(super) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32) {
+pub(crate) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32) {
     let w = width as usize;
     let h = height as usize;
     let stride = w + 1;
@@ -786,7 +813,7 @@ pub(super) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32
 /// Note: [`CellType::Opened`] represents a user-provided open cell that has an adjacent mine count.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum CellType {
+pub(crate) enum CellType {
     /// An interior wall
     Wall = 0,
     /// User-provided safe cell with an adjacent mine count (`is_opened() == true`).
@@ -810,7 +837,7 @@ impl CellType {
     const MINE_MASK: u8 = 0b0100;
     const INFERRED_MASK: u8 = 0b1000;
 
-    pub(super) fn mask(&self) -> u8 {
+    pub(crate) fn mask(&self) -> u8 {
         *self as u8
     }
 }
@@ -823,7 +850,7 @@ impl CellType {
 /// neighbor with a single precomputed `u32` XOR.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 #[repr(C, align(4))]
-pub(super) struct NeighborSets {
+pub(crate) struct NeighborSets {
     /// The directions of neighboring [`CellType::Unknown`] cells
     unknown: DirectionSet,
 
@@ -838,7 +865,7 @@ pub(super) struct NeighborSets {
 }
 
 impl NeighborSets {
-    pub(super) const fn all_unknown() -> Self {
+    pub(crate) const fn all_unknown() -> Self {
         Self {
             unknown: DirectionSet::ALL,
             opened: DirectionSet::EMPTY,
@@ -854,25 +881,25 @@ impl NeighborSets {
         unsafe { &mut *(self as *mut NeighborSets as *mut u32) }
     }
 
-    pub(super) fn unknown(&self) -> DirectionSet {
+    pub(crate) fn unknown(&self) -> DirectionSet {
         self.unknown
     }
 
-    pub(super) fn opened(&self) -> DirectionSet {
+    pub(crate) fn opened(&self) -> DirectionSet {
         self.opened
     }
 
-    pub(super) fn inferred(&self) -> DirectionSet {
+    pub(crate) fn inferred(&self) -> DirectionSet {
         self.inferred
     }
 
     #[cfg(any(test, feature = "debug"))]
-    pub(super) fn mines(&self) -> DirectionSet {
+    pub(crate) fn mines(&self) -> DirectionSet {
         self.mines
     }
 
     #[cfg(any(test, feature = "debug"))]
-    pub(super) fn all(&self) -> DirectionSet {
+    pub(crate) fn all(&self) -> DirectionSet {
         self.unknown | self.opened | self.mines | self.inferred
     }
 }
@@ -901,15 +928,15 @@ impl Display for NeighborSets {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub(super) struct IndexedCell {
-    pub(super) idx: CellIdx,
-    pub(super) cell: Cell,
+pub(crate) struct IndexedCell {
+    pub(crate) idx: CellIdx,
+    pub(crate) cell: Cell,
 }
 
 #[derive(Debug, Copy, Clone)]
-pub(super) struct IndexedCellValue {
-    pub(super) idx: CellIdx,
-    pub(super) value: CellValue,
+pub(crate) struct IndexedCellValue {
+    pub(crate) idx: CellIdx,
+    pub(crate) value: CellValue,
 }
 
 impl PartialEq for IndexedCellValue {
@@ -934,13 +961,13 @@ impl Ord for IndexedCellValue {
 
 /// A set of cells surrounding a given point, as determined by the neighbors mask
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub(super) struct IndexedNeighbors {
-    pub(super) idx: CellIdx,
-    pub(super) neighbors: DirectionSet,
+pub(crate) struct IndexedNeighbors {
+    pub(crate) idx: CellIdx,
+    pub(crate) neighbors: DirectionSet,
 }
 
 impl IndexedNeighbors {
-    pub(super) fn normalized(&self, width: u32) -> IndexedNeighbors {
+    pub(crate) fn normalized(&self, width: u32) -> IndexedNeighbors {
         let (dx, dy, neighbors) = self.neighbors.normalize_in_grid();
         let idx = CellIdx(
             self.idx
@@ -950,7 +977,7 @@ impl IndexedNeighbors {
         IndexedNeighbors { idx, neighbors }
     }
 
-    pub(super) fn id(&self) -> u32 {
+    pub(crate) fn id(&self) -> u32 {
         self.idx.0 << 8 | self.neighbors.mask() as u32
     }
 }
@@ -963,38 +990,38 @@ impl IndexedNeighbors {
 /// [`FlagMask::SUBSET_QUEUE`], bit `9` tracks transient BFS visitation
 /// ([`FlagMask::DESOLVE_VISITED`]), and bits `10..=15` remain free.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(super) struct CellFlags(u16);
+pub(crate) struct CellFlags(u16);
 
 impl CellFlags {
-    pub(super) const fn new() -> CellFlags {
+    pub(crate) const fn new() -> CellFlags {
         CellFlags(0)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn is_marked(&self, mask: FlagMask) -> bool {
+    pub(crate) fn is_marked(&self, mask: FlagMask) -> bool {
         self.0 & mask.0 != 0
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn mark(&mut self, mask: FlagMask) -> bool {
+    pub(crate) fn mark(&mut self, mask: FlagMask) -> bool {
         self.mark_mask(mask.0)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn clear(&mut self, mask: FlagMask) {
+    pub(crate) fn clear(&mut self, mask: FlagMask) {
         self.clear_mask(mask.0);
     }
 
     #[inline]
-    pub(super) fn is_marked_mask(&self, mask: u16) -> bool {
+    pub(crate) fn is_marked_mask(&self, mask: u16) -> bool {
         self.0 & mask != 0
     }
 
     #[inline]
-    pub(super) fn mark_mask(&mut self, mask: u16) -> bool {
+    pub(crate) fn mark_mask(&mut self, mask: u16) -> bool {
         if !self.is_marked_mask(mask) {
             self.0 |= mask;
             true
@@ -1004,7 +1031,7 @@ impl CellFlags {
     }
 
     #[inline]
-    pub(super) fn clear_mask(&mut self, mask: u16) {
+    pub(crate) fn clear_mask(&mut self, mask: u16) {
         self.0 &= !mask;
     }
 }
@@ -1048,37 +1075,37 @@ impl Display for CellFlags {
 
 /// Typed 16-bit mask selecting a flag bit in [`CellFlags`].
 #[derive(Debug, Copy, Clone)]
-pub(super) struct FlagMask(u16);
+pub(crate) struct FlagMask(u16);
 
 impl FlagMask {
     /// Queued in `partition_dirty_queue` (`Opened` cells only) for
     /// [`DifficultyLevel::Complex`] partition creation, splitting, or dissolution.
-    pub(super) const PARTITION_DIRTY: FlagMask = FlagMask(0b1);
+    pub(crate) const PARTITION_DIRTY: FlagMask = FlagMask(0b1);
     /// Queued in `basic_queue` (`Opened` cells only) for single-cell
     /// [`DifficultyLevel::Basic`] inspection.
-    pub(super) const BASIC_QUEUE: FlagMask = FlagMask(0b10);
+    pub(crate) const BASIC_QUEUE: FlagMask = FlagMask(0b10);
     /// Transiently queued in `desolve_queue` (`Opened` or formerly-`Opened` cells reverting in the
     /// current batch); guaranteed `0` outside `apply_updates` / `prepare_partition_solve`.
-    pub(super) const DESOLVE_QUEUE: FlagMask = FlagMask(0b100);
+    pub(crate) const DESOLVE_QUEUE: FlagMask = FlagMask(0b100);
     /// Present in `cleared_cells` (pruned lazily via `dirty_cleared` in `compact_inferred_lists`).
-    pub(super) const IN_CLEARED: FlagMask = FlagMask(0b1000);
+    pub(crate) const IN_CLEARED: FlagMask = FlagMask(0b1000);
     /// Present in `flagged_cells` (pruned lazily via `dirty_flagged` in `compact_inferred_lists`).
-    pub(super) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
+    pub(crate) const IN_FLAGGED: FlagMask = FlagMask(0b10000);
     /// Deduced via global `mine_count` (`global_inferred`) rather than local/partition rules.
-    pub(super) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
+    pub(crate) const GLOBAL_INFERRED: FlagMask = FlagMask(0b100000);
     /// Cached in `invalid_cells` (recorded by `process_basic`, pruned by `compact_inferred_lists`).
-    pub(super) const IN_INVALID: FlagMask = FlagMask(0b1000000);
+    pub(crate) const IN_INVALID: FlagMask = FlagMask(0b1000000);
     /// Cached non-zero `partition_ids[idx] != PartitionId::ZERO` indicator so non-partition passes
     /// avoid loading `partition_ids`.
-    pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
+    pub(crate) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
     /// Queued in `subset_queue` (`Opened` cells only) for pairwise
     /// [`DifficultyLevel::Pair`] inspection.
-    pub(super) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
+    pub(crate) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
     /// Transiently marked during [`MineField::process_desolved`](super::MineField::process_desolved)
     /// BFS traversal; guaranteed `0` outside it.
-    pub(super) const DESOLVE_VISITED: FlagMask = FlagMask(0b10_0000_0000);
+    pub(crate) const DESOLVE_VISITED: FlagMask = FlagMask(0b10_0000_0000);
 
-    pub(super) const fn mask(&self) -> u16 {
+    pub(crate) const fn mask(&self) -> u16 {
         self.0
     }
 }
@@ -1090,13 +1117,13 @@ impl FlagMask {
 /// pushed, its corresponding flag bit is marked; pushing an already-marked cell is a no-op. When
 /// popped, the flag bit is automatically cleared.
 #[derive(Debug, Clone)]
-pub(super) struct GuardedQueue<const MASK: u16> {
+pub(crate) struct GuardedQueue<const MASK: u16> {
     queue: Vec<CellIdx>,
 }
 
 impl<const MASK: u16> GuardedQueue<MASK> {
     /// Creates a new [`GuardedQueue`] with the specified initial capacity.
-    pub(super) fn with_capacity(capacity: usize) -> GuardedQueue<MASK> {
+    pub(crate) fn with_capacity(capacity: usize) -> GuardedQueue<MASK> {
         GuardedQueue {
             queue: Vec::with_capacity(capacity),
         }
@@ -1104,7 +1131,7 @@ impl<const MASK: u16> GuardedQueue<MASK> {
 
     /// Pushes `idx` to the back of the queue if not already marked with `MASK`.
     #[inline]
-    pub(super) fn push(&mut self, cells: &mut [Cell], idx: CellIdx) {
+    pub(crate) fn push(&mut self, cells: &mut [Cell], idx: CellIdx) {
         if cells[idx].flags.mark_mask(MASK) {
             self.queue.push(idx);
         }
@@ -1112,7 +1139,7 @@ impl<const MASK: u16> GuardedQueue<MASK> {
 
     /// Pops the most recently pushed index (LIFO) and clears `MASK` on its cell flags.
     #[inline]
-    pub(super) fn pop(&mut self, cells: &mut [Cell]) -> Option<IndexedCell> {
+    pub(crate) fn pop(&mut self, cells: &mut [Cell]) -> Option<IndexedCell> {
         self.queue.pop().map(|idx| {
             let cell = &mut cells[idx];
             // Read the 8-byte `Cell` before writing the 2-byte `flags` field (`clear_mask`) to
@@ -1129,27 +1156,27 @@ impl<const MASK: u16> GuardedQueue<MASK> {
     ///
     /// Call [`Self::clear_mask`] after processing the popped index so future pushes aren't blocked.
     #[inline]
-    pub(super) fn pop_keep_mask(&mut self) -> Option<CellIdx> {
+    pub(crate) fn pop_keep_mask(&mut self) -> Option<CellIdx> {
         self.queue.pop()
     }
 
     /// Clears `MASK` on `cells[idx]`, allowing `idx` to be pushed onto this queue again.
     #[inline]
-    pub(super) fn clear_mask(&self, cells: &mut [Cell], idx: CellIdx) {
+    pub(crate) fn clear_mask(&self, cells: &mut [Cell], idx: CellIdx) {
         cells[idx].flags.clear_mask(MASK);
     }
 
     #[inline]
-    pub(super) fn iter(&self) -> impl Iterator<Item = CellIdx> + use<'_, MASK> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = CellIdx> + use<'_, MASK> {
         self.queue.iter().copied()
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.queue.clear();
     }
 }
@@ -1159,7 +1186,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::solver::grid::{E, N, NE, NW, S, SE};
+    use crate::grid::{E, N, NE, NW, S, SE};
 
     #[test]
     fn test_cell_value_is_known_and_display() {
@@ -1497,7 +1524,7 @@ mod tests {
 
     #[test]
     fn test_cell_value_remaining_mines_infer_and_invalid() {
-        use crate::solver::grid::{E, N, S, W};
+        use crate::grid::{E, N, S, W};
 
         let val = CellValue::for_mine_count(2);
 
@@ -1569,7 +1596,7 @@ mod tests {
         .normalized(4);
         let c = IndexedNeighbors {
             idx: CellIdx(9),
-            neighbors: N | crate::solver::grid::W,
+            neighbors: N | crate::grid::W,
         }
         .normalized(4);
         let expected = IndexedNeighbors {

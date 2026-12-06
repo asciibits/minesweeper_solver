@@ -1,28 +1,25 @@
 //! Terminal pretty-printing and [`Display`] formatting for [`MineField`].
 
-use crate::solver::{
-    CellIdx,
-    cell::{InferredValue, UserCellValue},
-    coordinates,
+use crate::{
+    MineField,
+    cell::{CellIdx, InferredValue, UserCellValue, coordinates},
 };
-
-use super::MineField;
 use colored::Colorize;
 use std::fmt::{self, Display, Formatter};
 
-pub(super) struct ColoredMineField<'a> {
+pub(crate) struct ColoredMineField<'a> {
     field: &'a MineField,
 }
 
 impl<'a> ColoredMineField<'a> {
     #[allow(dead_code)]
-    pub(super) fn eprintln(field: &'a MineField) {
+    pub(crate) fn eprintln(field: &'a MineField) {
         eprintln!("{}", ColoredMineField { field });
     }
 
     #[cfg(debug_assertions)]
     #[allow(dead_code)]
-    pub(super) fn println(field: &'a MineField) {
+    pub(crate) fn println(field: &'a MineField) {
         println!("{}", ColoredMineField { field });
     }
 
@@ -228,7 +225,7 @@ impl Display for ColoredMineField<'_> {
 }
 
 #[derive(Debug)]
-pub(super) struct DetailMineField<'a>(&'a MineField);
+pub(crate) struct DetailMineField<'a>(&'a MineField);
 
 impl<'a> DetailMineField<'a> {
     #[allow(dead_code)]

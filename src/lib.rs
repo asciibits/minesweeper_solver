@@ -54,19 +54,33 @@
 //! - [`Game::from_spec`] also accepts a two-part spec separated by a line of `'='` characters
 //!   (`<board spec>\n===\n<visible MineField spec>`).
 
-mod solver;
+mod bitset;
+mod board;
+mod cell;
+#[cfg(any(test, feature = "debug"))]
+mod display;
+mod game;
+mod grid;
+mod hunt;
+mod metrics;
+mod mine_field;
+mod options;
+mod partition;
+mod priority_queue;
+mod probability;
+mod utils;
 
-pub use solver::{
-    Board, BoardHunter, CellProbability, EntropySource, FrontierCell, HuntCriteria, HuntOutcome,
-    HuntedBoard, MineField, OsRandom, SolveDepth, SolveLimits, SolveOptions, SolveOutcome,
-    SolverError, StartConstraint,
-    cell::api::{
-        BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue,
-        LevelGranularity,
-    },
-    game::Game,
-    grid::Point,
+pub use board::Board;
+pub use cell::api::{
+    BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue, LevelGranularity,
 };
+pub use game::Game;
+pub use grid::Point;
+pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
+pub use mine_field::MineField;
+pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
+pub use probability::{CellProbability, FrontierCell};
+pub use utils::{EntropySource, OsRandom, StartConstraint};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

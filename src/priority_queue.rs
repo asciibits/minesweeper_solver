@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::solver::{
+use crate::{
     bitset::{BitIndex, BitSet, BitWord, IndexArray, define_u8_idx},
     partition::{UnsolvedCell, UnsolvedIdx},
 };
@@ -14,7 +14,7 @@ impl BucketIdx {
 }
 
 #[derive(Clone)]
-pub(super) struct SolutionCountQueue<T: BitWord> {
+pub(crate) struct SolutionCountQueue<T: BitWord> {
     table: IndexArray<BucketIdx, BitSet<T, UnsolvedIdx>, 16>,
     id_to_bucket: T::WordArray<BucketIdx>,
     len: u8,
@@ -59,7 +59,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         SOL_COUNT_TO_BUCKET[solution_count as usize]
     }
 
-    pub(super) fn new(unsolved_cells: &[UnsolvedCell<T>]) -> Self {
+    pub(crate) fn new(unsolved_cells: &[UnsolvedCell<T>]) -> Self {
         debug_assert!(unsolved_cells.len() <= T::BITS as usize);
         let mut id_to_bucket = T::word_array(BucketIdx::NONE);
         let id_to_bucket_slice = id_to_bucket.as_mut();
@@ -82,7 +82,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         }
     }
 
-    pub(super) fn pop_min(&mut self) -> Option<IndexedSolutionCount> {
+    pub(crate) fn pop_min(&mut self) -> Option<IndexedSolutionCount> {
         let min_bucket = self.non_empty_buckets.min_bit()?;
         let min_cells = &mut self.table[min_bucket];
         let min_cell_idx = min_cells.pop_min_bit().unwrap();
@@ -96,7 +96,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         })
     }
 
-    pub(super) fn update(&mut self, i: UnsolvedIdx, solution_count: u8) {
+    pub(crate) fn update(&mut self, i: UnsolvedIdx, solution_count: u8) {
         let new_bucket = Self::bucket_index(solution_count);
         let old_bucket = self.id_to_bucket.as_ref()[i.index()];
         if old_bucket != BucketIdx::NONE {
@@ -110,7 +110,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         self.non_empty_buckets.set_bit(new_bucket);
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = IndexedSolutionCount> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = IndexedSolutionCount> {
         SolutionCountQueueIter::new(self)
     }
 }
@@ -141,9 +141,9 @@ impl<T: BitWord> Display for SolutionCountQueue<T> {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(super) struct IndexedSolutionCount {
-    pub(super) id: UnsolvedIdx,
-    pub(super) solution_count: u8,
+pub(crate) struct IndexedSolutionCount {
+    pub(crate) id: UnsolvedIdx,
+    pub(crate) solution_count: u8,
 }
 
 #[derive(Copy, Clone)]
@@ -185,7 +185,7 @@ impl<'a, T: BitWord> Iterator for SolutionCountQueueIter<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::bitset::BitIndex;
+    use crate::bitset::BitIndex;
 
     fn idx(i: u8) -> UnsolvedIdx {
         UnsolvedIdx::from_u8(i)
