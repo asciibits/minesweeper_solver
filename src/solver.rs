@@ -980,6 +980,7 @@ impl MineField {
     /// Progressively runs solver passes until at least one safe cell is deduced (accessible via
     /// [`MineField::inferred_safe_cells`]), without calculating marginal probabilities.
     ///
+    /// Equivalent to `self.solve_with_options(SolveOptions::new().with_return_early(true)).has_safe_cell()`.
     /// Always drains [`DifficultyLevel::Basic`] completely across the board first, returning `true`
     /// immediately once any safe cell is already known or deduced. Higher passes stop early once a
     /// safe deduction is found.
@@ -997,7 +998,7 @@ impl MineField {
     /// );
     /// ```
     pub fn solve_until_safe(&mut self) -> bool {
-        self.solve_until_safe_with_options(SolveOptions::new())
+        self.solve_with_options(SolveOptions::new().with_return_early(true))
             .has_safe_cell()
     }
 
@@ -1005,18 +1006,12 @@ impl MineField {
     ///
     /// Returns `true` if at least one safe cell is known or deduced before `timeout` expires.
     pub fn solve_until_safe_with_timeout(&mut self, timeout: Duration) -> bool {
-        self.solve_until_safe_with_options(SolveOptions::new().with_max_duration(timeout))
-            .has_safe_cell()
-    }
-
-    /// Like [`MineField::solve_until_safe`], governed by `options` (including [`SolveDepth`],
-    /// budgets, and [`LevelGranularity`]) and returning a [`SolveOutcome`] with completion status
-    /// and remaining budgets for reuse.
-    ///
-    /// Stops as soon as any safe cell is known or deduced (leaving `options.return_early()`
-    /// unchanged in [`SolveOutcome::remaining_options`]).
-    pub fn solve_until_safe_with_options(&mut self, options: SolveOptions) -> SolveOutcome {
-        self.solve_with_options_inner(options.solve_depth, options, true)
+        self.solve_with_options(
+            SolveOptions::new()
+                .with_return_early(true)
+                .with_max_duration(timeout),
+        )
+        .has_safe_cell()
     }
 
     /// Exhaustively runs all logical deductions across the board without calculating marginal
@@ -1053,65 +1048,14 @@ impl MineField {
             .is_complete()
     }
 
-    /// Runs logical deductions governed by `options` (including [`SolveDepth`], budgets, and
-    /// [`LevelGranularity`]), returning a [`SolveOutcome`] with completion status, interruption
-    /// flags, and remaining budget for subsequent calls.
+    /// Runs logical deductions governed by `options` (including [`SolveDepth`],
+    /// `return_early`, budgets, and [`LevelGranularity`]), returning a [`SolveOutcome`] with
+    /// completion status, interruption flags, and remaining budget for subsequent calls.
     pub fn solve_with_options(&mut self, options: SolveOptions) -> SolveOutcome {
-        self.solve_with_options_inner(options.solve_depth, options, options.return_early)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn solve_depth(&mut self, depth: SolveDepth) -> bool {
-        self.solve_depth_with_options(depth, SolveOptions::new())
-            .is_complete()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn solve_depth_with_timeout(&mut self, depth: SolveDepth, timeout: Duration) -> bool {
-        self.solve_depth_with_options(depth, SolveOptions::new().with_max_duration(timeout))
-            .is_complete()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn solve_depth_with_options(
-        &mut self,
-        depth: SolveDepth,
-        options: SolveOptions,
-    ) -> SolveOutcome {
-        self.solve_with_options_inner(depth, options, options.return_early)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn solve_until_safe_depth(&mut self, depth: SolveDepth) -> bool {
-        self.solve_until_safe_depth_with_options(depth, SolveOptions::new())
-            .has_safe_cell()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn solve_until_safe_depth_with_options(
-        &mut self,
-        depth: SolveDepth,
-        options: SolveOptions,
-    ) -> SolveOutcome {
-        self.solve_with_options_inner(depth, options, true)
-    }
-
-    fn solve_with_options_inner(
-        &mut self,
-        depth: SolveDepth,
-        options: SolveOptions,
-        early_exit_on_safe: bool,
-    ) -> SolveOutcome {
         let normalized_options = options.normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
-        let pass_opts = SolvePassOptions {
-            early_exit_on_safe,
-            fallback_density: normalized_options.fallback_density,
-            calculate_probabilities: false,
-            level_granularity: normalized_options.level_granularity,
-        };
         let (complete, interrupted, skipped_too_large, has_safe_cell) =
-            self.solve_with_budget(depth, pass_opts, &mut budget);
+            self.solve_with_budget(normalized_options, &mut budget);
         budget.into_outcome(
             normalized_options,
             complete,
@@ -1126,27 +1070,20 @@ impl MineField {
         granularity: LevelGranularity,
         budget: &mut SolveBudget,
     ) -> (bool, bool) {
-        let pass_opts = SolvePassOptions {
-            early_exit_on_safe: true,
-            fallback_density: DEFAULT_MINE_DENSITY,
-            calculate_probabilities: false,
-            level_granularity: granularity,
-        };
-        let (_, interrupted, _, has_safe_cell) =
-            self.solve_with_budget(SolveDepth::Complete, pass_opts, budget);
+        let options = SolveOptions::new()
+            .with_return_early(true)
+            .with_level_granularity(granularity);
+        let (_, interrupted, _, has_safe_cell) = self.solve_with_budget(options, budget);
         (has_safe_cell, interrupted)
     }
 
     fn solve_with_budget(
         &mut self,
-        depth: SolveDepth,
-        pass_opts: SolvePassOptions,
+        options: SolveOptions,
         budget: &mut SolveBudget,
     ) -> (bool, bool, bool, bool) {
-        if pass_opts.early_exit_on_safe
-            && self.basic_queue.is_empty()
-            && self.has_inferred_safe_cells()
-        {
+        let depth = options.solve_depth;
+        if options.return_early && self.basic_queue.is_empty() && self.has_inferred_safe_cells() {
             let complete = match depth {
                 SolveDepth::Basic => true,
                 SolveDepth::Pair => self.pair_complete,
@@ -1157,7 +1094,7 @@ impl MineField {
             return (complete, false, false, true);
         }
 
-        let prefix = self.solve_logical_prefix(depth, pass_opts, budget);
+        let prefix = self.solve_logical_prefix(depth, options, budget);
         if prefix.interrupted {
             return (
                 false,
@@ -1166,7 +1103,7 @@ impl MineField {
                 prefix.found_safe || self.has_inferred_safe_cells(),
             );
         }
-        if pass_opts.early_exit_on_safe && prefix.found_safe {
+        if options.return_early && prefix.found_safe {
             let complete = match depth {
                 SolveDepth::Basic => true,
                 SolveDepth::Pair => !prefix.exited_early && self.pair_complete,
@@ -1193,7 +1130,7 @@ impl MineField {
             );
         }
 
-        let outcome = self.run_depth(SolveDepth::Complete, pass_opts, budget);
+        let outcome = self.run_depth(SolveDepth::Complete, options, false, budget);
         (
             !outcome.exited_early && outcome.summary.is_complete(),
             outcome.summary.interrupted > 0,
@@ -1249,20 +1186,10 @@ impl MineField {
     ///   fallback if interrupted or oversized, or `NotCalculated` only if the board is globally
     ///   unsatisfiable).
     pub fn calculate_probabilities_with_options(&mut self, options: SolveOptions) -> SolveOutcome {
-        let normalized_density = normalize_fallback_density(options.fallback_density);
-        let normalized_options = SolveOptions {
-            fallback_density: normalized_density,
-            ..options
-        };
+        let normalized_options = options.normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
-        let pass_opts = SolvePassOptions {
-            early_exit_on_safe: false,
-            fallback_density: normalized_density,
-            calculate_probabilities: true,
-            level_granularity: normalized_options.level_granularity,
-        };
 
-        let prefix = self.solve_logical_prefix(SolveDepth::Pair, pass_opts, &mut budget);
+        let prefix = self.solve_logical_prefix(SolveDepth::Pair, normalized_options, &mut budget);
         if prefix.interrupted {
             return budget.into_outcome(
                 normalized_options,
@@ -1273,7 +1200,9 @@ impl MineField {
             );
         }
 
-        if let Some(summary) = self.cached_probabilities_summary(Some(normalized_density)) {
+        if let Some(summary) =
+            self.cached_probabilities_summary(Some(normalized_options.fallback_density))
+        {
             self.metrics.inc(Counter::ProbabilityCacheHits);
             return budget.into_outcome(
                 normalized_options,
@@ -1284,7 +1213,7 @@ impl MineField {
             );
         }
 
-        let outcome = self.run_depth(SolveDepth::Complete, pass_opts, &mut budget);
+        let outcome = self.run_depth(SolveDepth::Complete, normalized_options, true, &mut budget);
         budget.into_outcome(
             normalized_options,
             outcome.summary.is_complete(),
@@ -1355,7 +1284,8 @@ impl MineField {
     fn run_depth(
         &mut self,
         depth: SolveDepth,
-        opts: SolvePassOptions,
+        opts: SolveOptions,
+        calculate_probabilities: bool,
         budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
         match depth {
@@ -1372,8 +1302,10 @@ impl MineField {
                     summary,
                 }
             }
-            SolveDepth::Pair => self.solve_pair_pass(opts, budget),
-            SolveDepth::Complete => self.solve_complete_pass(opts, budget),
+            SolveDepth::Pair => self.solve_pair_pass(budget),
+            SolveDepth::Complete => {
+                self.solve_complete_pass(opts, calculate_probabilities, budget)
+            }
         }
     }
 
@@ -1395,13 +1327,13 @@ impl MineField {
     fn solve_logical_prefix(
         &mut self,
         max_depth: SolveDepth,
-        opts: SolvePassOptions,
+        opts: SolveOptions,
         budget: &mut SolveBudget,
     ) -> PrefixOutcome {
         let mut found_safe = false;
         let mut made_progress = false;
         loop {
-            let basic = self.run_depth(SolveDepth::Basic, opts, budget);
+            let basic = self.run_depth(SolveDepth::Basic, opts, false, budget);
             found_safe |= basic.found_safe;
             made_progress |= basic.made_progress;
             if basic.summary.interrupted > 0 {
@@ -1420,7 +1352,7 @@ impl MineField {
                     exited_early: false,
                 };
             }
-            if opts.early_exit_on_safe && found_safe {
+            if opts.return_early && found_safe {
                 return PrefixOutcome {
                     found_safe: true,
                     made_progress,
@@ -1438,7 +1370,7 @@ impl MineField {
                 };
             }
 
-            let pair = self.run_depth(SolveDepth::Pair, opts, budget);
+            let pair = self.run_depth(SolveDepth::Pair, opts, false, budget);
             found_safe |= pair.found_safe;
             made_progress |= pair.made_progress;
             if pair.summary.interrupted > 0 {
@@ -1449,7 +1381,7 @@ impl MineField {
                     exited_early: true,
                 };
             }
-            if opts.early_exit_on_safe && found_safe {
+            if opts.return_early && found_safe {
                 return PrefixOutcome {
                     found_safe: true,
                     made_progress,
@@ -1560,11 +1492,7 @@ impl MineField {
     ///   true` so `solve_logical_prefix` immediately cascades [`DifficultyLevel::Basic`]).
     /// - Newly inferred cells are marked at [`DifficultyLevel::Pair`] and their `Opened` neighbors
     ///   are staged onto `basic_queue`.
-    fn solve_pair_pass(
-        &mut self,
-        _opts: SolvePassOptions,
-        budget: &mut SolveBudget,
-    ) -> SolvePassOutcome {
+    fn solve_pair_pass(&mut self, budget: &mut SolveBudget) -> SolvePassOutcome {
         let width = self.width_with_border;
         let mut found_safe = false;
         let mut made_progress = false;
@@ -1728,7 +1656,8 @@ impl MineField {
     /// - `budget` reflects consumed work and elapsed duration.
     fn solve_complete_pass(
         &mut self,
-        opts: SolvePassOptions,
+        opts: SolveOptions,
+        calculate_probabilities: bool,
         budget: &mut SolveBudget,
     ) -> SolvePassOutcome {
         self.prepare_partition_solve();
@@ -1739,14 +1668,14 @@ impl MineField {
         let mut made_progress = false;
         let mut exited_early = false;
 
-        if opts.early_exit_on_safe || (budget.is_limited() && self.partitions.len() > 1) {
+        if opts.return_early || (budget.is_limited() && self.partitions.len() > 1) {
             let mut ordered = std::mem::take(&mut self.partition_order_buf);
             ordered.clear();
             ordered.extend(
                 self.partitions
                     .iter()
                     .filter(|(_, p)| {
-                        !opts.early_exit_on_safe || !p.stats().is_some_and(|s| s.is_complete())
+                        !opts.return_early || !p.stats().is_some_and(|s| s.is_complete())
                     })
                     .map(|(pid, p)| (p.len(), pid)),
             );
@@ -1759,7 +1688,7 @@ impl MineField {
                     self.solve_partition_entry(p, opts.level_granularity, budget, &mut summary);
                 found_cleared |= cleared;
                 made_progress |= inferred;
-                if opts.early_exit_on_safe && found_cleared {
+                if opts.return_early && found_cleared {
                     exited_early = true;
                     break;
                 }
@@ -1779,7 +1708,7 @@ impl MineField {
         }
 
         if !exited_early {
-            let needs_global = opts.calculate_probabilities
+            let needs_global = calculate_probabilities
                 || self.mine_count.is_some_and(|total_mines| {
                     let part_unknowns: usize = self
                         .partitions
@@ -1799,11 +1728,11 @@ impl MineField {
                     let t_prob = self.metrics.start_timer();
                     let (global_cleared, global_inferred) = self.populate_global_outcome(
                         opts.fallback_density,
-                        opts.calculate_probabilities.then_some(summary),
+                        calculate_probabilities.then_some(summary),
                     );
                     found_cleared |= global_cleared;
                     made_progress |= global_inferred;
-                    let activity = if opts.calculate_probabilities {
+                    let activity = if calculate_probabilities {
                         Activity::ProbabilityCalculation
                     } else {
                         Activity::GlobalDeduction
@@ -3406,7 +3335,7 @@ impl MineField {
             }
         }
         field.apply_updates();
-        field.solve_depth(SolveDepth::Basic);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         field
     }
 }
@@ -3467,9 +3396,8 @@ impl SolveOptions {
         }
     }
 
-    /// Limits [`MineField::solve_with_options`] and [`MineField::solve_until_safe_with_options`]
-    /// to at most `depth` ([`SolveDepth::Basic`], [`SolveDepth::Pair`], or
-    /// [`SolveDepth::Complete`]; defaults to [`SolveDepth::Complete`]).
+    /// Limits [`MineField::solve_with_options`] to at most `depth` ([`SolveDepth::Basic`],
+    /// [`SolveDepth::Pair`], or [`SolveDepth::Complete`]; defaults to [`SolveDepth::Complete`]).
     ///
     /// Ignored by [`MineField::calculate_probabilities_with_options`], which always evaluates the
     /// complete board.
@@ -3578,8 +3506,7 @@ impl SolveOptions {
     }
 }
 
-/// Completion summary and remaining budget returned by [`MineField::solve_with_options`],
-/// [`MineField::solve_until_safe_with_options`], and
+/// Completion summary and remaining budget returned by [`MineField::solve_with_options`] and
 /// [`MineField::calculate_probabilities_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolveOutcome {
@@ -3800,8 +3727,7 @@ impl SolveBudget {
     }
 }
 
-/// Maximum algorithmic pass depth for [`MineField::solve_with_options`] and
-/// [`MineField::solve_until_safe_with_options`].
+/// Maximum algorithmic pass depth for [`MineField::solve_with_options`].
 ///
 /// Distinct from [`DifficultyLevel`], which classifies the human difficulty tier of each deduced
 /// cell (including post-hoc [`DifficultyLevel::TripleLinear`] and
@@ -3818,14 +3744,6 @@ pub enum SolveDepth {
     /// `Basic` and `Pair` (default).
     #[default]
     Complete = 3,
-}
-
-#[derive(Clone, Copy)]
-struct SolvePassOptions {
-    early_exit_on_safe: bool,
-    fallback_density: f64,
-    calculate_probabilities: bool,
-    level_granularity: LevelGranularity,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -4386,7 +4304,7 @@ mod tests {
             "1...1
              .....",
         );
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         let c00 = field.cell_idx(Point::new(0, 0));
         let c40 = field.cell_idx(Point::new(4, 0));
@@ -4413,7 +4331,7 @@ mod tests {
         // Reveal the middle top cell (2, 0) as Opened(2): now both components are bridged
         // into a single 10-cell partition!
         field.update("..2");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         let merged_pid = field.partition_id(c20);
@@ -4432,7 +4350,7 @@ mod tests {
             ".1.1.
              .....",
         );
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         let c00 = field.cell_idx(Point::new(0, 0));
         let c10 = field.cell_idx(Point::new(1, 0));
@@ -4460,7 +4378,7 @@ mod tests {
         // partitions: {(0,0), (0,1), (1,0)} and {(3,0), (4,0), (4,1)}, while (2,0)
         // and its inferred-safe neighbors get partition_id == 0.
         field.update("..0");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
 
         assert_eq!(field.partitions.len(), 2);
@@ -4742,7 +4660,7 @@ mod tests {
             ".333.
              .....",
         );
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
 
         // (1,1), (2,1), (3,1) are inferred as Mine and removed from partitions (partition_id == 0).
@@ -4775,13 +4693,13 @@ mod tests {
     fn test_partition_split_leaves_no_stale_partition_ids() {
         // Initially one partition {0..=4} bridged through cell 2.
         let mut field = MineField::create(".1.1.");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         // Reverting cell 1 to Unknown leaves only {2, 3, 4} connected.
         field.update("._");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         let c1 = field.cell_idx(Point::new(1, 0));
@@ -4792,12 +4710,12 @@ mod tests {
     #[test]
     fn test_partition_dissolution_leaves_no_stale_partition_ids() {
         let mut field = MineField::create(".1.");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         field.update("._");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert!(field.partitions.is_empty());
         for &pid in field.partition_ids.iter() {
@@ -4844,14 +4762,14 @@ mod tests {
     #[test]
     fn test_queue_draining_and_queue_flag_lifecycle() {
         let mut field = MineField::create("1.1\n...\n1.1");
-        field.solve_depth(SolveDepth::Basic);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         // Basic stages eligible opened candidates (`>= 2` unknowns) onto `subset_queue` without
         // double-queuing onto `partition_dirty_queue`.
         assert!(field.basic_queue.is_empty());
         assert!(!field.subset_queue.is_empty());
         assert!(field.partition_dirty_queue.is_empty());
 
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         assert!(field.subset_queue.is_empty());
         assert!(!field.partition_dirty_queue.is_empty());
 
@@ -4890,7 +4808,7 @@ mod tests {
         // Eager dissolve on `index_pending` / `process_desolved` already removed the partition and
         // queued only surviving unsettled `Opened` cells.
         assert!(field.partitions.is_empty());
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         assert!(field.subset_queue.is_empty());
         field.partition();
         assert!(field.partition_dirty_queue.is_empty());
@@ -4901,7 +4819,7 @@ mod tests {
     fn test_process_desolved_multiple_partitions_avoids_redundant_walks() {
         // Two independent partitions: left (0,0) and right (4,0)
         let mut field = MineField::create("1...1\n.....");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 2);
         let pid_before = field.next_partition_id;
@@ -5122,13 +5040,13 @@ mod tests {
              .....",
         );
         field.update("..2");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         // Replacing the bridge (2,0) with an interior wall splits into two 4-cell partitions
         field.update("..@");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 2);
         let c00 = field.cell_idx(Point::new(0, 0));
@@ -5137,7 +5055,7 @@ mod tests {
 
         // Restoring (2,0) as Opened(2) bridges the two partitions back into one
         field.update("..2");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
         assert_eq!(field.partition_id(c00), field.partition_id(c40));
@@ -5272,7 +5190,7 @@ mod tests {
     fn test_singleton_partition_cleanup_resets_nonzero_partition_id() {
         // (0,0)=1 and (1,0)=1 share 2 unknown cells {(0,1), (1,1)} in a 4-cell partition
         let mut field = MineField::create("11.\n...");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         let c10 = field.cell_idx(Point::new(1, 0));
         let pid = field.partition_id(c10);
@@ -5281,7 +5199,7 @@ mod tests {
         // Reveal (2,0)=0 -> infers (1,1) Safe. Now (1,0)=1 has only 1 unknown neighbor (0,1),
         // which infers (0,1) Mine, dissolving the entire partition and resetting partition_ids.
         field.update("..0");
-        field.solve_depth(SolveDepth::Pair);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert!(field.partitions.is_empty());
         assert_eq!(field.partition_id(c10), PartitionId::ZERO);
@@ -6156,7 +6074,8 @@ mod tests {
                 },
             ])
             .unwrap();
-        with_unflagged_mine.solve_depth(SolveDepth::Basic);
+        with_unflagged_mine
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         assert_eq!(with_unflagged_mine.opened_count(), 2);
         assert_eq!(with_unflagged_mine.unknown_count(), 1);
         assert!(with_unflagged_mine.is_won());
@@ -6170,7 +6089,8 @@ mod tests {
                 value: UserCellValue::Opened(0),
             }])
             .unwrap();
-        pending_cleared.solve_depth(SolveDepth::Basic);
+        pending_cleared
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         // (1, 0) was inferred CLEARED by basic_solve via the adjacent `0` cell, not opened yet.
         assert_eq!(pending_cleared.opened_count(), 1);
         assert_eq!(pending_cleared.unknown_count(), 1);
@@ -6462,9 +6382,21 @@ mod tests {
             "121@.1.
              ...@...",
         );
-        assert!(only_121.solve_depth(SolveDepth::Basic));
+        assert!(
+            only_121
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic))
+                .is_complete()
+        );
         assert_eq!(only_121.inference_stats().total(), 0);
-        assert!(only_121.solve_until_safe_depth(SolveDepth::Pair));
+        assert!(
+            only_121
+                .solve_with_options(
+                    SolveOptions::new()
+                        .with_solve_depth(SolveDepth::Pair)
+                        .with_return_early(true),
+                )
+                .has_safe_cell()
+        );
         assert_eq!(
             only_121.cell(Point::new(1, 1)).inferred,
             InferredValue::Safe(DifficultyLevel::Basic)
@@ -6482,8 +6414,20 @@ mod tests {
              ...@...
              @1@@@@@",
         );
-        assert!(non_pair.solve_depth(SolveDepth::Pair));
-        assert!(!non_pair.solve_until_safe_depth(SolveDepth::Pair));
+        assert!(
+            non_pair
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))
+                .is_complete()
+        );
+        assert!(
+            !non_pair
+                .solve_with_options(
+                    SolveOptions::new()
+                        .with_solve_depth(SolveDepth::Pair)
+                        .with_return_early(true),
+                )
+                .has_safe_cell()
+        );
         assert_eq!(non_pair.inference_stats().total(), 0);
 
         // 3. `solve()` solves logically (including `1.1 / ... / @1@`) WITHOUT
@@ -6557,7 +6501,13 @@ mod tests {
              ..@...
              @@@@1@",
         );
-        assert!(capped.solve_until_safe_depth(SolveDepth::Basic));
+        assert!(capped
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Basic)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
         assert!(capped.partitions.is_empty());
         assert_eq!(capped.cell(Point::new(4, 0)).inferred, InferredValue::None);
         assert_eq!(capped.inference_stats().safe_count(DifficultyLevel::Basic), 3);
@@ -6566,8 +6516,20 @@ mod tests {
         // Opening the Basic safe cells leaves only `1.1 / ... / @1@`. Both `Basic` and `Pair`
         // return `false`; `solve_until_safe()` solves it as `Complex` under `Fast` granularity.
         capped.update("00\n00");
-        assert!(!capped.solve_until_safe_depth(SolveDepth::Basic));
-        assert!(!capped.solve_until_safe_depth(SolveDepth::Pair));
+        assert!(!capped
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Basic)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
+        assert!(!capped
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Pair)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
         // The 3 Basic-safe cells were confirmed as Opened(0), so stats stay at 3!
         assert_eq!(capped.inference_stats().safe_count(DifficultyLevel::Basic), 3);
 
@@ -6669,7 +6631,11 @@ mod tests {
         // 3 neighbors, stopping cleanly before checking any additional cells or entering
         // `Complete`.
         let step1 = basic_chain
-            .solve_depth_with_options(SolveDepth::Basic, SolveOptions::new().with_max_work(1));
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Basic)
+                    .with_max_work(1),
+            );
         assert_eq!(step1.remaining_work(), Some(0));
 
         let mut blocked = MineField::create(
@@ -6748,8 +6714,11 @@ mod tests {
         // Each `0` cell pops (1 work) and infers 3 neighbors (6 work) = 7 work total; with
         // `max_work(7)`, the first `0` finishes leaving remaining_work == 0, so the second `0`
         // waits in `basic_queue`.
-        let partial = two_zeros
-            .solve_depth_with_options(SolveDepth::Basic, SolveOptions::new().with_max_work(7));
+        let partial = two_zeros.solve_with_options(
+            SolveOptions::new()
+                .with_solve_depth(SolveDepth::Basic)
+                .with_max_work(7),
+        );
         assert!(!partial.is_complete());
         assert!(partial.was_interrupted());
         assert!(partial.has_safe_cell());
@@ -6757,7 +6726,7 @@ mod tests {
         assert_eq!(two_zeros.inference_stats().safe_count(DifficultyLevel::Basic), 3);
 
         // Resuming `Basic` finishes the second `0` cell!
-        let rest = two_zeros.solve_depth_with_options(SolveDepth::Basic, SolveOptions::new());
+        let rest = two_zeros.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         assert!(rest.is_complete());
         assert!(!rest.was_interrupted());
         assert_eq!(two_zeros.inference_stats().safe_count(DifficultyLevel::Basic), 6);
@@ -6769,8 +6738,11 @@ mod tests {
             "0.@0.@121
              ..@..@...",
         );
-        let basic_wave = full_basic_under_early
-            .solve_until_safe_with_options(SolveOptions::new().with_max_work(500));
+        let basic_wave = full_basic_under_early.solve_with_options(
+            SolveOptions::new()
+                .with_return_early(true)
+                .with_max_work(500),
+        );
         assert!(basic_wave.has_safe_cell());
         assert!(!basic_wave.is_complete());
         assert_eq!(
@@ -6789,20 +6761,21 @@ mod tests {
         //    `remaining_options()`, and early exit during `Basic` when targeting `Pair` marks
         //    `is_complete() == false` until `Pair` actually completes.
         let mut early_pair = MineField::create("0.@121\n..@...");
-        let pair_early = early_pair.solve_until_safe_depth_with_options(
-            SolveDepth::Pair,
-            SolveOptions::new().with_max_work(500),
+        let pair_early = early_pair.solve_with_options(
+            SolveOptions::new()
+                .with_solve_depth(SolveDepth::Pair)
+                .with_return_early(true)
+                .with_max_work(500),
         );
         assert!(pair_early.has_safe_cell());
         assert!(!pair_early.is_complete());
-        assert!(!pair_early.remaining_options().return_early());
+        assert!(pair_early.remaining_options().return_early());
 
-        // Chaining `remaining_options()` still runs exhaustively (`return_early` stayed `false`).
-        let chained =
-            early_pair.solve_depth_with_options(SolveDepth::Pair, pair_early.remaining_options());
+        let chained = early_pair
+            .solve_with_options(pair_early.remaining_options().with_return_early(false));
         assert!(chained.is_complete());
-        let repeat_safe = early_pair
-            .solve_until_safe_depth_with_options(SolveDepth::Pair, chained.remaining_options());
+        let repeat_safe =
+            early_pair.solve_with_options(chained.remaining_options().with_return_early(true));
         assert!(repeat_safe.has_safe_cell());
         assert!(repeat_safe.is_complete());
 
@@ -6811,10 +6784,14 @@ mod tests {
              ..@...@...
              @@@@1@@@@@",
         );
-        let step_safe =
-            preserve_chain.solve_until_safe_with_options(SolveOptions::new().with_max_work(500));
-        assert!(!step_safe.remaining_options().return_early());
-        let exhaust = preserve_chain.solve_with_options(step_safe.remaining_options());
+        let step_safe = preserve_chain.solve_with_options(
+            SolveOptions::new()
+                .with_return_early(true)
+                .with_max_work(500),
+        );
+        assert!(step_safe.remaining_options().return_early());
+        let exhaust =
+            preserve_chain.solve_with_options(step_safe.remaining_options().with_return_early(false));
         assert!(exhaust.is_complete());
         assert_eq!(
             preserve_chain.cell(Point::new(4, 0)).inferred,
@@ -6874,7 +6851,7 @@ mod tests {
         assert_eq!(field.cells[c0].solve_level, None);
         assert_eq!(field.cells[c1].solve_level, None);
 
-        field.solve_depth(SolveDepth::Basic);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         assert_eq!(field.cells[c0].solve_level, Some(DifficultyLevel::Basic));
         assert_eq!(field.cells[c1].solve_level, Some(DifficultyLevel::Basic));
 
@@ -6887,7 +6864,7 @@ mod tests {
         assert_eq!(field.cells[c0].solve_level, None);
         assert_eq!(field.cells[c1].solve_level, None);
 
-        field.solve_depth(SolveDepth::Basic);
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         assert_eq!(field.cells[c0].solve_level, Some(DifficultyLevel::Basic));
         assert_eq!(field.cells[c1].solve_level, Some(DifficultyLevel::Basic));
 
@@ -6922,10 +6899,17 @@ mod tests {
         );
         // Before `C=(1,1)` opens, S1 touches (1,1),(1,2),(2,2),(3,2) and S2 touches
         // (1,2),(2,2),(2,3); Pair finds nothing and drains `subset_queue`.
-        assert!(!board.solve_until_safe_depth(SolveDepth::Pair));
-
+        assert!(!board
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Pair)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
         board.update("@@@@\n@1");
-        assert!(board.solve_depth(SolveDepth::Pair));
+        assert!(board
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))
+            .is_complete());
         let mut safe: Vec<_> = board.inferred_safe_cells().collect();
         safe.sort();
         assert_eq!(safe, vec![Point::new(2, 3), Point::new(3, 2)]);
@@ -6936,7 +6920,13 @@ mod tests {
     fn test_pair_ignores_identical_pairs_and_invalid_siblings() {
         // Identical unknown sets with diff == 0 make 0 inferences and must not report progress.
         let mut identical = MineField::create("11\n..");
-        assert!(!identical.solve_until_safe_depth(SolveDepth::Pair));
+        assert!(!identical
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Pair)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
         assert_eq!(identical.inference_stats().total(), 0);
 
         // If one sibling becomes locally invalid mid-pass after a safe/mine neighbor update,
@@ -6955,15 +6945,7 @@ mod tests {
                 .is_invalid(with_invalid.cells[c10].neighbors)
         );
         with_invalid.subset_queue.push(&mut with_invalid.cells, c20);
-        let outcome = with_invalid.solve_pair_pass(
-            SolvePassOptions {
-                early_exit_on_safe: false,
-                fallback_density: DEFAULT_MINE_DENSITY,
-                calculate_probabilities: false,
-                level_granularity: LevelGranularity::Fast,
-            },
-            &mut SolveBudget::unlimited(),
-        );
+        let outcome = with_invalid.solve_pair_pass(&mut SolveBudget::unlimited());
         assert!(!outcome.made_progress);
         assert_eq!(with_invalid.inference_stats().total(), 0);
         assert!(with_invalid.inferred_mine_cells().next().is_none());
@@ -6972,22 +6954,36 @@ mod tests {
     #[test]
     fn test_pair_respects_work_and_duration_budgets() {
         let mut zero_work = MineField::create("121\n...");
-        assert!(zero_work.solve_depth(SolveDepth::Basic));
-        let halted = zero_work
-            .solve_depth_with_options(SolveDepth::Pair, SolveOptions::new().with_max_work(0));
+        assert!(zero_work
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic))
+            .is_complete());
+        let halted = zero_work.solve_with_options(
+            SolveOptions::new()
+                .with_solve_depth(SolveDepth::Pair)
+                .with_max_work(0),
+        );
         assert!(!halted.is_complete());
         assert!(halted.was_interrupted());
         assert_eq!(zero_work.inference_stats().total(), 0);
 
-        let resumed = zero_work.solve_depth_with_options(SolveDepth::Pair, SolveOptions::new());
+        let resumed = zero_work
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         assert!(resumed.is_complete());
         assert!(!resumed.was_interrupted());
         assert_eq!(resumed.remaining_work(), None);
         assert_eq!(zero_work.inference_stats().total(), 3);
 
         let mut zero_dur = MineField::create("121\n...");
-        assert!(zero_dur.solve_depth(SolveDepth::Basic));
-        assert!(!zero_dur.solve_depth_with_timeout(SolveDepth::Pair, Duration::ZERO));
+        assert!(zero_dur
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic))
+            .is_complete());
+        assert!(!zero_dur
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Pair)
+                    .with_max_duration(Duration::ZERO),
+            )
+            .is_complete());
         assert_eq!(zero_dur.inference_stats().total(), 0);
     }
 
@@ -6999,7 +6995,13 @@ mod tests {
             "*21.
              @...",
         );
-        assert!(with_mine.solve_until_safe_depth(SolveDepth::Pair));
+        assert!(with_mine
+            .solve_with_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Pair)
+                    .with_return_early(true),
+            )
+            .has_safe_cell());
         let mut safe: Vec<_> = with_mine.inferred_safe_cells().collect();
         safe.sort();
         assert_eq!(safe, vec![Point::new(3, 0), Point::new(3, 1)]);
@@ -7040,7 +7042,11 @@ mod tests {
              12.
              ...",
         );
-        assert!(field.solve_depth(SolveDepth::Pair));
+        assert!(
+            field
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))
+                .is_complete()
+        );
         assert!(!field.has_inferred_cells());
         assert!(!field.has_inferred_safe_cells());
         assert!(!field.has_inferred_mine_cells());
@@ -7133,7 +7139,11 @@ mod tests {
              ..@@
              1@@@",
         );
-        assert!(role2.solve_depth(SolveDepth::Pair));
+        assert!(
+            role2
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))
+                .is_complete()
+        );
         assert!(!role2.has_inferred_cells());
         assert!(
             role2
@@ -7171,7 +7181,11 @@ mod tests {
              @2@
              @.@",
         );
-        assert!(coupled_cycle.solve_depth(SolveDepth::Pair));
+        assert!(
+            coupled_cycle
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))
+                .is_complete()
+        );
         assert!(!coupled_cycle.has_inferred_cells());
         assert!(
             coupled_cycle
@@ -7336,8 +7350,10 @@ mod tests {
         // Even `solve_until_safe_with_options` respects `SolveDepth::Pair` and stops before
         // `Complete` solves `1.1`.
         let mut pair_capped = MineField::create("1.1\n...\n@1@");
-        let pair_out = pair_capped.solve_until_safe_with_options(
-            SolveOptions::new().with_solve_depth(SolveDepth::Pair),
+        let pair_out = pair_capped.solve_with_options(
+            SolveOptions::new()
+                .with_solve_depth(SolveDepth::Pair)
+                .with_return_early(true),
         );
         assert!(pair_out.is_complete());
         assert!(!pair_out.has_safe_cell());
@@ -7346,8 +7362,10 @@ mod tests {
         // Advancing with `solve_until_safe_with_options` at `Pair` stops early once `121` yields
         // a safe cell (before exhausting remaining `Pair` checks and before `Complete` touches
         // `1.1`); finishing with `solve_with_options` at `Pair` completes `Pair` across the board.
-        let step_pair_until_safe = field.solve_until_safe_with_options(
-            SolveOptions::new().with_solve_depth(SolveDepth::Pair),
+        let step_pair_until_safe = field.solve_with_options(
+            SolveOptions::new()
+                .with_solve_depth(SolveDepth::Pair)
+                .with_return_early(true),
         );
         assert!(!step_pair_until_safe.is_complete());
         assert!(step_pair_until_safe.has_safe_cell());

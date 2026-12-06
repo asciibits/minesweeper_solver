@@ -690,8 +690,10 @@ mod tests {
             if safe.is_empty() {
                 assert!(
                     game.mine_field()
-                        .solve_until_safe_with_options(
-                            SolveOptions::new().with_level_granularity(granularity)
+                        .solve_with_options(
+                            SolveOptions::new()
+                                .with_return_early(true)
+                                .with_level_granularity(granularity)
                         )
                         .has_safe_cell(),
                     "hunted board stalled and required a guess"
