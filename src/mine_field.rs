@@ -7287,4 +7287,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn test_best_guess_safest_option() {
+        // 3x2 board
+        let mut field = MineField::from_spec(
+            "mines: 2
+             ...
+             ..1",
+        );
+        field.calculate_probabilities();
+
+        // The cells around the 1 have a 1/3 chance of being a mine, the exterior cells have a 1/2;
+        // the hint should yield the upper-left cell neighboring the exposed 1
+        let best = field.best_guess().expect("a cell to be hinted");
+        assert_eq!(best, Point { x: 1, y: 0 });
+
+        let mut field = MineField::from_spec(
+            "mines: 2
+             ....
+             ...1",
+        );
+        field.calculate_probabilities();
+
+        // Now with 4 exterior cells, they have a 1/4 chance of being a mine. making them the safer
+        // option
+        let best = field.best_guess().expect("a cell to be hinted");
+        assert_eq!(best, Point { x: 0, y: 0 });
+    }
 }
