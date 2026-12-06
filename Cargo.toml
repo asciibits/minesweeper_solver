@@ -27,3 +27,7 @@ metrics = []
 [[example]]
 name = "profile_metrics"
 required-features = ["metrics"]
+
+[[example]]
+name = "missing_logic"
+required-features = ["colored"]
