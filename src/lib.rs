@@ -78,7 +78,6 @@ pub use cell::api::{
 pub use game::Game;
 pub use grid::Point;
 pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
-#[cfg(feature = "metrics")]
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
