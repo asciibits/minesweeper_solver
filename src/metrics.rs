@@ -10,7 +10,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 #[repr(usize)]
-pub(super) enum Counter {
+pub(crate) enum Counter {
     PartitionSteps = 0,
     PartitionsCreated,
     PartitionsSolved,
@@ -25,7 +25,7 @@ pub(super) enum Counter {
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
 impl Counter {
-    pub(super) const COUNT: usize = 9;
+    pub(crate) const COUNT: usize = 9;
 
     const ALL: [Self; Self::COUNT] = [
         Self::PartitionSteps,
@@ -91,7 +91,7 @@ struct CounterMeta {
 /// Min/max extreme values observed over the lifetime of a [`MineField`](super::MineField).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
-pub(super) enum Extremum {
+pub(crate) enum Extremum {
     MaxPartitions = 0,
     MaxPartitionSize,
 }
@@ -106,7 +106,7 @@ enum ExtremumKind {
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
 impl Extremum {
-    pub(super) const COUNT: usize = 2;
+    pub(crate) const COUNT: usize = 2;
 
     const ALL: [Self; Self::COUNT] = [Self::MaxPartitions, Self::MaxPartitionSize];
 
@@ -135,7 +135,7 @@ struct ExtremumMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 #[repr(usize)]
-pub(super) enum Activity {
+pub(crate) enum Activity {
     Indexing = 0,
     Desolve,
     BasicSolveInferences,
@@ -148,7 +148,7 @@ pub(super) enum Activity {
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
 impl Activity {
-    pub(super) const COUNT: usize = 8;
+    pub(crate) const COUNT: usize = 8;
 
     const ALL: [Self; Self::COUNT] = [
         Self::Indexing,
@@ -220,7 +220,7 @@ struct ActivityMeta {
 /// Final or current outcome of a game for win/loss aggregation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(dead_code)]
-pub(super) enum GameOutcome {
+pub(crate) enum GameOutcome {
     #[default]
     Incomplete,
     Won,
@@ -248,18 +248,18 @@ mod imp {
     /// Using an owned token instead of an RAII guard avoids holding `&mut Metrics` across calls to
     /// other `MineField` methods and cleanly supports nested timing scopes.
     #[derive(Debug, Clone, Copy)]
-    pub(in crate::solver) struct Timer(Instant);
+    pub(crate) struct Timer(Instant);
 
     impl Timer {
         #[cfg(test)]
-        pub(in crate::solver) fn elapsed(&self) -> Duration {
+        pub(crate) fn elapsed(&self) -> Duration {
             self.0.elapsed()
         }
     }
 
     /// Online single-pass statistics accumulator using Welford's algorithm.
     #[derive(Debug, Default, Copy, Clone)]
-    pub(in crate::solver) struct RunningStats {
+    pub(crate) struct RunningStats {
         n: u64,
         total: f64,
         mean: f64,
@@ -269,7 +269,7 @@ mod imp {
     }
 
     impl RunningStats {
-        pub(in crate::solver) fn apply(&mut self, value: f64) {
+        pub(crate) fn apply(&mut self, value: f64) {
             if self.n == 0 {
                 self.min = value;
                 self.max = value;
@@ -284,7 +284,7 @@ mod imp {
             self.mean = mean;
         }
 
-        pub(in crate::solver) fn merge(&mut self, other: Self) {
+        pub(crate) fn merge(&mut self, other: Self) {
             if other.n == 0 {
                 return;
             }
@@ -304,19 +304,19 @@ mod imp {
             self.max = self.max.max(other.max);
         }
 
-        pub(in crate::solver) fn count(&self) -> u64 {
+        pub(crate) fn count(&self) -> u64 {
             self.n
         }
 
-        pub(in crate::solver) fn total(&self) -> f64 {
+        pub(crate) fn total(&self) -> f64 {
             self.total
         }
 
-        pub(in crate::solver) fn mean(&self) -> f64 {
+        pub(crate) fn mean(&self) -> f64 {
             self.mean
         }
 
-        pub(in crate::solver) fn stdev(&self) -> f64 {
+        pub(crate) fn stdev(&self) -> f64 {
             if self.n > 1 {
                 (self.s / ((self.n - 1) as f64)).sqrt()
             } else {
@@ -324,18 +324,18 @@ mod imp {
             }
         }
 
-        pub(in crate::solver) fn min(&self) -> f64 {
+        pub(crate) fn min(&self) -> f64 {
             self.min
         }
 
-        pub(in crate::solver) fn max(&self) -> f64 {
+        pub(crate) fn max(&self) -> f64 {
             self.max
         }
     }
 
     /// Online Pébay single-pass covariance and Pearson correlation accumulator.
     #[derive(Debug, Default, Copy, Clone)]
-    pub(in crate::solver) struct CovarianceStats {
+    pub(crate) struct CovarianceStats {
         n: u64,
         mean_x: f64,
         mean_y: f64,
@@ -345,7 +345,7 @@ mod imp {
     }
 
     impl CovarianceStats {
-        pub(in crate::solver) fn apply(&mut self, x: f64, y: f64) {
+        pub(crate) fn apply(&mut self, x: f64, y: f64) {
             self.n += 1;
             let n = self.n as f64;
             let dx = x - self.mean_x;
@@ -357,7 +357,7 @@ mod imp {
             self.c_xy += dx * (y - self.mean_y);
         }
 
-        pub(in crate::solver) fn merge(&mut self, other: Self) {
+        pub(crate) fn merge(&mut self, other: Self) {
             if other.n == 0 {
                 return;
             }
@@ -379,7 +379,7 @@ mod imp {
             self.n = total_n;
         }
 
-        pub(in crate::solver) fn correlation(&self) -> Option<f64> {
+        pub(crate) fn correlation(&self) -> Option<f64> {
             let denom = (self.m2_x * self.m2_y).sqrt();
             (self.n >= 2 && denom > 0.0 && denom.is_finite())
                 .then(|| (self.c_xy / denom).clamp(-1.0, 1.0))
@@ -423,14 +423,14 @@ mod imp {
 
     /// Correlates partition solve duration and step count against partition cell count.
     #[derive(Debug, Default, Copy, Clone)]
-    pub(in crate::solver) struct PartitionSizeProfile {
+    pub(crate) struct PartitionSizeProfile {
         buckets: [PartitionSizeBucket; PARTITION_SIZE_BUCKETS],
         linear_corr: CovarianceStats,
         log2_corr: CovarianceStats,
     }
 
     impl PartitionSizeProfile {
-        pub(in crate::solver) fn record(&mut self, size: u16, elapsed: Duration, steps: u64) {
+        pub(crate) fn record(&mut self, size: u16, elapsed: Duration, steps: u64) {
             let ns = elapsed.as_nanos() as f64;
             let size_f = f64::from(size);
             self.buckets[partition_size_bucket(size)].record(ns, steps);
@@ -438,7 +438,7 @@ mod imp {
             self.log2_corr.apply(size_f, ns.max(1.0).log2());
         }
 
-        pub(in crate::solver) fn merge(&mut self, other: Self) {
+        pub(crate) fn merge(&mut self, other: Self) {
             for (dst, src) in self.buckets.iter_mut().zip(other.buckets) {
                 dst.merge(src);
             }
@@ -447,19 +447,19 @@ mod imp {
         }
 
         #[cfg(test)]
-        pub(in crate::solver) fn bucket_count(&self, size: u16) -> u64 {
+        pub(crate) fn bucket_count(&self, size: u16) -> u64 {
             self.buckets[partition_size_bucket(size)]
                 .duration_ns
                 .count()
         }
 
         #[cfg(test)]
-        pub(in crate::solver) fn linear_correlation(&self) -> Option<f64> {
+        pub(crate) fn linear_correlation(&self) -> Option<f64> {
             self.linear_corr.correlation()
         }
 
         #[cfg(test)]
-        pub(in crate::solver) fn log2_correlation(&self) -> Option<f64> {
+        pub(crate) fn log2_correlation(&self) -> Option<f64> {
             self.log2_corr.correlation()
         }
 
@@ -498,7 +498,7 @@ mod imp {
     }
 
     #[derive(Debug, Default, Clone, Copy)]
-    pub(in crate::solver) struct Metrics {
+    pub(crate) struct Metrics {
         counters: [u64; Counter::COUNT],
         extrema: [Option<u64>; Extremum::COUNT],
         activities: [RunningStats; Activity::COUNT],
@@ -507,19 +507,19 @@ mod imp {
     }
 
     impl Metrics {
-        pub(in crate::solver) fn inc(&mut self, counter: Counter) {
+        pub(crate) fn inc(&mut self, counter: Counter) {
             self.add(counter, 1);
         }
 
-        pub(in crate::solver) fn add(&mut self, counter: Counter, delta: u64) {
+        pub(crate) fn add(&mut self, counter: Counter, delta: u64) {
             self.counters[counter as usize] += delta;
         }
 
-        pub(in crate::solver) fn counter(&self, counter: Counter) -> u64 {
+        pub(crate) fn counter(&self, counter: Counter) -> u64 {
             self.counters[counter as usize]
         }
 
-        pub(in crate::solver) fn observe(&mut self, extremum: Extremum, value: u64) {
+        pub(crate) fn observe(&mut self, extremum: Extremum, value: u64) {
             let slot = &mut self.extrema[extremum as usize];
             *slot = Some(match (*slot, extremum.meta().kind) {
                 (None, _) => value,
@@ -528,37 +528,33 @@ mod imp {
             });
         }
 
-        pub(in crate::solver) fn extremum(&self, extremum: Extremum) -> Option<u64> {
+        pub(crate) fn extremum(&self, extremum: Extremum) -> Option<u64> {
             self.extrema[extremum as usize]
         }
 
-        pub(in crate::solver) fn set_outcome(&mut self, outcome: GameOutcome) {
+        pub(crate) fn set_outcome(&mut self, outcome: GameOutcome) {
             self.outcome = outcome;
         }
 
-        pub(in crate::solver) fn outcome(&self) -> GameOutcome {
+        pub(crate) fn outcome(&self) -> GameOutcome {
             self.outcome
         }
 
-        pub(in crate::solver) fn start_timer(&self) -> Timer {
+        pub(crate) fn start_timer(&self) -> Timer {
             Timer(Instant::now())
         }
 
-        pub(in crate::solver) fn record_duration(
-            &mut self,
-            activity: Activity,
-            timer: Timer,
-        ) -> Duration {
+        pub(crate) fn record_duration(&mut self, activity: Activity, timer: Timer) -> Duration {
             let elapsed = timer.0.elapsed();
             self.record_elapsed(activity, elapsed);
             elapsed
         }
 
-        pub(in crate::solver) fn record_elapsed(&mut self, activity: Activity, elapsed: Duration) {
+        pub(crate) fn record_elapsed(&mut self, activity: Activity, elapsed: Duration) {
             self.activities[activity as usize].apply(elapsed.as_nanos() as f64);
         }
 
-        pub(in crate::solver) fn record_partition_solve(
+        pub(crate) fn record_partition_solve(
             &mut self,
             size: u16,
             timer: Timer,
@@ -575,15 +571,15 @@ mod imp {
         }
 
         #[cfg(test)]
-        pub(in crate::solver) fn partition_profile(&self) -> PartitionSizeProfile {
+        pub(crate) fn partition_profile(&self) -> PartitionSizeProfile {
             self.partition_profile
         }
 
-        pub(in crate::solver) fn activity(&self, activity: Activity) -> RunningStats {
+        pub(crate) fn activity(&self, activity: Activity) -> RunningStats {
             self.activities[activity as usize]
         }
 
-        pub(in crate::solver) fn total_solve_duration(&self) -> Duration {
+        pub(crate) fn total_solve_duration(&self) -> Duration {
             let ns = self.activity(Activity::BasicSolve).total()
                 + self.activity(Activity::Partition).total()
                 + self.activity(Activity::PartitionSolve).total()
@@ -747,7 +743,7 @@ mod imp {
     /// Aggregates per-game [`Metrics`] across multiple games to compute cross-game averages and
     /// standard deviations.
     #[derive(Debug, Default, Copy, Clone)]
-    pub(in crate::solver) struct AggregatedMetrics {
+    pub(crate) struct AggregatedMetrics {
         games: u64,
         wins: u64,
         losses: u64,
@@ -761,7 +757,7 @@ mod imp {
     }
 
     impl AggregatedMetrics {
-        pub(in crate::solver) fn apply_metrics(&mut self, metrics: &Metrics) {
+        pub(crate) fn apply_metrics(&mut self, metrics: &Metrics) {
             self.games += 1;
             match metrics.outcome {
                 GameOutcome::Won => self.wins += 1,
@@ -795,19 +791,19 @@ mod imp {
                 .apply(metrics.total_solve_duration().as_nanos() as f64);
         }
 
-        pub(in crate::solver) fn is_empty(&self) -> bool {
+        pub(crate) fn is_empty(&self) -> bool {
             self.games == 0
         }
 
-        pub(in crate::solver) fn games(&self) -> u64 {
+        pub(crate) fn games(&self) -> u64 {
             self.games
         }
 
-        pub(in crate::solver) fn wins(&self) -> u64 {
+        pub(crate) fn wins(&self) -> u64 {
             self.wins
         }
 
-        pub(in crate::solver) fn losses(&self) -> u64 {
+        pub(crate) fn losses(&self) -> u64 {
             self.losses
         }
     }
@@ -886,63 +882,54 @@ mod imp {
     use super::*;
 
     #[derive(Debug, Default, Clone, Copy)]
-    pub(in crate::solver) struct Timer;
+    pub(crate) struct Timer;
 
     #[derive(Debug, Default, Clone, Copy)]
-    pub(in crate::solver) struct Metrics;
+    pub(crate) struct Metrics;
 
     impl Metrics {
         #[inline(always)]
-        pub(in crate::solver) fn inc(&mut self, _counter: Counter) {}
+        pub(crate) fn inc(&mut self, _counter: Counter) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn add(&mut self, _counter: Counter, _delta: u64) {}
+        pub(crate) fn add(&mut self, _counter: Counter, _delta: u64) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn counter(&self, _counter: Counter) -> u64 {
+        pub(crate) fn counter(&self, _counter: Counter) -> u64 {
             0
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn observe(&mut self, _extremum: Extremum, _value: u64) {}
+        pub(crate) fn observe(&mut self, _extremum: Extremum, _value: u64) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn extremum(&self, _extremum: Extremum) -> Option<u64> {
+        pub(crate) fn extremum(&self, _extremum: Extremum) -> Option<u64> {
             None
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn set_outcome(&mut self, _outcome: GameOutcome) {}
+        pub(crate) fn set_outcome(&mut self, _outcome: GameOutcome) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn outcome(&self) -> GameOutcome {
+        pub(crate) fn outcome(&self) -> GameOutcome {
             GameOutcome::Incomplete
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn start_timer(&self) -> Timer {
+        pub(crate) fn start_timer(&self) -> Timer {
             Timer
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn record_duration(
-            &mut self,
-            _activity: Activity,
-            _timer: Timer,
-        ) -> Duration {
+        pub(crate) fn record_duration(&mut self, _activity: Activity, _timer: Timer) -> Duration {
             Duration::ZERO
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn record_elapsed(
-            &mut self,
-            _activity: Activity,
-            _elapsed: Duration,
-        ) {
-        }
+        pub(crate) fn record_elapsed(&mut self, _activity: Activity, _elapsed: Duration) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn record_partition_solve(
+        pub(crate) fn record_partition_solve(
             &mut self,
             _size: u16,
             _timer: Timer,
@@ -960,29 +947,29 @@ mod imp {
     }
 
     #[derive(Debug, Default, Clone, Copy)]
-    pub(in crate::solver) struct AggregatedMetrics;
+    pub(crate) struct AggregatedMetrics;
 
     impl AggregatedMetrics {
         #[inline(always)]
-        pub(in crate::solver) fn apply_metrics(&mut self, _metrics: &Metrics) {}
+        pub(crate) fn apply_metrics(&mut self, _metrics: &Metrics) {}
 
         #[inline(always)]
-        pub(in crate::solver) fn is_empty(&self) -> bool {
+        pub(crate) fn is_empty(&self) -> bool {
             true
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn games(&self) -> u64 {
+        pub(crate) fn games(&self) -> u64 {
             0
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn wins(&self) -> u64 {
+        pub(crate) fn wins(&self) -> u64 {
             0
         }
 
         #[inline(always)]
-        pub(in crate::solver) fn losses(&self) -> u64 {
+        pub(crate) fn losses(&self) -> u64 {
             0
         }
     }
@@ -996,9 +983,9 @@ mod imp {
 
 #[cfg(any(debug_assertions, test, feature = "debug"))]
 #[allow(unused_imports)]
-pub(super) use imp::RunningStats;
+pub(crate) use imp::RunningStats;
 #[allow(unused_imports)]
-pub(super) use imp::{AggregatedMetrics, Metrics, Timer};
+pub(crate) use imp::{AggregatedMetrics, Metrics, Timer};
 
 #[cfg(test)]
 mod tests {

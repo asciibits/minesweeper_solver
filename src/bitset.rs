@@ -8,7 +8,7 @@ use std::{
     slice,
 };
 
-pub(super) trait BitIndex: Copy + Eq + Default + fmt::Debug + Display {
+pub(crate) trait BitIndex: Copy + Eq + Default + fmt::Debug + Display {
     fn from_u8(v: u8) -> Self;
     fn as_u8(self) -> u8;
 
@@ -51,7 +51,7 @@ macro_rules! define_u8_idx {
                 }
             }
 
-            impl $crate::solver::bitset::BitIndex for $name {
+            impl $crate::bitset::BitIndex for $name {
                 #[inline]
                 fn from_u8(v: u8) -> Self {
                     Self(v)
@@ -66,9 +66,9 @@ macro_rules! define_u8_idx {
     };
 }
 
-pub(super) use define_u8_idx;
+pub(crate) use define_u8_idx;
 
-pub(super) trait BitWord:
+pub(crate) trait BitWord:
     Copy
     + Eq
     + Default
@@ -126,7 +126,7 @@ impl_bit_word!(u8, u16, u32, u64, u128);
 
 #[derive(PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct BitSet<T, I = u8>(T, PhantomData<fn() -> I>);
+pub(crate) struct BitSet<T, I = u8>(T, PhantomData<fn() -> I>);
 
 impl<T: fmt::Debug, I> fmt::Debug for BitSet<T, I> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -151,16 +151,16 @@ impl<T: Default, I> Default for BitSet<T, I> {
 }
 
 impl<T: BitWord, I: BitIndex> BitSet<T, I> {
-    pub(super) const ZERO: Self = Self(T::ZERO, PhantomData);
+    pub(crate) const ZERO: Self = Self(T::ZERO, PhantomData);
 
     #[cfg(test)]
     #[inline]
-    pub(super) const fn from_raw(bits: T) -> Self {
+    pub(crate) const fn from_raw(bits: T) -> Self {
         Self(bits, PhantomData)
     }
 
     #[inline]
-    pub(super) fn range_mask(start: I, len: u8) -> Self {
+    pub(crate) fn range_mask(start: I, len: u8) -> Self {
         debug_assert!(
             start.as_u8().saturating_add(len) <= T::BITS,
             "range_mask out of bounds: start={start}, len={len}, width={}",
@@ -174,32 +174,32 @@ impl<T: BitWord, I: BitIndex> BitSet<T, I> {
     }
 
     #[inline]
-    pub(super) fn bit(&self, bit: I) -> bool {
+    pub(crate) fn bit(&self, bit: I) -> bool {
         (self.0 & (T::ONE << bit.as_u8())) != T::ZERO
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0 == T::ZERO
     }
 
     #[inline]
-    pub(super) fn set_bit(&mut self, bit: I) {
+    pub(crate) fn set_bit(&mut self, bit: I) {
         self.0 |= T::ONE << bit.as_u8();
     }
 
     #[inline]
-    pub(super) fn clear_bit(&mut self, bit: I) {
+    pub(crate) fn clear_bit(&mut self, bit: I) {
         self.0 &= !(T::ONE << bit.as_u8());
     }
 
     #[inline]
-    pub(super) fn len(&self) -> u8 {
+    pub(crate) fn len(&self) -> u8 {
         self.0.count_ones()
     }
 
     #[inline]
-    pub(super) fn min_bit(&self) -> Option<I> {
+    pub(crate) fn min_bit(&self) -> Option<I> {
         if self.0 == T::ZERO {
             None
         } else {
@@ -208,7 +208,7 @@ impl<T: BitWord, I: BitIndex> BitSet<T, I> {
     }
 
     #[inline]
-    pub(super) fn pop_min_bit(&mut self) -> Option<I> {
+    pub(crate) fn pop_min_bit(&mut self) -> Option<I> {
         if self.0 == T::ZERO {
             None
         } else {
@@ -219,7 +219,7 @@ impl<T: BitWord, I: BitIndex> BitSet<T, I> {
     }
 
     #[inline]
-    pub(super) fn iter(&self) -> BitSetIndexIterator<T, I> {
+    pub(crate) fn iter(&self) -> BitSetIndexIterator<T, I> {
         BitSetIndexIterator(BitSetIterator(self.0), PhantomData)
     }
 }
@@ -298,7 +298,7 @@ impl<T: BitWord, I: BitIndex> Display for BitSet<T, I> {
 ///
 /// For example, `11` (`0b1011`) yields `0`, `1`, `3`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BitSetIterator<T>(pub(super) T);
+pub(crate) struct BitSetIterator<T>(pub(crate) T);
 
 impl<T: BitWord> Iterator for BitSetIterator<T> {
     type Item = u8;
@@ -322,7 +322,7 @@ impl<T: BitWord> Iterator for BitSetIterator<T> {
 
 impl<T: BitWord> ExactSizeIterator for BitSetIterator<T> {}
 
-pub(super) struct BitSetIndexIterator<T, I>(BitSetIterator<T>, PhantomData<fn() -> I>);
+pub(crate) struct BitSetIndexIterator<T, I>(BitSetIterator<T>, PhantomData<fn() -> I>);
 
 impl<T: fmt::Debug, I> fmt::Debug for BitSetIndexIterator<T, I> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -357,7 +357,7 @@ impl<T: BitWord, I: BitIndex> ExactSizeIterator for BitSetIndexIterator<T, I> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct IndexBox<I, T>(Box<[T]>, PhantomData<fn() -> I>);
+pub(crate) struct IndexBox<I, T>(Box<[T]>, PhantomData<fn() -> I>);
 
 impl<I, T> Default for IndexBox<I, T> {
     #[inline]
@@ -368,7 +368,7 @@ impl<I, T> Default for IndexBox<I, T> {
 
 impl<I: BitIndex, T> IndexBox<I, T> {
     #[inline]
-    pub(super) fn filled(value: T, len: usize) -> Self
+    pub(crate) fn filled(value: T, len: usize) -> Self
     where
         T: Clone,
     {
@@ -415,7 +415,7 @@ impl<I: BitIndex, T> IndexMut<Range<I>> for IndexBox<I, T> {
 
 #[derive(Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct IndexArray<I, T, const N: usize>([T; N], PhantomData<fn() -> I>);
+pub(crate) struct IndexArray<I, T, const N: usize>([T; N], PhantomData<fn() -> I>);
 
 impl<I, T: Clone, const N: usize> Clone for IndexArray<I, T, N> {
     #[inline]
@@ -435,12 +435,12 @@ impl<I, T: Default, const N: usize> Default for IndexArray<I, T, N> {
 
 impl<I, T, const N: usize> IndexArray<I, T, N> {
     #[inline]
-    pub(super) const fn new(data: [T; N]) -> Self {
+    pub(crate) const fn new(data: [T; N]) -> Self {
         Self(data, PhantomData)
     }
 
     #[inline]
-    pub(super) const fn as_array(&self) -> &[T; N] {
+    pub(crate) const fn as_array(&self) -> &[T; N] {
         &self.0
     }
 }
@@ -450,25 +450,25 @@ macro_rules! impl_indexed_container {
         impl<I: BitIndex, T $(, const $len: usize)?> $name<I, T $(, $len)?> {
             #[inline]
             #[allow(dead_code)]
-            pub(super) fn len(&self) -> usize {
+            pub(crate) fn len(&self) -> usize {
                 self.0.len()
             }
 
             #[inline]
             #[allow(dead_code)]
-            pub(super) fn iter(&self) -> slice::Iter<'_, T> {
+            pub(crate) fn iter(&self) -> slice::Iter<'_, T> {
                 self.0.iter()
             }
 
             #[inline]
             #[allow(dead_code)]
-            pub(super) fn iter_mut(&mut self) -> slice::IterMut<'_, T> {
+            pub(crate) fn iter_mut(&mut self) -> slice::IterMut<'_, T> {
                 self.0.iter_mut()
             }
 
             #[inline]
             #[allow(dead_code)]
-            pub(super) fn enumerate_idx(&self) -> impl Iterator<Item = (I, &T)> {
+            pub(crate) fn enumerate_idx(&self) -> impl Iterator<Item = (I, &T)> {
                 debug_assert!(self.0.len() <= u8::MAX as usize + 1);
                 self.0
                     .iter()
@@ -478,7 +478,7 @@ macro_rules! impl_indexed_container {
 
             #[inline]
             #[allow(dead_code)]
-            pub(super) fn enumerate_idx_mut(&mut self) -> impl Iterator<Item = (I, &mut T)> {
+            pub(crate) fn enumerate_idx_mut(&mut self) -> impl Iterator<Item = (I, &mut T)> {
                 debug_assert!(self.0.len() <= u8::MAX as usize + 1);
                 self.0
                     .iter_mut()

@@ -1,9 +1,10 @@
 //! Global and per-partition mine probability calculation utilities.
 
-use crate::solver::{
-    Cell, CellIdx, CellValue, DEFAULT_MINE_DENSITY,
+use crate::{
     bitset::IndexBox,
+    cell::{Cell, CellIdx, CellValue},
     grid::Point,
+    mine_field::DEFAULT_MINE_DENSITY,
     partition::{
         MineCountTallies::{U64, U128},
         Partition, PartitionStats, PartitionStatsByMineCount, TallyCount, UnknownIdx,
@@ -64,7 +65,7 @@ impl Partition {
     /// - Otherwise, stores an entry in `self.probabilities` for each un-inferred unknown member:
     ///   [`CellProbability::Exact`] when `stats.is_complete()` has a single valid mine count, or
     ///   [`CellProbability::Estimated`] otherwise (bounded to `0.0..=1.0`).
-    pub(super) fn cache_density_probabilities(&mut self, cells: &[Cell], density: f64) {
+    pub(crate) fn cache_density_probabilities(&mut self, cells: &[Cell], density: f64) {
         let Some(stats) = self.stats() else {
             self.clear_probabilities();
             return;
@@ -85,7 +86,7 @@ impl Partition {
 }
 
 impl PartitionStatsByMineCount {
-    pub(super) fn flagged_and_unknown_counts(&self, cells: &[Cell]) -> (u16, usize) {
+    pub(crate) fn flagged_and_unknown_counts(&self, cells: &[Cell]) -> (u16, usize) {
         let mut flagged = 0u16;
         let mut unknown = 0usize;
         for &idx in self.unknown_members.iter() {
@@ -255,7 +256,7 @@ impl PartitionStatsByMineCount {
     ///   `self.unknown_members` with `prob` clamped to `0.0..=1.0` (skipped when no unknown members
     ///   remain or `tally_buckets` is empty); `is_exact` is `true` only when `self.is_complete() &&
     ///   exact_if_single_count` and exactly one mine-count bucket exists.
-    pub(super) fn visit_density_weighted_probabilities(
+    pub(crate) fn visit_density_weighted_probabilities(
         &self,
         cells: &[Cell],
         density: f64,
@@ -525,10 +526,10 @@ impl ProdNode {
     }
 }
 
-pub(super) struct ExactGlobalOutcome {
-    pub(super) exterior_probability: CellProbability,
-    pub(super) forced_partition_cells: Vec<(CellIdx, CellValue)>,
-    pub(super) forced_exterior_value: Option<CellValue>,
+pub(crate) struct ExactGlobalOutcome {
+    pub(crate) exterior_probability: CellProbability,
+    pub(crate) forced_partition_cells: Vec<(CellIdx, CellValue)>,
+    pub(crate) forced_exterior_value: Option<CellValue>,
 }
 
 /// Computes exact global-mine-count forced deductions and marginal probabilities across all
@@ -557,7 +558,7 @@ pub(super) struct ExactGlobalOutcome {
 ///     `NotCalculated`).
 ///   - When `calculate_probabilities == false`, skips leave-one-out log2 probability weighting and
 ///     returns `exterior_probability == CellProbability::NotCalculated`.
-pub(super) fn populate_exact_probabilities<'a>(
+pub(crate) fn populate_exact_probabilities<'a>(
     parts: impl IntoIterator<Item = &'a mut Partition>,
     cells: &[Cell],
     remaining_mines_all_unknowns: i64,

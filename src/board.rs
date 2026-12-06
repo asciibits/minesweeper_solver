@@ -2,10 +2,9 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use crate::solver::{
-    CellValue, EntropySource, MineField, Point, SolverError, StartConstraint,
-    cell::{UserCell, UserCellValue},
-    cell_idx, coordinates,
+use crate::{
+    EntropySource, MineField, Point, SolverError, StartConstraint,
+    cell::{CellValue, UserCell, UserCellValue, cell_idx, coordinates},
     game::Game,
     grid::DirectionSet,
 };
@@ -15,29 +14,29 @@ use crate::solver::{
 /// walls).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct MineOrCount(i8);
+pub(crate) struct MineOrCount(i8);
 
 impl MineOrCount {
-    pub(super) const MINE_VALUE: i8 = -1;
-    pub(super) const UNCOMPUTED_SAFE_VALUE: i8 = 9;
-    pub(super) const WALL_VALUE: i8 = 10;
-    pub(super) const MINE: MineOrCount = MineOrCount(Self::MINE_VALUE);
-    pub(super) const ZERO: MineOrCount = MineOrCount(0);
-    pub(super) const UNCOMPUTED_SAFE: MineOrCount = MineOrCount(Self::UNCOMPUTED_SAFE_VALUE);
-    pub(super) const WALL: MineOrCount = MineOrCount(Self::WALL_VALUE);
+    pub(crate) const MINE_VALUE: i8 = -1;
+    pub(crate) const UNCOMPUTED_SAFE_VALUE: i8 = 9;
+    pub(crate) const WALL_VALUE: i8 = 10;
+    pub(crate) const MINE: MineOrCount = MineOrCount(Self::MINE_VALUE);
+    pub(crate) const ZERO: MineOrCount = MineOrCount(0);
+    pub(crate) const UNCOMPUTED_SAFE: MineOrCount = MineOrCount(Self::UNCOMPUTED_SAFE_VALUE);
+    pub(crate) const WALL: MineOrCount = MineOrCount(Self::WALL_VALUE);
 
     #[inline]
-    pub(super) fn is_mine(self) -> bool {
+    pub(crate) fn is_mine(self) -> bool {
         self.0 < 0
     }
 
     #[inline]
-    pub(super) fn is_wall(self) -> bool {
+    pub(crate) fn is_wall(self) -> bool {
         self.0 == Self::WALL_VALUE
     }
 
     #[inline]
-    pub(super) fn count(self) -> i8 {
+    pub(crate) fn count(self) -> i8 {
         self.0
     }
 }
@@ -476,7 +475,7 @@ impl Board {
         Ok(())
     }
 
-    pub(super) fn validate_zero_region(
+    pub(crate) fn validate_zero_region(
         width: u32,
         height: u32,
         mine_count: u32,
@@ -590,7 +589,7 @@ impl Board {
     }
 
     #[inline]
-    pub(super) fn cell_at_pt(&self, pt: Point, idx: usize) -> MineOrCount {
+    pub(crate) fn cell_at_pt(&self, pt: Point, idx: usize) -> MineOrCount {
         let val = self.cells[idx];
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
@@ -612,7 +611,7 @@ impl Board {
     }
 
     #[inline]
-    pub(super) fn cell_at_pt_mut(&mut self, pt: Point, idx: usize) -> MineOrCount {
+    pub(crate) fn cell_at_pt_mut(&mut self, pt: Point, idx: usize) -> MineOrCount {
         let val = self.cells[idx];
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
@@ -623,7 +622,7 @@ impl Board {
     }
 
     #[inline]
-    pub(super) fn cell_at(&self, idx: usize) -> MineOrCount {
+    pub(crate) fn cell_at(&self, idx: usize) -> MineOrCount {
         let val = self.cells[idx];
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
@@ -633,7 +632,7 @@ impl Board {
     }
 
     #[inline]
-    pub(super) fn cell_at_mut(&mut self, idx: usize) -> MineOrCount {
+    pub(crate) fn cell_at_mut(&mut self, idx: usize) -> MineOrCount {
         let val = self.cells[idx];
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
@@ -650,7 +649,7 @@ impl Board {
     ///   out-of-bounds.
     /// - 1×2 horizontal and 2×1 vertical `{*, .}` pairs whose 10 surrounding cells are all mines or
     ///   out-of-bounds.
-    pub(super) fn has_unavoidable_guess(&self) -> bool {
+    pub(crate) fn has_unavoidable_guess(&self) -> bool {
         let w = self.width as usize;
         let h = self.height as usize;
         if self.wall_count > 0 || w == 0 || w > 62 || h == 0 || h > 62 {

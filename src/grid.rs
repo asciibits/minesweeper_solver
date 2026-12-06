@@ -7,7 +7,7 @@ use std::{
     ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Sub, SubAssign},
 };
 
-use crate::solver::bitset::BitSetIterator;
+use crate::bitset::BitSetIterator;
 
 /// A 2D coordinate (`x`, `y`) on the Minesweeper grid, with `(0, 0)` at the top-left corner.
 #[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,7 +27,7 @@ impl Point {
 
     /// Provide the `(x, y)` coordinates of the cell at `idx` in a grid of width `width`.
     /// This is the inverse of [`Point::to_index`].
-    pub(super) const fn from_index(idx: u32, width: u32) -> Point {
+    pub(crate) const fn from_index(idx: u32, width: u32) -> Point {
         let y = idx / width;
         let x = idx - y * width;
         Point { x, y }
@@ -36,7 +36,7 @@ impl Point {
     /// Return the row-major cell index of `self` in a grid of width `width`.
     /// This is the inverse of [`Point::from_index`].
     #[inline]
-    pub(super) const fn to_index(self, width: u32) -> u32 {
+    pub(crate) const fn to_index(self, width: u32) -> u32 {
         self.x + self.y * width
     }
 
@@ -45,7 +45,7 @@ impl Point {
     /// Callers must ensure `self` does not lie on an edge where stepping in `d` would
     /// underflow `u32` (for north/west edges) or exceed grid bounds.
     #[inline]
-    pub(super) const fn neighbor(self, d: Direction) -> Point {
+    pub(crate) const fn neighbor(self, d: Direction) -> Point {
         let Point { x, y } = self;
         match d.index() {
             0 => Point { x: x - 1, y: y - 1 },
@@ -87,7 +87,7 @@ const DIRECTION_NAMES: [&str; 8] = ["NW", "N", "NE", "W", "E", "SW", "S", "SE"];
 ///
 /// Opposite directions lie at symmetric bit positions (`7 - dir_idx`), allowing O(1)
 /// direction inversion when updating or aligning neighbor masks.
-pub(super) const ALL_DIRECTIONS: [Direction; 8] = [
+pub(crate) const ALL_DIRECTIONS: [Direction; 8] = [
     // NW
     Direction(0b000_00_001),
     // N
@@ -107,25 +107,25 @@ pub(super) const ALL_DIRECTIONS: [Direction; 8] = [
 ];
 
 /// North-West (`dx = -1, dy = -1`).
-pub(super) const NW: Direction = ALL_DIRECTIONS[0];
+pub(crate) const NW: Direction = ALL_DIRECTIONS[0];
 /// North (`dx = 0, dy = -1`).
-pub(super) const N: Direction = ALL_DIRECTIONS[1];
+pub(crate) const N: Direction = ALL_DIRECTIONS[1];
 /// North-East (`dx = 1, dy = -1`).
-pub(super) const NE: Direction = ALL_DIRECTIONS[2];
+pub(crate) const NE: Direction = ALL_DIRECTIONS[2];
 /// West (`dx = -1, dy = 0`).
-pub(super) const W: Direction = ALL_DIRECTIONS[3];
+pub(crate) const W: Direction = ALL_DIRECTIONS[3];
 /// East (`dx = 1, dy = 0`).
-pub(super) const E: Direction = ALL_DIRECTIONS[4];
+pub(crate) const E: Direction = ALL_DIRECTIONS[4];
 /// South-West (`dx = -1, dy = 1`).
-pub(super) const SW: Direction = ALL_DIRECTIONS[5];
+pub(crate) const SW: Direction = ALL_DIRECTIONS[5];
 /// South (`dx = 0, dy = 1`).
-pub(super) const S: Direction = ALL_DIRECTIONS[6];
+pub(crate) const S: Direction = ALL_DIRECTIONS[6];
 /// South-East (`dx = 1, dy = 1`).
-pub(super) const SE: Direction = ALL_DIRECTIONS[7];
+pub(crate) const SE: Direction = ALL_DIRECTIONS[7];
 
 /// A compact 8-bit set of [`Direction`]s representing a subset of a cell's 8 neighbors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DirectionSet(u8);
+pub(crate) struct DirectionSet(u8);
 
 impl DirectionSet {
     pub const EMPTY: DirectionSet = DirectionSet(0);
@@ -423,7 +423,7 @@ impl Display for DirectionSet {
 /// scratch space to align [`DirectionSet`] neighborhoods and perform set operations in
 /// [`DifficultyLevel::Pair`](super::DifficultyLevel::Pair) and 3-clue attribution.
 #[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
-pub(super) struct BitBoard(u64);
+pub(crate) struct BitBoard(u64);
 
 impl BitBoard {
     /// Empty 8×8 grid (`0`).
@@ -570,7 +570,7 @@ impl Display for BitBoard {
 
 /// Bit index (`0..64`, `y * 8 + x`) within a [`BitBoard`].
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct BitBoardIdx(u8);
+pub(crate) struct BitBoardIdx(u8);
 
 impl BitBoardIdx {
     /// Returns the `BitBoardIdx` adjacent to [`BitBoard::CENTER`] `(3, 3)` in compass
@@ -626,7 +626,7 @@ impl Display for BitBoardIdx {
 
 /// A single compass direction represented by a bitmask
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub(super) struct Direction(u8);
+pub(crate) struct Direction(u8);
 
 impl Direction {
     #[inline]
@@ -715,7 +715,7 @@ impl Sub<DirectionSet> for Direction {
 
 /// An iterator over the [`Direction`]s contained in a [`DirectionSet`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DirectionSetIterator(BitSetIterator<u8>);
+pub(crate) struct DirectionSetIterator(BitSetIterator<u8>);
 
 impl Iterator for DirectionSetIterator {
     type Item = Direction;

@@ -4,19 +4,20 @@ use std::{
     time::Instant,
 };
 
-use crate::solver::{
-    Cell, CellIdx, CellProbability, CellValue, SolveBudget,
+use crate::{
+    CellProbability,
     bitset::{BitIndex, BitSet, BitWord, IndexBox, define_u8_idx},
-    cell::IndexedNeighbors,
+    cell::{Cell, CellIdx, CellValue, IndexedNeighbors},
+    options::SolveBudget,
     partition::MineCountTallies::{U64, U128},
     priority_queue::{IndexedSolutionCount, SolutionCountQueue},
     utils::choose,
 };
 
 define_u8_idx! {
-    pub(super) struct UnsolvedIdx;
+    pub(crate) struct UnsolvedIdx;
     struct GroupIdx;
-    pub(super) struct UnknownIdx;
+    pub(crate) struct UnknownIdx;
 }
 
 /// Abstract work units charged per DFS recursion/pop step in [`BitSetPartitionSolver`].
@@ -24,14 +25,14 @@ define_u8_idx! {
 /// Calibrated so `1` work unit corresponds to roughly `2.5–3 ns` (~10–20 CPU cycles) in optimized
 /// release builds, equalizing a ~40 ns DFS step (`16` units) with [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)
 /// checks (`1` unit) and neighbor inferences (`2` units).
-pub(super) const WORK_PER_DFS_STEP: u64 = 16;
+pub(crate) const WORK_PER_DFS_STEP: u64 = 16;
 
 /// Number of DFS pops batched before checking an optional wall-clock deadline (~`160 µs` on fast
 /// desktops and <`1 ms` on ~3–4× slower machines in release builds).
-pub(super) const DFS_CLOCK_CHECK_INTERVAL: u64 = 4096;
+pub(crate) const DFS_CLOCK_CHECK_INTERVAL: u64 = 4096;
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct Partition {
+pub(crate) struct Partition {
     opened_members: Box<[CellIdx]>,
     unknown_members: Box<[CellIdx]>,
     stats: Option<PartitionStatsByMineCount>,
@@ -40,7 +41,7 @@ pub(super) struct Partition {
 }
 
 impl Partition {
-    pub(super) fn new(
+    pub(crate) fn new(
         opened_members: impl Into<Box<[CellIdx]>>,
         unknown_members: impl Into<Box<[CellIdx]>>,
     ) -> Partition {
@@ -53,53 +54,53 @@ impl Partition {
         }
     }
 
-    pub(super) fn set_probabilities(&mut self, mut probs: Vec<(CellIdx, CellProbability)>) {
+    pub(crate) fn set_probabilities(&mut self, mut probs: Vec<(CellIdx, CellProbability)>) {
         probs.sort_unstable_by_key(|&(idx, _)| idx);
         self.probabilities = Some(probs.into_boxed_slice());
     }
 
-    pub(super) fn clear_probabilities(&mut self) {
+    pub(crate) fn clear_probabilities(&mut self) {
         self.probabilities = None;
     }
 
-    pub(super) fn probability_for(&self, idx: CellIdx) -> Option<CellProbability> {
+    pub(crate) fn probability_for(&self, idx: CellIdx) -> Option<CellProbability> {
         let slice = self.probabilities.as_ref()?;
         let pos = slice.binary_search_by_key(&idx, |&(i, _)| i).ok()?;
         Some(slice[pos].1)
     }
 
-    pub(super) fn cached_probabilities(&self) -> Option<&[(CellIdx, CellProbability)]> {
+    pub(crate) fn cached_probabilities(&self) -> Option<&[(CellIdx, CellProbability)]> {
         self.probabilities.as_deref()
     }
 
     #[cfg(test)]
-    pub(super) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
+    pub(crate) fn opened_members(&self) -> impl Iterator<Item = CellIdx> {
         self.opened_members.iter().copied()
     }
 
-    pub(super) fn unknown_members(&self) -> impl Iterator<Item = CellIdx> {
+    pub(crate) fn unknown_members(&self) -> impl Iterator<Item = CellIdx> {
         self.unknown_members.iter().copied()
     }
 
-    pub(super) fn member_slices(&self) -> (&[CellIdx], &[CellIdx]) {
+    pub(crate) fn member_slices(&self) -> (&[CellIdx], &[CellIdx]) {
         (&self.opened_members, &self.unknown_members)
     }
 
-    pub(super) fn len(&self) -> u16 {
+    pub(crate) fn len(&self) -> u16 {
         let len = self.opened_members.len() + self.unknown_members.len();
         debug_assert!(len < u16::MAX as usize);
         len as u16
     }
 
-    pub(super) fn stats(&self) -> Option<&PartitionStatsByMineCount> {
+    pub(crate) fn stats(&self) -> Option<&PartitionStatsByMineCount> {
         self.stats.as_ref()
     }
 
-    pub(super) fn has_cached_logical_solve(&self) -> bool {
+    pub(crate) fn has_cached_logical_solve(&self) -> bool {
         self.forced_cells.is_some() || self.stats.as_ref().is_some_and(|s| s.complete)
     }
 
-    pub(super) fn unknown_count(&self, cells: &[Cell]) -> usize {
+    pub(crate) fn unknown_count(&self, cells: &[Cell]) -> usize {
         self.unknown_members
             .iter()
             .filter(|&&idx| cells[idx].value.is_unknown())
@@ -109,7 +110,7 @@ impl Partition {
     /// Solves only locally forced `(CellIdx, CLEARED | INF_MINE)` deductions for this partition
     /// within `budget` using witness-pruned DFS (without allocating or enumerating full
     /// per-mine-count tallies), caching the forced result in `self.forced_cells`.
-    pub(super) fn solve_forced_with_budget(
+    pub(crate) fn solve_forced_with_budget(
         &mut self,
         cells: &[Cell],
         offsets: &[i32; 8],
@@ -201,7 +202,7 @@ impl Partition {
     /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts
     ///   `dfs_steps.saturating_mul(WORK_PER_DFS_STEP)` work units (and any timeout flag) from
     ///   `budget`, and caches partial tallies if any search occurred.
-    pub(super) fn solve_with_budget(
+    pub(crate) fn solve_with_budget(
         &mut self,
         cells: &[Cell],
         offsets: &[i32; 8],
@@ -276,7 +277,7 @@ impl Partition {
     }
 
     #[cfg(test)]
-    pub(super) fn solve(
+    pub(crate) fn solve(
         &mut self,
         cells: &[Cell],
         offsets: &[i32; 8],
@@ -293,13 +294,13 @@ impl Partition {
     }
 }
 
-pub(super) enum PartitionSolveOutcome<'a> {
+pub(crate) enum PartitionSolveOutcome<'a> {
     Solved(&'a PartitionStatsByMineCount),
     Interrupted,
     TooLarge,
 }
 
-pub(super) enum PartitionForcedOutcome<'a> {
+pub(crate) enum PartitionForcedOutcome<'a> {
     SolvedStats(&'a PartitionStatsByMineCount),
     SolvedForced(&'a [(CellIdx, CellValue)]),
     Interrupted,
@@ -325,7 +326,7 @@ impl Display for Partition {
     }
 }
 
-pub(super) trait TallyCount:
+pub(crate) trait TallyCount:
     Copy
     + PartialEq
     + fmt::Debug
@@ -368,20 +369,20 @@ macro_rules! impl_tally_count {
 impl_tally_count!((u64, U64), (u128, U128));
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PartitionStats<T> {
-    pub(super) n: T,
-    pub(super) cell_mine_tally: IndexBox<UnknownIdx, T>,
+pub(crate) struct PartitionStats<T> {
+    pub(crate) n: T,
+    pub(crate) cell_mine_tally: IndexBox<UnknownIdx, T>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum MineCountTallies {
+pub(crate) enum MineCountTallies {
     U64(Vec<(u16, PartitionStats<u64>)>),
     U128(Vec<(u16, PartitionStats<u128>)>),
 }
 
 impl MineCountTallies {
     #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::U64(v) => v.is_empty(),
             Self::U128(v) => v.is_empty(),
@@ -389,7 +390,7 @@ impl MineCountTallies {
     }
 
     #[cfg(test)]
-    pub(super) fn as_exact_u128(&self) -> Vec<(u16, PartitionStats<u128>)> {
+    pub(crate) fn as_exact_u128(&self) -> Vec<(u16, PartitionStats<u128>)> {
         match self {
             Self::U64(v) => v
                 .iter()
@@ -414,7 +415,7 @@ impl MineCountTallies {
     }
 
     #[cfg(test)]
-    pub(super) fn get_u128(&self, mine_count: u16) -> Option<PartitionStats<u128>> {
+    pub(crate) fn get_u128(&self, mine_count: u16) -> Option<PartitionStats<u128>> {
         let exact = self.as_exact_u128();
         let idx = exact
             .binary_search_by_key(&mine_count, |(mc, _)| *mc)
@@ -424,14 +425,14 @@ impl MineCountTallies {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PartitionStatsByMineCount {
-    pub(super) unknown_members: IndexBox<UnknownIdx, CellIdx>,
-    pub(super) stats_by_mine_count: MineCountTallies,
+pub(crate) struct PartitionStatsByMineCount {
+    pub(crate) unknown_members: IndexBox<UnknownIdx, CellIdx>,
+    pub(crate) stats_by_mine_count: MineCountTallies,
     complete: bool,
 }
 
 impl PartitionStatsByMineCount {
-    pub(super) fn is_complete(&self) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
         self.complete
     }
 
@@ -466,7 +467,7 @@ impl PartitionStatsByMineCount {
         }
     }
 
-    pub(super) fn visit_forced_cells(&self, visit: impl FnMut(CellIdx, CellValue)) {
+    pub(crate) fn visit_forced_cells(&self, visit: impl FnMut(CellIdx, CellValue)) {
         if !self.complete {
             return;
         }
@@ -1548,7 +1549,7 @@ impl<T: BitWord + TallyCount> Display for BitSetPartitionSolver<T> {
 }
 
 #[derive(Debug, Default, Copy, Clone)]
-pub(super) struct UnsolvedCell<T> {
+pub(crate) struct UnsolvedCell<T> {
     idx: CellIdx,
     remaining_mines: u8,
     unknown_groups: BitSet<T, GroupIdx>,
@@ -1558,12 +1559,12 @@ pub(super) struct UnsolvedCell<T> {
 }
 
 impl<T: BitWord> UnsolvedCell<T> {
-    pub(super) fn solution_count(&self) -> u8 {
+    pub(crate) fn solution_count(&self) -> u8 {
         self.solution_count
     }
 
     #[cfg(test)]
-    pub(super) fn with_solution_count(solution_count: u8) -> Self {
+    pub(crate) fn with_solution_count(solution_count: u8) -> Self {
         Self {
             solution_count,
             ..Self::default()
@@ -1617,18 +1618,18 @@ impl Display for UnknownGroup {
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct PartitionId(u16);
+pub(crate) struct PartitionId(u16);
 
 impl PartitionId {
-    pub(super) const ZERO: PartitionId = PartitionId(0);
-    pub(super) const ONE: PartitionId = PartitionId(1);
+    pub(crate) const ZERO: PartitionId = PartitionId(0);
+    pub(crate) const ONE: PartitionId = PartitionId(1);
     #[cfg(test)]
-    pub(super) const MAX: PartitionId = PartitionId(u16::MAX);
-    pub(super) const COMPACT_THRESHOLD: PartitionId = PartitionId(u16::MAX >> 1);
+    pub(crate) const MAX: PartitionId = PartitionId(u16::MAX);
+    pub(crate) const COMPACT_THRESHOLD: PartitionId = PartitionId(u16::MAX >> 1);
 
     #[inline]
     #[must_use]
-    pub(super) fn inc(&self) -> PartitionId {
+    pub(crate) fn inc(&self) -> PartitionId {
         PartitionId(
             self.0
                 .checked_add(1)
@@ -1638,7 +1639,7 @@ impl PartitionId {
 
     #[inline]
     #[must_use]
-    pub(super) fn val(&self) -> u16 {
+    pub(crate) fn val(&self) -> u16 {
         self.0
     }
 }
@@ -1662,13 +1663,13 @@ impl IndexMut<CellIdx> for [PartitionId] {
 /// Dense slot table of active [`Partition`]s keyed by [`PartitionId`], avoiding hashing and
 /// bucket allocations in partition creation, desolving, and solving.
 #[derive(Debug, Default, Clone)]
-pub(super) struct PartitionMap {
+pub(crate) struct PartitionMap {
     slots: Vec<Option<Partition>>,
     len: usize,
 }
 
 impl PartitionMap {
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             slots: Vec::with_capacity(capacity),
             len: 0,
@@ -1676,38 +1677,38 @@ impl PartitionMap {
     }
 
     #[inline]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
-    pub(super) fn slots_len(&self) -> usize {
+    pub(crate) fn slots_len(&self) -> usize {
         self.slots.len()
     }
 
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.len = 0;
     }
 
     #[inline]
-    pub(super) fn get(&self, pid: &PartitionId) -> Option<&Partition> {
+    pub(crate) fn get(&self, pid: &PartitionId) -> Option<&Partition> {
         self.slots.get(pid.0 as usize)?.as_ref()
     }
 
     #[inline]
-    pub(super) fn get_mut(&mut self, pid: &PartitionId) -> Option<&mut Partition> {
+    pub(crate) fn get_mut(&mut self, pid: &PartitionId) -> Option<&mut Partition> {
         self.slots.get_mut(pid.0 as usize)?.as_mut()
     }
 
     #[inline]
-    pub(super) fn insert(&mut self, pid: PartitionId, partition: Partition) {
+    pub(crate) fn insert(&mut self, pid: PartitionId, partition: Partition) {
         let idx = pid.0 as usize;
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
@@ -1718,7 +1719,7 @@ impl PartitionMap {
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, pid: &PartitionId) -> Option<Partition> {
+    pub(crate) fn remove(&mut self, pid: &PartitionId) -> Option<Partition> {
         let slot = self.slots.get_mut(pid.0 as usize)?;
         let removed = slot.take()?;
         self.len -= 1;
@@ -1726,18 +1727,18 @@ impl PartitionMap {
     }
 
     #[inline]
-    pub(super) fn values(&self) -> impl Iterator<Item = &Partition> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Partition> {
         self.slots.iter().filter_map(Option::as_ref)
     }
 
     #[inline]
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Partition> {
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Partition> {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
     #[inline]
     #[cfg(test)]
-    pub(super) fn keys(&self) -> impl Iterator<Item = PartitionId> + '_ {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = PartitionId> + '_ {
         self.slots
             .iter()
             .enumerate()
@@ -1745,7 +1746,7 @@ impl PartitionMap {
     }
 
     #[inline]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (PartitionId, &Partition)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (PartitionId, &Partition)> {
         self.slots
             .iter()
             .enumerate()
@@ -1753,7 +1754,7 @@ impl PartitionMap {
     }
 
     #[inline]
-    pub(super) fn drain(&mut self) -> impl Iterator<Item = (PartitionId, Partition)> + '_ {
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (PartitionId, Partition)> + '_ {
         self.len = 0;
         self.slots
             .drain(..)
@@ -1796,7 +1797,7 @@ impl Display for PartitionId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MineField, Point, solver::partition::PartitionId};
+    use crate::{MineField, Point, partition::PartitionId};
 
     #[test]
     fn test_partition_id_ops() {
@@ -1822,7 +1823,7 @@ mod tests {
                     1...1";
         let mut field = MineField::from_spec(spec);
         field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Pair),
+            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Pair),
         );
         field.partition();
         assert!(!field.partitions.is_empty());
@@ -1832,7 +1833,7 @@ mod tests {
         field.next_partition_id = PartitionId::MAX;
         // Inject an obsolete cell partition_id that is NOT in field.partitions
         field.set_partition_id(
-            crate::solver::CellIdx::from(9),
+            crate::cell::CellIdx::from(9),
             PartitionId(PartitionId::COMPACT_THRESHOLD.0 + 155),
         );
 
@@ -1851,7 +1852,7 @@ mod tests {
         // Sparse slots exceeding the gap-ratio threshold also trigger compaction cleanly.
         field.partitions.insert(
             PartitionId(600),
-            super::Partition::new([crate::solver::CellIdx::from(0)], []),
+            super::Partition::new([crate::cell::CellIdx::from(0)], []),
         );
         assert!(field.partitions.remove(&PartitionId(600)).is_some());
         assert!(field.partitions.slots_len() > 512);
@@ -1868,7 +1869,7 @@ mod tests {
             })
             .unwrap();
         field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Basic),
+            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Basic),
         );
         build_partitions_after_basic(&mut field);
 
@@ -1879,14 +1880,11 @@ mod tests {
     /// `(mine_count -> (n, cell_mine_tally))` keyed by `CellIdx`.
     fn oracle_solve_partition(
         field: &MineField,
-        opened_members: &[crate::solver::CellIdx],
-        unknown_members: &[crate::solver::CellIdx],
+        opened_members: &[crate::cell::CellIdx],
+        unknown_members: &[crate::cell::CellIdx],
     ) -> std::collections::BTreeMap<
         u16,
-        (
-            u128,
-            std::collections::HashMap<crate::solver::CellIdx, u128>,
-        ),
+        (u128, std::collections::HashMap<crate::cell::CellIdx, u128>),
     > {
         use std::collections::{BTreeMap, HashMap};
 
@@ -1913,7 +1911,7 @@ mod tests {
             })
             .collect();
 
-        let mut expected: BTreeMap<u16, (u128, HashMap<crate::solver::CellIdx, u128>)> =
+        let mut expected: BTreeMap<u16, (u128, HashMap<crate::cell::CellIdx, u128>)> =
             BTreeMap::new();
         for assign in 0u32..(1u32 << u) {
             if constraints
@@ -1939,16 +1937,16 @@ mod tests {
     /// tests can exercise partition patterns that `Pair` would otherwise solve beforehand.
     fn build_partitions_after_basic(field: &mut MineField) {
         field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Basic),
+            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Basic),
         );
-        while let Some(crate::solver::cell::IndexedCell { idx, cell }) =
+        while let Some(crate::cell::IndexedCell { idx, cell }) =
             field.subset_queue.pop(&mut field.cells)
         {
             if cell.value.is_opened()
                 && (!cell.neighbors.unknown().is_empty()
                     || cell
                         .flags
-                        .is_marked_mask(crate::solver::FlagMask::IN_PARTITION.mask()))
+                        .is_marked_mask(crate::cell::FlagMask::IN_PARTITION.mask()))
             {
                 field.partition_dirty_queue.push(&mut field.cells, idx);
             }
@@ -1972,7 +1970,7 @@ mod tests {
             let expected = oracle_solve_partition(field, &opened, &unknown);
 
             let mut forced_only_clone = partition.clone();
-            let mut forced_budget = crate::solver::SolveBudget::unlimited();
+            let mut forced_budget = crate::options::SolveBudget::unlimited();
             let (super::PartitionForcedOutcome::SolvedForced(forced_slice), _) = forced_only_clone
                 .solve_forced_with_budget(
                     &field.cells,
@@ -2239,7 +2237,7 @@ mod tests {
         assert_eq!(partition.unknown_members.len(), 120);
 
         let mut forced_clone = partition.clone();
-        let mut forced_budget = crate::solver::SolveBudget::unlimited();
+        let mut forced_budget = crate::options::SolveBudget::unlimited();
         let (super::PartitionForcedOutcome::SolvedForced(forced_120), forced_steps) = forced_clone
             .solve_forced_with_budget(
                 &field.cells,
@@ -2275,10 +2273,7 @@ mod tests {
     #[test]
     fn test_partition_step_limit_forced_cells_and_map() {
         use super::{Partition, PartitionMap, PartitionSolveOutcome};
-        use crate::{
-            CellProbability,
-            solver::{CellIdx, SolveBudget},
-        };
+        use crate::{CellProbability, cell::CellIdx, options::SolveBudget};
 
         // Direct work limit 0 and partial-work rollback of `locked_empty`, plus
         // `visit_forced_cells`.

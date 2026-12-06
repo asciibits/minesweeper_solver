@@ -6,11 +6,9 @@ use std::fmt::{self, Display, Formatter};
 
 use crate::{
     EntropySource, InferredValue, MineField, Point, StartConstraint,
-    solver::{
-        Board, SolverError,
-        cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue},
-        cell_idx,
-    },
+    board::Board,
+    cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
+    options::SolverError,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -271,7 +269,7 @@ impl Game {
         Board::random(width, height, mine_count, start, entropy).map(Self::from_board)
     }
 
-    pub(super) fn reset_board_only_with_zero_region(
+    pub(crate) fn reset_board_only_with_zero_region(
         &mut self,
         mine_count: u32,
         start: Point,
@@ -281,7 +279,7 @@ impl Game {
             .reset_random(mine_count, StartConstraint::ZeroRegion(start), next_u64)
     }
 
-    pub(super) fn reset_field_to_board(&mut self) -> Result<(), SolverError> {
+    pub(crate) fn reset_field_to_board(&mut self) -> Result<(), SolverError> {
         self.field.reset(Some(self.board.mine_count()))
     }
 
@@ -470,7 +468,7 @@ impl Game {
     /// Expands all currently inferred safe (`CLEARED`) cells on `self.field` directly from internal
     /// indices without intermediate coordinate buffers. Returns `true` if at least one safe cell
     /// was expanded.
-    pub(super) fn expand_inferred_safe(&mut self) -> bool {
+    pub(crate) fn expand_inferred_safe(&mut self) -> bool {
         if self.field.cleared_cells.is_empty() {
             return false;
         }
@@ -615,10 +613,10 @@ impl Display for Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::SolveDepth;
-    use crate::solver::display::ColoredMineField;
-    use crate::solver::grid::DirectionSet;
-    use crate::solver::metrics::{AggregatedMetrics, Counter, GameOutcome};
+    use crate::SolveDepth;
+    use crate::display::ColoredMineField;
+    use crate::grid::DirectionSet;
+    use crate::metrics::{AggregatedMetrics, Counter, GameOutcome};
     use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
     #[test]
@@ -981,14 +979,14 @@ mod tests {
         validation_metrics: &mut AggregatedMetrics,
     ) {
         fn partition_after_basic(field: &mut MineField) {
-            while let Some(crate::solver::IndexedCell { idx, cell }) =
+            while let Some(crate::cell::IndexedCell { idx, cell }) =
                 field.subset_queue.pop(&mut field.cells)
             {
                 if cell.value.is_opened()
                     && (!cell.neighbors.unknown().is_empty()
                         || cell
                             .flags
-                            .is_marked_mask(crate::solver::FlagMask::IN_PARTITION.mask()))
+                            .is_marked_mask(crate::cell::FlagMask::IN_PARTITION.mask()))
                 {
                     field.partition_dirty_queue.push(&mut field.cells, idx);
                 }
