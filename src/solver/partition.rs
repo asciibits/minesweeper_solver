@@ -1326,7 +1326,9 @@ mod tests {
                     .....
                     1...1";
         let mut field = MineField::create(spec);
-        field.solve_depth(crate::solver::SolveDepth::Pair);
+        field.solve_with_options(
+            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Pair),
+        );
         field.partition();
         assert!(!field.partitions.is_empty());
         let orig_partition_count = field.partitions.len();
@@ -1370,7 +1372,9 @@ mod tests {
                 value: crate::CellValue::Opened(2),
             })
             .unwrap();
-        field.solve_depth(crate::solver::SolveDepth::Basic);
+        field.solve_with_options(
+            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Basic),
+        );
         build_partitions_after_basic(&mut field);
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
@@ -1439,7 +1443,9 @@ mod tests {
     /// Materializes `Basic`-reduced partitions without running `Pair` so `BitSetPartitionSolver`
     /// tests can exercise partition patterns that `Pair` would otherwise solve beforehand.
     fn build_partitions_after_basic(field: &mut MineField) {
-        field.solve_depth(crate::solver::SolveDepth::Basic);
+        field.solve_with_options(
+            crate::SolveOptions::new().with_solve_depth(crate::solver::SolveDepth::Basic),
+        );
         while let Some(crate::solver::cell::IndexedCell { idx, cell }) =
             field.subset_queue.pop(&mut field.cells)
         {

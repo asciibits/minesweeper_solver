@@ -790,7 +790,7 @@ mod tests {
         // leaving only (3, 2) unexposed (and inferred as Mine once the Basic solver runs!)
         builder.expand_points([Point { x: 0, y: 0 }]);
         let mut field = builder.into_mine_field();
-        field.solve_depth(SolveDepth::Basic);
+        field.solve_with_options(crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         for y in 0..3 {
             for x in 0..4 {
                 let pt = Point { x, y };
@@ -1165,7 +1165,9 @@ mod tests {
                 .reset_random_with_zero_region(22, start_pt, || rng.next_u64())
                 .unwrap();
             builder.expand_points([start_pt]);
-            builder.field.solve_depth(SolveDepth::Basic);
+            builder.field.solve_with_options(
+                crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
+            );
             validate_incremental_field(&builder.field, &mut validation_metrics);
 
             // Step through incremental playthrough, validating against rebuild_from_scratch at each
@@ -1179,7 +1181,9 @@ mod tests {
                 } else {
                     break;
                 }
-                builder.field.solve_depth(SolveDepth::Basic);
+                builder.field.solve_with_options(
+                crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
+            );
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
 
@@ -1196,7 +1200,9 @@ mod tests {
                 .collect();
             if !revert_pts.is_empty() {
                 builder.field.set_cells(revert_pts).unwrap();
-                builder.field.solve_depth(SolveDepth::Basic);
+                builder.field.solve_with_options(
+                crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
+            );
                 validate_incremental_field(&builder.field, &mut validation_metrics);
             }
         }
@@ -1243,7 +1249,9 @@ mod tests {
         // safe_frontier_hint returns None
         let mut solved_builder = Game::from_spec("...");
         solved_builder.expose_points([Point { x: 0, y: 0 }]);
-        solved_builder.mine_field().solve_depth(SolveDepth::Basic);
+        solved_builder.mine_field().solve_with_options(
+            crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
+        );
         assert_eq!(solved_builder.safe_frontier_hint(), None);
     }
 
@@ -1784,7 +1792,9 @@ mod tests {
             game.reset_random_with_zero_region_seed(99, pt, seed)?;
             game.expand_points([pt]);
             loop {
-                game.field.solve_depth(SolveDepth::Pair);
+                game.field.solve_with_options(
+                    crate::SolveOptions::new().with_solve_depth(SolveDepth::Pair),
+                );
                 if game.field.is_won() {
                     // completed without finding candidate - keep searching
                     continue 'game;
