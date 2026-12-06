@@ -8,7 +8,6 @@ colored = { version = "3.1.1", optional = true }
 
 [dev-dependencies]
 rand = "0.10.3"
-colored = "3.1.1"
 
 [profile.dev]
 opt-level = 0
@@ -20,5 +19,11 @@ lto = true
 panic = "abort"
 
 [features]
+colored = ["dep:colored"]
 debug = ["colored"]
-debug-playthrough = []
+debug-playthrough = ["colored"]
+metrics = []
+
+[[example]]
+name = "profile_metrics"
+required-features = ["metrics"]

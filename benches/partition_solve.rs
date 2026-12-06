@@ -26,7 +26,7 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             )
             .unwrap();
         builder.expand_points([start_pt]);
-        if builder.safe_frontier_hint().is_some() {
+        if builder.hint().is_some() {
             boards.push(builder.mine_field().clone());
         }
     }
@@ -120,7 +120,7 @@ fn create_random_strip_boards(
         builder.expand_points([Point { x: 0, y: 0 }]);
 
         let (opened, unknown) = count_active_frontier_cells(builder.mine_field());
-        if opened <= 128 && unknown <= 128 && builder.safe_frontier_hint().is_some() {
+        if opened <= 128 && unknown <= 128 && builder.hint().is_some() {
             boards.push(builder.into_mine_field());
         }
     }
@@ -156,7 +156,7 @@ fn create_midgame_dense_boards(
 
         while boards.len() < count {
             if count_active_frontier_cells(game.mine_field()).1 >= min_frontier_unknowns
-                && game.safe_frontier_hint().is_some()
+                && game.hint().is_some()
             {
                 boards.push(game.mine_field().clone());
             }
@@ -164,7 +164,7 @@ fn create_midgame_dense_boards(
             if game.mine_field_mut().solve_until_safe() {
                 let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
                 game.expand_points(partition_safe);
-            } else if let Some(pt) = game.safe_frontier_hint() {
+            } else if let Some(pt) = game.hint() {
                 game.expand_points([pt]);
             } else {
                 break;

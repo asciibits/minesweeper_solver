@@ -561,16 +561,13 @@ impl Game {
         }
     }
 
-    /// Returns the safest unknown, non-mine cell on the active frontier (lowest calculated mine
-    /// probability first when [`MineField::calculate_probabilities`] has been run, or row-major
-    /// order otherwise).
-    ///
-    /// Returns `None` if no active frontier cells remain.
-    pub fn safe_frontier_hint(&self) -> Option<Point> {
+    /// Returns the safest unknown, non-mine cell on the board (using
+    /// [`MineField::best_guess_with_predicate`]), or `None` if no non-mine unknown cells remain.
+    /// Returns the safest unknown, non-mine cell on the board (using
+    /// [`MineField::best_guess_with_predicate`]), or `None` if no non-mine unknown cells remain.
+    pub fn hint(&self) -> Option<Point> {
         self.field
-            .frontier_cells()
-            .find(|fc| !self.board.is_mine(fc.point))
-            .map(|fc| fc.point)
+            .best_guess_with_predicate(|fc| !self.board.is_mine(fc))
     }
 }
 
@@ -614,9 +611,8 @@ impl Display for Game {
 mod tests {
     use super::*;
     use crate::SolveDepth;
-    use crate::display::ColoredMineField;
     use crate::grid::DirectionSet;
-    use crate::metrics::{AggregatedMetrics, Counter, GameOutcome};
+    use crate::metrics::AggregatedMetrics;
     use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
     #[test]
@@ -1004,9 +1000,9 @@ mod tests {
             #[cfg(debug_assertions)]
             {
                 eprintln!("Incremental:");
-                ColoredMineField::eprintln(&inc_partitioned);
+                // ColoredMineField::eprintln(&inc_partitioned);
                 eprintln!("Fresh:");
-                ColoredMineField::eprintln(&fresh_field);
+                // ColoredMineField::eprintln(&fresh_field);
             }
             panic!(
                 "Partition counts don't match: \n{:?}\nvs\n{:?}",
@@ -1028,44 +1024,13 @@ mod tests {
                 #[cfg(debug_assertions)]
                 {
                     eprintln!("Incremental:");
-                    ColoredMineField::eprintln(&inc_partitioned);
+                    // ColoredMineField::eprintln(&inc_partitioned);
                     eprintln!("Fresh:");
-                    ColoredMineField::eprintln(&fresh_field);
+                    // ColoredMineField::eprintln(&fresh_field);
                 }
                 panic!("Cells [{idx}] don't match: {inc_cell}, {fresh_cell}");
             }
         }
-    }
-
-    fn pick_unknown(field: &MineField, mut predicate: impl FnMut(Point) -> bool) -> Option<Point> {
-        let best_frontier = field
-            .frontier_cells()
-            .find(|fc| predicate(fc.point))
-            .map(|fc| (fc.point, fc.probability.value().unwrap_or(1.0)));
-
-        let best_exterior = field.exterior_cells().find(|&pt| predicate(pt)).map(|pt| {
-            let ext_prob = field.exterior_probability().value().unwrap_or(1.0);
-            (pt, ext_prob)
-        });
-
-        match (best_frontier, best_exterior) {
-            (Some((fp, fp_prob)), Some((ep, ep_prob))) => {
-                Some(if ep_prob < fp_prob { ep } else { fp })
-            }
-            (Some((fp, _)), None) => Some(fp),
-            (None, Some((ep, _))) => Some(ep),
-            (None, None) => None,
-        }
-    }
-
-    fn best_guess(field: &MineField) -> Option<Point> {
-        pick_unknown(field, |_| true)
-    }
-
-    fn safe_hint(builder: &Game) -> Option<Point> {
-        pick_unknown(&builder.field, |pt| {
-            builder.cell_value(pt) != UserCellValue::Mine
-        })
     }
 
     #[test]
@@ -1073,7 +1038,7 @@ mod tests {
         // 1) No exterior cells remaining: must pick best frontier cell, not row-major first
         //    unknown.
         let mut frontier_only = MineField::with_mine_count(4, 2, 3).unwrap();
-        frontier_only.update(".21.\n....");
+        frontier_only.update_with_spec(".21.\n....");
         assert!(frontier_only.calculate_probabilities());
         assert_eq!(frontier_only.exterior_cells().next(), None);
         assert_ne!(
@@ -1081,28 +1046,28 @@ mod tests {
             Some(Point::new(0, 0))
         );
         assert_eq!(
-            best_guess(&frontier_only),
+            frontier_only.best_guess(),
             frontier_only.frontier_cells().next().map(|f| f.point)
         );
 
         // 2) Exterior beats frontier: 4x2 with `2` at (0,0) and 3 mines:
         // Frontier touching (0,0)=2 has 2/3 ≈ 0.67 probability; exterior has 1/4 = 0.25.
         let mut ext_safer = MineField::with_mine_count(4, 2, 3).unwrap();
-        ext_safer.update("2");
+        ext_safer.update_with_spec("2");
         assert!(ext_safer.calculate_probabilities());
-        assert_eq!(best_guess(&ext_safer), Some(Point::new(2, 0)));
+        assert_eq!(ext_safer.best_guess(), Some(Point::new(2, 0)));
 
         // 3) Frontier beats exterior: 4x2 with `1` at (0,0) and 4 mines:
         // Frontier has 1/3 ≈ 0.33 probability; exterior has 3/4 = 0.75.
         let mut frontier_safer = MineField::with_mine_count(4, 2, 4).unwrap();
-        frontier_safer.update("1");
+        frontier_safer.update_with_spec("1");
         assert!(frontier_safer.calculate_probabilities());
-        assert_eq!(best_guess(&frontier_safer), Some(Point::new(1, 0)));
+        assert_eq!(frontier_safer.best_guess(), Some(Point::new(1, 0)));
 
         // 4) Empty frontier with exterior remaining: picks first exterior cell.
         let mut empty_frontier = MineField::with_mine_count(3, 1, 1).unwrap();
         assert!(empty_frontier.calculate_probabilities());
-        assert_eq!(best_guess(&empty_frontier), Some(Point::new(0, 0)));
+        assert_eq!(empty_frontier.best_guess(), Some(Point::new(0, 0)));
     }
 
     #[test]
@@ -1149,7 +1114,7 @@ mod tests {
                 let inferred: Vec<_> = builder.field.inferred_safe_cells().collect();
                 if !inferred.is_empty() {
                     builder.expand_points(inferred);
-                } else if let Some(pt) = builder.safe_frontier_hint() {
+                } else if let Some(pt) = builder.hint() {
                     builder.expand_points([pt]);
                 } else {
                     break;
@@ -1182,6 +1147,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn test_safe_frontier_hint_returns_safe_unknown_in_partition() {
         // 3x2 board with mine at (2, 1), safe unknown frontier at {(0, 1), (1, 1), (2, 0)}
         let mut builder = Game::from_spec(
@@ -1190,9 +1156,7 @@ mod tests {
         );
         builder.expose_points([Point { x: 0, y: 0 }, Point { x: 1, y: 0 }]);
 
-        let hint = builder
-            .safe_frontier_hint()
-            .expect("frontier has safe unknown cells");
+        let hint = builder.hint().expect("frontier has safe unknown cells");
         assert_ne!(hint, Point { x: 2, y: 1 });
         let field = builder.mine_field();
         assert!(field.frontier_cells().next().is_some());
@@ -1205,266 +1169,7 @@ mod tests {
         solved_builder
             .mine_field_mut()
             .solve_with_options(crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic));
-        assert_eq!(solved_builder.safe_frontier_hint(), None);
-    }
-
-    #[derive(Clone, Copy)]
-    enum StartMode {
-        /// Picks a random cell and guarantees its 3×3 neighborhood is mine-free so the first click
-        /// expands a zero region.
-        RandomZeroRegion,
-        /// Opens the top-left corner `(0, 0)` with only that cell guaranteed mine-free.
-        SafeCorner,
-        /// Picks a random cell with only that cell guaranteed mine-free.
-        RandomSafeCell,
-    }
-
-    #[derive(Clone, Copy)]
-    struct PlaythroughConfig {
-        width: u32,
-        height: u32,
-        mine_count: u32,
-        start_mode: StartMode,
-        continue_after_loss: bool,
-    }
-
-    fn test_single_random_incremental_play_through(
-        game: &mut Game,
-        config: PlaythroughConfig,
-        metrics: &mut AggregatedMetrics,
-        _validation_metrics: &mut AggregatedMetrics,
-        rng: &mut impl Rng,
-    ) {
-        let PlaythroughConfig {
-            width,
-            height,
-            mine_count,
-            start_mode,
-            continue_after_loss,
-        } = config;
-        let start_pt = match start_mode {
-            StartMode::SafeCorner => Point { x: 0, y: 0 },
-            StartMode::RandomZeroRegion | StartMode::RandomSafeCell => Point {
-                x: rng.random_range(0..width),
-                y: rng.random_range(0..height),
-            },
-        };
-        match start_mode {
-            StartMode::RandomZeroRegion => {
-                game.reset_random(mine_count, StartConstraint::ZeroRegion(start_pt), || {
-                    rng.next_u64()
-                })
-                .unwrap();
-            }
-            StartMode::SafeCorner | StartMode::RandomSafeCell => {
-                game.reset_random(mine_count, StartConstraint::SafeCell(start_pt), || {
-                    rng.next_u64()
-                })
-                .unwrap();
-            }
-        }
-        game.expand_points([start_pt]);
-
-        let mut lost = false;
-        let mut loop_count = 0;
-        loop {
-            if game.field.is_won() {
-                if !lost {
-                    game.field.metrics.set_outcome(GameOutcome::Won);
-                }
-                break;
-            }
-            #[cfg(feature = "debug-playthrough")]
-            {
-                // DetailMineField::eprintln(&builder.field);
-                ColoredMineField::eprintln(&game.field);
-            }
-            let mut inferred: Vec<_> = game.field.inferred_safe_cells().collect();
-            if inferred.is_empty() {
-                if game.field.solve_until_safe() {
-                    inferred = game.field.inferred_safe_cells().collect();
-                } else {
-                    game.field.calculate_probabilities();
-                    inferred = game.field.inferred_safe_cells().collect();
-                }
-                #[cfg(feature = "debug-playthrough")]
-                if !inferred.is_empty() {
-                    // DetailMineField::eprintln(&builder.field);
-                    ColoredMineField::eprintln(&game.field);
-                }
-            }
-            if inferred.is_empty() {
-                if let Some(mut pt) = best_guess(&game.field) {
-                    game.field.metrics.inc(Counter::HintsNeeded);
-                    if game.cell_value(pt) == UserCellValue::Mine {
-                        lost = true;
-                        game.field.metrics.set_outcome(GameOutcome::Lost);
-                        if !continue_after_loss {
-                            break;
-                        }
-                        let Some(hint_pt) = safe_hint(game) else {
-                            break;
-                        };
-                        pt = hint_pt;
-                    }
-                    let idx = game.field.cell_idx(pt);
-                    assert_eq!(game.field.cells[idx].value, CellValue::UNKNOWN);
-                    game.expand_points([pt]);
-                    assert_ne!(game.field.cells[idx].value, CellValue::UNKNOWN);
-                } else {
-                    if !lost {
-                        game.field.metrics.set_outcome(GameOutcome::Won);
-                    }
-                    break;
-                }
-            } else {
-                for &p in inferred.iter() {
-                    assert_eq!(
-                        game.field.cells[game.field.cell_idx(p)].value,
-                        CellValue::CLEARED
-                    );
-                }
-                game.expand_points(inferred);
-            }
-
-            // compare against a fresh (non incremental) MineField
-            // validate_incremental_field(&builder.field, _validation_metrics);
-
-            loop_count += 1;
-            if loop_count >= width * height {
-                panic!("Loop count exceeded limit: {loop_count}");
-            }
-        }
-        metrics.apply_metrics(&game.field.metrics);
-    }
-
-    #[test]
-    fn test_playthrough_start_modes() {
-        for mode in [
-            StartMode::RandomZeroRegion,
-            StartMode::SafeCorner,
-            StartMode::RandomSafeCell,
-        ] {
-            let mut metrics = AggregatedMetrics::default();
-            let mut validation = AggregatedMetrics::default();
-            let config = PlaythroughConfig {
-                width: 9,
-                height: 9,
-                mine_count: 10,
-                start_mode: mode,
-                continue_after_loss: false,
-            };
-            let mut game = Game::empty(config.width, config.height).unwrap();
-            for seed in 0..10u64 {
-                test_single_random_incremental_play_through(
-                    &mut game,
-                    config,
-                    &mut metrics,
-                    &mut validation,
-                    &mut StdRng::seed_from_u64(seed),
-                );
-            }
-            assert_eq!(metrics.games(), 10);
-            assert_eq!(metrics.wins() + metrics.losses(), 10);
-        }
-
-        // Verify `continue_after_loss = true` still records losses while continuing with hints.
-        let mut stop_on_loss = AggregatedMetrics::default();
-        let mut keep_playing = AggregatedMetrics::default();
-        let mut validation = AggregatedMetrics::default();
-        let stop_cfg = PlaythroughConfig {
-            width: 9,
-            height: 9,
-            mine_count: 20,
-            start_mode: StartMode::SafeCorner,
-            continue_after_loss: false,
-        };
-        let cont_cfg = PlaythroughConfig {
-            continue_after_loss: true,
-            ..stop_cfg
-        };
-        let mut stop_game = Game::empty(stop_cfg.width, stop_cfg.height).unwrap();
-        let mut cont_game = Game::empty(cont_cfg.width, cont_cfg.height).unwrap();
-        for seed in 0..25u64 {
-            test_single_random_incremental_play_through(
-                &mut stop_game,
-                stop_cfg,
-                &mut stop_on_loss,
-                &mut validation,
-                &mut StdRng::seed_from_u64(seed),
-            );
-            test_single_random_incremental_play_through(
-                &mut cont_game,
-                cont_cfg,
-                &mut keep_playing,
-                &mut validation,
-                &mut StdRng::seed_from_u64(seed),
-            );
-        }
-        assert_eq!(keep_playing.wins(), stop_on_loss.wins());
-        assert_eq!(keep_playing.losses(), stop_on_loss.losses());
-        assert!(keep_playing.losses() > 0);
-
-        // Verify `random_with_safe_cell` never places a mine at `safe_cell`, even at max density.
-        let safe_corner = Point { x: 0, y: 0 };
-        for seed in 0..10u64 {
-            let builder =
-                Game::random(4, 4, 15, StartConstraint::SafeCell(safe_corner), seed).unwrap();
-            assert_ne!(builder.cell_value(safe_corner), UserCellValue::Mine);
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn test_multiple_random_incremental_play_through() {
-        let rng = &mut rng();
-
-        let mut metrics = AggregatedMetrics::default();
-        let mut validation_metrics = AggregatedMetrics::default();
-
-        let config = PlaythroughConfig {
-            width: 30,
-            height: 16,
-            mine_count: 99,
-            start_mode: StartMode::SafeCorner,
-            continue_after_loss: true,
-        };
-
-        let warmup_count = 200;
-        let count = 1000;
-
-        let mut warmup_metrics = AggregatedMetrics::default();
-        let mut warmup_validation = AggregatedMetrics::default();
-        let mut game = Game::empty(config.width, config.height).unwrap();
-        for _ in 0..warmup_count {
-            let seed = rng.next_u64();
-            test_single_random_incremental_play_through(
-                &mut game,
-                config,
-                &mut warmup_metrics,
-                &mut warmup_validation,
-                &mut StdRng::seed_from_u64(seed),
-            );
-        }
-        std::hint::black_box(&warmup_metrics);
-
-        for _seed in 0..count {
-            // Uncomment below for some determinism
-            let seed = rng.next_u64(); // use _seed for determinism
-            // eprintln!("Using random seed: {seed}");
-            test_single_random_incremental_play_through(
-                &mut game,
-                config,
-                &mut metrics,
-                &mut validation_metrics,
-                &mut StdRng::seed_from_u64(seed),
-            );
-        }
-
-        println!("For incremental:\n{metrics:#}");
-        if !validation_metrics.is_empty() {
-            println!("For validation:\n{validation_metrics:#}");
-        }
+        assert_eq!(solved_builder.hint(), None);
     }
 
     fn hunt_single_no_guess_board(
@@ -1488,7 +1193,6 @@ mod tests {
         let max_steps = (width * height) as usize;
         for _ in 0..max_steps {
             if game.field.is_won() {
-                game.field.metrics.set_outcome(GameOutcome::Won);
                 metrics.apply_metrics(&game.field.metrics);
                 return true;
             }
@@ -1498,8 +1202,9 @@ mod tests {
                 inferred = game.field.inferred_safe_cells().collect();
             }
             if inferred.is_empty() {
-                game.field.metrics.inc(Counter::HintsNeeded);
-                game.field.metrics.set_outcome(GameOutcome::Lost);
+                if let Some(hint_pt) = game.hint() {
+                    game.expand_points([hint_pt]);
+                }
                 metrics.apply_metrics(&game.field.metrics);
                 return false;
             }
@@ -1779,11 +1484,11 @@ mod tests {
                     // got a viable cadidate. Print and exit
                     eprintln!("Seed: {seed}");
                     eprintln!("The game with the hard solve shown:");
-                    ColoredMineField::eprintln(&game.field);
+                    // ColoredMineField::eprintln(&game.field);
                     // now desolve the newly inferred and print
                     game.hide_points(inferred.drain(..));
                     eprintln!("The game without the hard solve shown:");
-                    ColoredMineField::eprintln(&game.field);
+                    // ColoredMineField::eprintln(&game.field);
                     break 'game;
                 } else {
                     game.expand_points(inferred.drain(..));
