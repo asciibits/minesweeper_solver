@@ -31,14 +31,14 @@
 //!
 //! # Specification Format
 //!
-//! [`MineField::from_spec`], [`MineField::update`], [`Board::from_spec`], and
+//! [`MineField::from_spec`], [`MineField::update_with_spec`], [`Board::from_spec`], and
 //! [`Game::from_spec`] parse multi-line ASCII grids (`y = 0` at the top, `x = 0` on the
 //! left; leading whitespace per line is trimmed):
 //!
 //! - Optional `mines: <N>` header line: specifies total board mines (sets [`MineField::mine_count`]
 //!   in [`MineField::from_spec`], echoed by [`MineField`]'s `Display` when set, and validated
-//!   against [`MineField::mine_count`] / [`Board::mine_count`] if present in [`MineField::update`],
-//!   [`Board::from_spec`], or [`Game::from_spec`]).
+//!   against [`MineField::mine_count`] / [`Board::mine_count`] if present in
+//!   [`MineField::update_with_spec`], [`Board::from_spec`], or [`Game::from_spec`]).
 //! - `'0'..='8'`: [`CellValue::Opened(n)`](CellValue::Opened) (in [`Board::from_spec`] and
 //!   [`Game::from_spec`], asserts that the computed adjacent mine count equals `n`).
 //! - `'+'`: In the [`MineField`] section of [`Game::from_spec`], reveals the cell's value from the
@@ -47,9 +47,10 @@
 //! - `'*'`: [`CellValue::Mine`].
 //! - `'@'`: [`CellValue::Wall`] (interior wall).
 //! - `'_'`, `'x'`, or `'#'`: Explicit [`CellValue::Unknown`] (e.g., to clear previously set cells
-//!   in [`MineField::update`]; `'x'` and `'#'` match [`MineField`]'s inferred mine/safe display).
+//!   in [`MineField::update_with_spec`]; `'x'` and `'#'` match [`MineField`]'s inferred mine/safe
+//!   display).
 //! - `'.'` or `' '`: Skipped cell (defaults to [`CellValue::Unknown`] on construction, or left
-//!   untouched in [`MineField::update`]; use `'.'` for leading unspecified cells).
+//!   untouched in [`MineField::update_with_spec`]; use `'.'` for leading unspecified cells).
 //! - Any other character panics.
 //! - [`Game::from_spec`] also accepts a two-part spec separated by a line of `'='` characters
 //!   (`<board spec>\n===\n<visible MineField spec>`).
@@ -57,8 +58,8 @@
 mod bitset;
 mod board;
 mod cell;
-#[cfg(any(test, feature = "debug"))]
-mod display;
+#[cfg(any(feature = "colored", feature = "debug", feature = "debug-playthrough"))]
+mod colored;
 mod game;
 mod grid;
 mod hunt;
@@ -77,6 +78,8 @@ pub use cell::api::{
 pub use game::Game;
 pub use grid::Point;
 pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
+#[cfg(feature = "metrics")]
+pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
 pub use probability::{CellProbability, FrontierCell};

@@ -1,7 +1,7 @@
 //! Core Minesweeper solver state and partition orchestration.
 use std::{
     cmp::max,
-    fmt::{self, Display},
+    fmt::{self, Debug, Display},
     time::Duration,
 };
 
@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 use crate::cell::NeighborSets;
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
+use crate::metrics::GameOutcome;
 use crate::{
     CellProbability, FrontierCell, InferredValue, LevelGranularity, SolveDepth, SolveOptions,
     SolveOutcome, SolverError,
@@ -34,9 +36,9 @@ use crate::{
 ///
 /// # Optimal Usage
 ///
-/// Updating cells via [`MineField::set_cell`], [`MineField::set_cells`], or [`MineField::update`]
-/// indexes the new board state without running solver deductions automatically. Invoke a solver
-/// explicitly depending on your goal:
+/// Updating cells via [`MineField::set_cell`], [`MineField::set_cells`], or
+/// [`MineField::update_with_spec`] indexes the new board state without running solver deductions
+/// automatically. Invoke a solver explicitly depending on your goal:
 ///
 /// - **When probabilities are not needed:** Call [`MineField::solve_until_safe`] to stop as soon as
 ///   at least one safe cell is deduced, or call [`MineField::solve`] to exhaustively run all
@@ -58,7 +60,7 @@ use crate::{
 /// use minesweeper_solver::MineField;
 ///
 /// let mut field = MineField::with_mine_count(3, 2, 1).unwrap();
-/// field.update("1..\n...");
+/// field.update_with_spec("1..\n...");
 ///
 /// // 1. Try fast logical deductions without probabilities first:
 /// if !field.solve_until_safe() {
@@ -107,7 +109,7 @@ use crate::{
 ///   default, or the density configured on [`SolveOptions::with_fallback_density`] via
 ///   [`MineField::calculate_probabilities_with_options`]). [`MineField::is_won`] requires all
 ///   unknown cells to be resolved (and no pending safe inferences remaining).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MineField {
     /// Width of the board in cells, including the shared border column of `WALL` cells (`width +
     /// 1`).
@@ -526,12 +528,6 @@ impl MineField {
         Ok(field)
     }
 
-    #[cfg(test)]
-    #[track_caller]
-    fn create_helper(mine_count: Option<u32>, grid_spec: &str) -> MineField {
-        Self::try_create_helper(mine_count, grid_spec).unwrap_or_else(|e| panic!("{e}"))
-    }
-
     /// Returns the width of the board in cells.
     #[inline]
     pub const fn width(&self) -> u32 {
@@ -573,6 +569,44 @@ impl MineField {
     fn is_cell_invalid(&self, idx: CellIdx) -> bool {
         let cell = self.cells[idx];
         cell.value.is_opened() && cell.value.is_invalid(cell.neighbors)
+    }
+
+    /// Returns a snapshot of the solver performance and step-count [`Metrics`] collected for this
+    /// [`MineField`].
+    pub fn metrics(&self) -> Metrics {
+        self.metrics
+    }
+
+    /// Returns the unknown cell with the lowest mine probability (preferring frontier cells over
+    /// exterior cells on ties), or `None` if no unknown cells remain.
+    pub fn best_guess(&self) -> Option<Point> {
+        self.best_guess_with_predicate(|_| true)
+    }
+
+    /// Returns the unknown cell satisfying `predicate` with the lowest mine probability (preferring
+    /// frontier cells over exterior cells on ties), or `None` if no matching unknown cells remain.
+    pub fn best_guess_with_predicate(
+        &self,
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> Option<Point> {
+        let best_frontier = self
+            .frontier_cells()
+            .find(|fc| predicate(fc.point))
+            .map(|fc| (fc.point, fc.probability.value().unwrap_or(1.0)));
+
+        let best_exterior = self.exterior_cells().find(|&pt| predicate(pt)).map(|pt| {
+            let ext_prob = self.exterior_probability().value().unwrap_or(1.0);
+            (pt, ext_prob)
+        });
+
+        match (best_frontier, best_exterior) {
+            (Some((fp, fp_prob)), Some((ep, ep_prob))) => {
+                Some(if ep_prob < fp_prob { ep } else { fp })
+            }
+            (Some((fp, _)), None) => Some(fp),
+            (None, Some((ep, _))) => Some(ep),
+            (None, None) => None,
+        }
     }
 
     /// Returns `true` if the board has no invalid opened cells and every safe cell has been opened
@@ -628,7 +662,7 @@ impl MineField {
     /// );
     ///
     /// // Reveal (1, 0) as Opened(2) and flag (2, 1) as a Mine, leaving all '.' cells untouched:
-    /// field.update(
+    /// field.update_with_spec(
     ///     ".2
     ///      ..*",
     /// );
@@ -637,7 +671,7 @@ impl MineField {
     /// assert_eq!(field.cell(Point { x: 2, y: 1 }).value, CellValue::Mine);
     ///
     /// // Revert (1, 0) back to CellValue::Unknown using '_':
-    /// field.update("._");
+    /// field.update_with_spec("._");
     /// assert_eq!(field.cell(Point { x: 1, y: 0 }).value, CellValue::Unknown);
     /// ```
     ///
@@ -649,7 +683,7 @@ impl MineField {
     /// - `field_spec` contains an invalid character.
     /// - Any non-skipped coordinate in `field_spec` lies outside `field`'s dimensions.
     #[track_caller]
-    pub fn update(&mut self, field_spec: &str) {
+    pub fn update_with_spec(&mut self, field_spec: &str) {
         let (header_mines, grid_spec) = Self::split_spec_mine_count(field_spec);
         if let Some(n) = header_mines {
             assert_eq!(
@@ -2813,19 +2847,16 @@ impl MineField {
             infer_idx: CellIdx,
             new_value: CellValue,
         ) {
-            use crate::display::ColoredMineField;
-
             eprintln!(
                 "\nBoard validation failure (source idx: {source_idx}, neighbor idx: {n_idx}, infer idx: {infer_idx}, new_value: {new_value}.\nPost-change:"
             );
-            ColoredMineField::eprintln(field);
-            DetailMineField::eprintln(field);
+            eprintln!("{}", field.colored());
+            eprintln!("{:#?}", field);
             eprintln!("Pre-change:\n");
-            ColoredMineField::eprintln(pre_change);
-            DetailMineField::eprintln(pre_change);
+            eprintln!("{}", pre_change.colored());
+            eprintln!("{:#?}", pre_change);
             panic!();
         }
-        use crate::display::DetailMineField;
         for (idx, cell) in self.cells.iter().copied().enumerate() {
             use crate::grid::DirectionSet;
 
@@ -2959,9 +2990,6 @@ impl MineField {
     /// - No new [`DifficultyLevel`] inferences are run automatically.
     pub(crate) fn apply_updates(&mut self) {
         #[cfg(feature = "debug")]
-        use crate::display::{ColoredMineField, DetailMineField};
-
-        #[cfg(feature = "debug")]
         let debug = true;
 
         let slots_len = self.partitions.slots_len();
@@ -2979,8 +3007,8 @@ impl MineField {
                 self.metrics.activity(Activity::BasicSolve).count() + 1
             );
             eprintln!("Pre indexing:");
-            DetailMineField::eprintln(self);
-            ColoredMineField::eprintln(self);
+            eprintln!("{:#?}", self);
+            eprintln!("{}", self.colored());
         }
         let t = self.metrics.start_timer();
         if self.index_pending() {
@@ -2995,8 +3023,8 @@ impl MineField {
         #[cfg(feature = "debug")]
         if debug {
             eprintln!("Post indexing, Pre desolved:");
-            DetailMineField::eprintln(self);
-            ColoredMineField::eprintln(self);
+            eprintln!("{:#?}", self);
+            eprintln!("{}", self.colored());
         }
         let t = self.metrics.start_timer();
         self.process_desolved();
@@ -3006,16 +3034,61 @@ impl MineField {
         self.metrics
             .record_elapsed(Activity::BasicSolve, d_index + d_desolve);
         self.advance_exterior_cursor();
+        #[cfg(any(debug_assertions, test, feature = "metrics"))]
+        if self.metrics.outcome() != GameOutcome::Lost && self.is_won() {
+            self.metrics.set_outcome(GameOutcome::Won);
+        }
     }
 
     fn index_pending(&mut self) -> bool {
         let mut changed = false;
+        #[cfg(any(debug_assertions, test, feature = "metrics"))]
+        let first_move = self.opened_count == 0;
+        #[cfg(any(debug_assertions, test, feature = "metrics"))]
+        let mut deferred_opened = Vec::new();
         for i in 0..self.pending.len() {
             let IndexedCellValue { idx, value } = self.pending[i];
+            #[cfg(any(debug_assertions, test, feature = "metrics"))]
+            {
+                let cell = self.cells[idx];
+                if !first_move && cell.value.is_unknown() {
+                    if value == CellValue::MINE {
+                        self.metrics.inc(Counter::Guesses);
+                        self.metrics.set_outcome(GameOutcome::Lost);
+                    } else if value.is_opened() {
+                        if value.mine_count() == 0 {
+                            if !self.has_zero_neighbor(idx, cell.neighbors.opened()) {
+                                self.metrics.inc(Counter::Guesses);
+                            }
+                        } else {
+                            deferred_opened.push(idx);
+                        }
+                    }
+                }
+            }
             changed |= self.change_cell_value(idx, value, None, true);
+        }
+        #[cfg(any(debug_assertions, test, feature = "metrics"))]
+        for idx in deferred_opened {
+            let opened = self.cells[idx].neighbors.opened();
+            if !self.has_zero_neighbor(idx, opened) {
+                self.metrics.inc(Counter::Guesses);
+            }
         }
         self.pending.clear();
         changed
+    }
+
+    #[cfg(any(debug_assertions, test, feature = "metrics"))]
+    #[inline]
+    fn has_zero_neighbor(&self, idx: CellIdx, opened_neighbors: DirectionSet) -> bool {
+        for n_idx in idx.neighbor_iter(&self.neighbor_offsets, opened_neighbors) {
+            let val = self.cells[n_idx].value;
+            if val.is_opened() && val.mine_count() == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Iteratively resets inferences rooted at `desolve_queue` cells across connected components,
@@ -3460,6 +3533,85 @@ impl Display for MineField {
     }
 }
 
+impl Debug for MineField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn write_comma_separated<I, T, F>(
+            f: &mut fmt::Formatter<'_>,
+            iter: I,
+            mut format_item: F,
+        ) -> fmt::Result
+        where
+            I: IntoIterator<Item = T>,
+            F: FnMut(&mut fmt::Formatter<'_>, T) -> fmt::Result,
+        {
+            let mut first = true;
+            for item in iter {
+                if !first {
+                    write!(f, ",")?;
+                }
+                first = false;
+                format_item(f, item)?;
+            }
+            Ok(())
+        }
+
+        let spacer = if f.alternate() { "\n  " } else { " " };
+        write!(f, "MineField ({}x{}", self.width(), self.height())?;
+        if let Some(mine_count) = self.mine_count {
+            write!(f, ", {mine_count}*")?;
+        }
+        write!(f, ") {{")?;
+        write!(f, "{spacer}cells: [")?;
+        for (idx, &cell) in self.cells.iter().enumerate() {
+            let pt = coordinates(idx as u32, self.width_with_border);
+            if pt.x == 0 || pt.y == 0 || pt.y == self.height() + 1 {
+                continue;
+            }
+            let idx = CellIdx::from(idx as u32);
+            write!(f, "{spacer}  {idx:3}: {cell}")?;
+        }
+        write!(f, "{spacer}],")?;
+        write!(f, "{spacer}pending: [")?;
+        write_comma_separated(f, &self.pending, |f, c| {
+            write!(f, "({}: {})", c.idx, c.value)
+        })?;
+        write!(f, "],")?;
+        write!(f, "{spacer}desolve: [")?;
+        write_comma_separated(f, self.desolve_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}basic: [")?;
+        write_comma_separated(f, self.basic_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}subset: [")?;
+        write_comma_separated(f, self.subset_queue.iter(), |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}partition dirty: [")?;
+        write_comma_separated(f, self.partition_dirty_queue.iter(), |f, i| {
+            write!(f, "{i}")
+        })?;
+        write!(f, "],")?;
+        write!(f, "{spacer}cleared: [")?;
+        write_comma_separated(f, &self.cleared_cells, |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}flagged: [")?;
+        write_comma_separated(f, &self.flagged_cells, |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}invalid cells: [")?;
+        write_comma_separated(f, &self.invalid_cells, |f, i| write!(f, "{i}"))?;
+        write!(f, "],")?;
+        write!(f, "{spacer}next partition id: {},", self.next_partition_id)?;
+        write!(f, "{spacer}partitions: [")?;
+        for (pid, partition) in self.partitions.iter() {
+            write!(f, "{spacer}  {:3}: {partition},", pid.val())?;
+        }
+        write!(f, "{spacer}],")?;
+        if f.alternate() {
+            writeln!(f)?;
+        }
+        write!(f, "}}")
+    }
+}
+
 impl MineField {
     /// Rebuilds a fresh [`MineField`] from the non-inferred known cells of this field and solves it
     /// from scratch.
@@ -3757,7 +3909,7 @@ mod tests {
         assert_eq!(field.cell(Point { x: 7, y: 1 }).value, UserCellValue::Wall);
 
         // Update with '.' preserving (0,0) and (2,0), '*' at (1,0), '_' at (3,1), '1' at (0,1).
-        field.update(
+        field.update_with_spec(
             ".*..
              1.._",
         );
@@ -3780,7 +3932,7 @@ mod tests {
         );
 
         // Revert (1,0) and (2,0) back to Unknown with '_', preserving (0,0).
-        field.update(".__");
+        field.update_with_spec(".__");
         assert_eq!(
             field.cell(Point { x: 0, y: 0 }).value,
             UserCellValue::Opened(1)
@@ -3938,14 +4090,14 @@ mod tests {
     #[should_panic(expected = "out of bounds")]
     fn test_update_x_out_of_bounds_panics() {
         let mut field = MineField::new(2, 2).unwrap();
-        field.update("..1");
+        field.update_with_spec("..1");
     }
 
     #[test]
     #[should_panic(expected = "out of bounds")]
     fn test_update_y_out_of_bounds_panics() {
         let mut field = MineField::new(2, 2).unwrap();
-        field.update("..\n..\n1");
+        field.update_with_spec("..\n..\n1");
     }
 
     #[test]
@@ -3983,7 +4135,7 @@ mod tests {
 
         // Reveal the middle top cell (2, 0) as Opened(2): now both components are bridged
         // into a single 10-cell partition!
-        field.update("..2");
+        field.update_with_spec("..2");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
@@ -4030,7 +4182,7 @@ mod tests {
         // and the subsequent partition pass splits the board into two 3-cell
         // partitions: {(0,0), (0,1), (1,0)} and {(3,0), (4,0), (4,1)}, while (2,0)
         // and its inferred-safe neighbors get partition_id == 0.
-        field.update("..0");
+        field.update_with_spec("..0");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
 
@@ -4061,7 +4213,7 @@ mod tests {
         );
 
         // In one batch, set both (0, 0) and (2, 0) to Mine, and (1, 1) to Opened(2).
-        field.update(
+        field.update_with_spec(
             "*.*
              .2.",
         );
@@ -4131,7 +4283,7 @@ mod tests {
 
         // Inference-compatible update keeps (1,0)=Mine and satisfies (2,0)=1, inferring (3,0) Safe
         // on the next Basic pass.
-        field.update("..1");
+        field.update_with_spec("..1");
         assert_eq!(
             field.cell(Point::new(1, 0)).inferred,
             InferredValue::Mine(DifficultyLevel::Basic)
@@ -4161,14 +4313,14 @@ mod tests {
         );
 
         // Case A: Relax opened cell (1,0) from 2 -> 1 clears both Mine inferences.
-        field.update(".1");
+        field.update_with_spec(".1");
         field.solve();
         assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::None);
         assert_eq!(field.cell(Point::new(2, 0)).inferred, InferredValue::None);
         assert_eq!(field.unknown_count(), 2);
 
         // Opened(0) infers both neighbors Safe.
-        field.update(".0");
+        field.update_with_spec(".0");
         field.solve();
         assert_eq!(
             field.cell(Point::new(0, 0)).inferred,
@@ -4181,7 +4333,7 @@ mod tests {
 
         // Case B: Override inferred Safe at (0,0) to Mine and update (1,0) to 1 -> (2,0) stays
         // Safe.
-        field.update("*1");
+        field.update_with_spec("*1");
         field.solve();
         assert_eq!(field.cell(Point::new(0, 0)).value, UserCellValue::Mine);
         assert_eq!(field.cell(Point::new(0, 0)).inferred, InferredValue::None);
@@ -4191,7 +4343,7 @@ mod tests {
         );
 
         // Case C: Clear (0,0) and (1,0) back to Unknown -> all inferences cleared.
-        field.update("__");
+        field.update_with_spec("__");
         assert!(field.inferred_safe_cells().next().is_none());
         assert!(field.inferred_mine_cells().next().is_none());
     }
@@ -4210,7 +4362,7 @@ mod tests {
         );
 
         // Breaking update on LEFT opened cell changes (1,0) to Safe while keeping RIGHT (3,0) Mine.
-        field.update("0");
+        field.update_with_spec("0");
         field.solve();
         assert_eq!(
             field
@@ -4244,7 +4396,7 @@ mod tests {
         }
 
         // Case A: Resolve by editing (0,0) to Opened(1).
-        field.update("1");
+        field.update_with_spec("1");
         field.solve();
         assert!(field.invalid_cells().next().is_none());
         assert_eq!(
@@ -4253,7 +4405,7 @@ mod tests {
         );
 
         // Re-introduce inconsistency sequentially.
-        field.update("0");
+        field.update_with_spec("0");
         field.solve();
         let invalid: Vec<_> = field.invalid_cells().collect();
         if field.cell(Point::new(1, 0)).inferred.is_mine() {
@@ -4267,7 +4419,7 @@ mod tests {
         }
 
         // Case B: Resolve by editing (2,0) itself to Opened(0).
-        field.update("..0");
+        field.update_with_spec("..0");
         field.solve();
         assert!(field.invalid_cells().next().is_none());
         assert_eq!(
@@ -4287,12 +4439,12 @@ mod tests {
         assert_eq!(field.invalid_cells().count(), 1);
 
         // Introducing a contradiction on the left preserves the right-side invalid opened cell.
-        field.update("0");
+        field.update_with_spec("0");
         field.solve();
         assert_eq!(field.invalid_cells().count(), 2);
 
         // Resolving only the left side retains only the right-side contradiction.
-        field.update("1*");
+        field.update_with_spec("1*");
         field.solve();
         let invalid: Vec<_> = field.invalid_cells().collect();
         assert_eq!(invalid.len(), 1);
@@ -4351,7 +4503,7 @@ mod tests {
         assert_eq!(field.partitions.len(), 1);
 
         // Reverting cell 1 to Unknown leaves only {2, 3, 4} connected.
-        field.update("._");
+        field.update_with_spec("._");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
@@ -4367,7 +4519,7 @@ mod tests {
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
-        field.update("._");
+        field.update_with_spec("._");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert!(field.partitions.is_empty());
@@ -4478,7 +4630,7 @@ mod tests {
         let pid_before = field.next_partition_id;
 
         // Break both partitions in the same cycle by reverting both back to unknown
-        field.update("_..._\n.....");
+        field.update_with_spec("_..._\n.....");
         assert!(field.desolve_queue.is_empty());
         // next_partition_id should not experience runaway increments (and resets to ONE when empty)
         assert!(field.next_partition_id <= pid_before.inc());
@@ -4488,7 +4640,7 @@ mod tests {
     #[test]
     fn test_non_count_on_basic_queue() {
         let mut field = MineField::from_spec(".11.");
-        field.update(".__");
+        field.update_with_spec(".__");
         assert!(field.calculate_probabilities());
         for cell in field.cells() {
             assert_eq!(cell.value, UserCellValue::Unknown);
@@ -4496,7 +4648,7 @@ mod tests {
         }
 
         let mut field = MineField::from_spec(".111.\n.....");
-        field.update(".__");
+        field.update_with_spec(".__");
         assert!(field.calculate_probabilities());
         assert_eq!(
             field.cell(Point { x: 1, y: 0 }).value,
@@ -4515,7 +4667,7 @@ mod tests {
     #[test]
     fn test_adjacent_walls_solve_isolation_and_reversion() {
         let mut field = MineField::from_spec(".@");
-        field.update("0");
+        field.update_with_spec("0");
         assert!(field.calculate_probabilities());
         assert_eq!(
             field.cell(Point::new(1, 0)).value,
@@ -4526,7 +4678,7 @@ mod tests {
         // Reverting the wall restores adjacency so (0,0)=0 infers (1,0) as Safe.
         let mut field = MineField::from_spec("0@.");
         assert_eq!(field.cell(Point::new(1, 0)).value, UserCellValue::Wall);
-        field.update("._");
+        field.update_with_spec("._");
         field.solve();
         assert_eq!(
             field.cell(Point::new(1, 0)).inferred,
@@ -4545,7 +4697,7 @@ mod tests {
             InferredValue::Safe(DifficultyLevel::Basic)
         );
 
-        field.update("_");
+        field.update_with_spec("_");
         field.solve();
         assert_eq!(
             field.cell(p1).inferred,
@@ -4559,7 +4711,7 @@ mod tests {
         let p1 = Point::new(1, 0);
         assert_eq!(field.cell(p1).value, UserCellValue::Opened(1));
 
-        field.update("._");
+        field.update_with_spec("._");
         field.solve();
         assert_eq!(field.cell(p1).value, UserCellValue::Unknown);
         assert_eq!(
@@ -4614,11 +4766,11 @@ mod tests {
 
         // Confirming the inferred mine directly updates `inferred_mine_cells` to no longer include
         // it.
-        field.update(".*..");
+        field.update_with_spec(".*..");
         assert!(field.inferred_mine_cells().next().is_none());
 
         // Revealing (2, 0)=1 uses confirmed mine at (1, 0) and newly infers (3, 0) as CLEARED.
-        field.update("..1.");
+        field.update_with_spec("..1.");
         field.solve();
         let cleared_3: Vec<_> = field.inferred_safe_cells().collect();
         assert_eq!(cleared_3, vec![Point::new(3, 0)]);
@@ -4631,7 +4783,7 @@ mod tests {
             field2.inferred_mine_cells().collect::<Vec<_>>(),
             vec![(1, 0).into()]
         );
-        field2.update("......0");
+        field2.update_with_spec("......0");
         field2.solve();
         assert_eq!(
             field2.inferred_mine_cells().collect::<Vec<_>>(),
@@ -4692,13 +4844,13 @@ mod tests {
             "1...1
              .....",
         );
-        field.update("..2");
+        field.update_with_spec("..2");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
 
         // Replacing the bridge (2,0) with an interior wall splits into two 4-cell partitions
-        field.update("..@");
+        field.update_with_spec("..@");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 2);
@@ -4707,7 +4859,7 @@ mod tests {
         assert_ne!(field.partition_id(c00), field.partition_id(c40));
 
         // Restoring (2,0) as Opened(2) bridges the two partitions back into one
-        field.update("..2");
+        field.update_with_spec("..2");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert_eq!(field.partitions.len(), 1);
@@ -4829,14 +4981,33 @@ mod tests {
         let reparsed = MineField::from_spec(&displayed);
         assert_eq!(reparsed.mine_count(), Some(1));
 
-        field.update("mines: 1\n10.\n...");
+        field.update_with_spec("mines: 1\n10.\n...");
         assert_eq!(field.cell(Point::new(1, 0)).value, UserCellValue::Opened(0));
 
         assert!(std::panic::catch_unwind(|| MineField::from_spec("mines: nope\n..")).is_err());
         assert!(std::panic::catch_unwind(|| MineField::from_spec("mines: 5\n..")).is_err());
         assert!(std::panic::catch_unwind(|| MineField::from_spec("+.")).is_err());
         let mut mismatch = field.clone();
-        assert!(std::panic::catch_unwind(move || mismatch.update("mines: 2\n...")).is_err());
+        assert!(
+            std::panic::catch_unwind(move || mismatch.update_with_spec("mines: 2\n...")).is_err()
+        );
+    }
+
+    #[test]
+    fn test_detail_minefield_display() {
+        let mut field = MineField::from_spec(
+            "mines: 2
+             .1.1.
+             .....",
+        );
+        field.calculate_probabilities();
+        let details = format!("{:#?}", field);
+        assert!(details.contains("MineField (5x2, 2*)"));
+        assert!(details.contains("pending: ["));
+        assert!(details.contains("Partition {opened_members:"));
+
+        let compact = format!("{:?}", field);
+        assert!(compact.starts_with("MineField (5x2, 2*) {"));
     }
 
     #[test]
@@ -4851,7 +5022,7 @@ mod tests {
 
         // Reveal (2,0)=0 -> infers (1,1) Safe. Now (1,0)=1 has only 1 unknown neighbor (0,1),
         // which infers (0,1) Mine, dissolving the entire partition and resetting partition_ids.
-        field.update("..0");
+        field.update_with_spec("..0");
         field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert!(field.partitions.is_empty());
@@ -4959,13 +5130,13 @@ mod tests {
         );
 
         // Removing one mine clears the contradiction and (1,0) no longer blocks winning.
-        field.update("_");
+        field.update_with_spec("_");
         assert!(field.invalid_cells().next().is_none());
         assert_eq!(field.cell(Point::new(0, 0)).value, UserCellValue::Unknown);
     }
 
     fn create_with_mine_count(spec: &str, mine_count: u32) -> MineField {
-        MineField::create_helper(Some(mine_count), spec)
+        MineField::from_spec(&format!("mines:{mine_count}\n{spec}"))
     }
 
     #[test]
@@ -5050,9 +5221,9 @@ mod tests {
         );
 
         // A no-op update preserves calculated probabilities; a real change invalidates them.
-        field.update("1");
+        field.update_with_spec("1");
         assert!(field.cell_probability(Point::new(4, 0)).is_calculated());
-        field.update("........0");
+        field.update_with_spec("........0");
         assert_eq!(
             field.cell_probability(Point::new(4, 0)),
             CellProbability::NotCalculated
@@ -5751,13 +5922,13 @@ mod tests {
         // Without mine_count: won only when no Unknown or un-opened CLEARED cells remain.
         let mut unbounded = MineField::from_spec("1..\n");
         assert!(!unbounded.is_won());
-        unbounded.update("*10");
+        unbounded.update_with_spec("*10");
         assert!(unbounded.is_won());
         assert_all_invariants(&unbounded);
 
         // Interior walls reduce playable non-mine cells accurately.
         let mut walled = MineField::with_mine_count(3, 1, 1).unwrap();
-        walled.update("0@.");
+        walled.update_with_spec("0@.");
         assert_eq!(walled.opened_count(), 1);
         assert_eq!(walled.unknown_count(), 1);
         assert_eq!(walled.wall_count(), 1);
@@ -5781,7 +5952,7 @@ mod tests {
         // Frontier unknowns touching (0, 0): {(1, 0), (0, 1), (1, 1)} (partition has 1 mine).
         // Exterior unknowns: {(2, 0), (3, 0), (2, 1), (3, 1)} (4 cells sharing 2 mines => 0.5).
         let mut field = MineField::with_mine_count(4, 2, 3).unwrap();
-        field.update("1");
+        field.update_with_spec("1");
         assert_eq!(field.exterior_probability(), CellProbability::NotCalculated);
         let expected_exterior = vec![
             Point::new(2, 0),
@@ -5801,7 +5972,7 @@ mod tests {
         // Revealing an opened cell covering the remaining exterior cells leaves zero exterior
         // cells, so exterior_cells() is empty and exterior_probability() returns NotCalculated even
         // after solving.
-        field.update("...2");
+        field.update_with_spec("...2");
         assert_eq!(field.exterior_cells().next(), None);
         assert_eq!(field.exterior_probability(), CellProbability::NotCalculated);
         assert!(field.calculate_probabilities());
@@ -5810,7 +5981,7 @@ mod tests {
         assert_all_invariants(&field);
 
         // Reverting (3, 0) back to Unknown rolls back `exterior_cursor` so exterior cells reappear.
-        field.update("..._");
+        field.update_with_spec("..._");
         assert_eq!(
             field.exterior_cells().collect::<Vec<_>>(),
             vec![
@@ -5863,7 +6034,7 @@ mod tests {
             CellProbability::NotCalculated
         );
 
-        field.update("1..");
+        field.update_with_spec("1..");
         assert!(field.solve_until_safe());
         assert_eq!(
             field.cell(Point::new(2, 0)).inferred,
@@ -5948,7 +6119,7 @@ mod tests {
 
         // All-walls board has 0 playable cells and is immediately won with empty exterior.
         let mut all_walls = MineField::with_mine_count(2, 2, 0).unwrap();
-        all_walls.update("@@\n@@");
+        all_walls.update_with_spec("@@\n@@");
         assert_eq!(all_walls.wall_count(), 4);
         assert_eq!(all_walls.unknown_count(), 0);
         assert!(all_walls.is_won());
@@ -6011,7 +6182,7 @@ mod tests {
         assert!(field.inferred_mine_cells().next().is_none());
         assert_eq!(field.inference_stats().total(), 0);
 
-        field.update("...0");
+        field.update_with_spec("...0");
         assert!(field.inferred_safe_cells().next().is_none());
         field
             .set_cell(UserCell {
@@ -6171,7 +6342,7 @@ mod tests {
 
         // Opening the Basic safe cells leaves only `1.1 / ... / @1@`. Both `Basic` and `Pair`
         // return `false`; `solve_until_safe()` solves it as `Complex` under `Fast` granularity.
-        capped.update("00\n00");
+        capped.update_with_spec("00\n00");
         assert!(
             !capped
                 .solve_with_options(
@@ -6285,7 +6456,7 @@ mod tests {
                 .mine_count(DifficultyLevel::Basic),
             1
         );
-        overwrite.update(".0");
+        overwrite.update_with_spec(".0");
         assert_eq!(
             overwrite
                 .inference_stats()
@@ -6582,7 +6753,7 @@ mod tests {
                 )
                 .has_safe_cell()
         );
-        board.update("@@@@\n@1");
+        board.update_with_spec("@@@@\n@1");
         assert!(
             board
                 .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair))

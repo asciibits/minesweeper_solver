@@ -1,7 +1,8 @@
 //! Instrumentation and phase-timing counters collected during debug/test builds.
 //!
-//! In release builds without the `debug` feature, [`Metrics`], [`AggregatedMetrics`], and
-//! [`Timer`] compile down to zero-sized no-op structs so instrumentation has zero runtime cost.
+//! In release builds without the `metrics` feature, [`Metrics`], [`AggregatedMetrics`], and
+//! [`imp::Timer`] compile down to zero-sized no-op structs so instrumentation has zero runtime
+//! cost.
 
 use std::fmt::{self, Display};
 use std::time::Duration;
@@ -19,11 +20,10 @@ pub(crate) enum Counter {
     PartitionSolveSteps,
     ProbabilityCacheHits,
     NeighborVisits,
-    #[allow(dead_code)]
-    HintsNeeded,
+    Guesses,
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 impl Counter {
     pub(crate) const COUNT: usize = 9;
 
@@ -36,7 +36,7 @@ impl Counter {
         Self::PartitionSolveSteps,
         Self::ProbabilityCacheHits,
         Self::NeighborVisits,
-        Self::HintsNeeded,
+        Self::Guesses,
     ];
 
     const fn meta(self) -> CounterMeta {
@@ -73,15 +73,15 @@ impl Counter {
                 label: "Neighbor visits",
                 per_pass_in_single_game: true,
             },
-            Self::HintsNeeded => CounterMeta {
-                label: "Hints needed",
+            Self::Guesses => CounterMeta {
+                label: "Guesses",
                 per_pass_in_single_game: false,
             },
         }
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 #[derive(Clone, Copy)]
 struct CounterMeta {
     label: &'static str,
@@ -96,7 +96,7 @@ pub(crate) enum Extremum {
     MaxPartitionSize,
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 enum ExtremumKind {
@@ -104,7 +104,7 @@ enum ExtremumKind {
     Max,
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 impl Extremum {
     pub(crate) const COUNT: usize = 2;
 
@@ -124,7 +124,7 @@ impl Extremum {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 #[derive(Clone, Copy)]
 struct ExtremumMeta {
     label: &'static str,
@@ -146,7 +146,7 @@ pub(crate) enum Activity {
     ProbabilityCalculation,
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 impl Activity {
     pub(crate) const COUNT: usize = 8;
 
@@ -210,7 +210,7 @@ impl Activity {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 #[derive(Clone, Copy)]
 struct ActivityMeta {
     label: &'static str,
@@ -237,18 +237,18 @@ impl Display for GameOutcome {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
+#[cfg(any(debug_assertions, test, feature = "metrics"))]
 #[allow(dead_code)]
 mod imp {
     use super::*;
     use std::time::Instant;
 
-    /// Non-borrowing timing token returned by [`Metrics::start_timer`].
+    /// Non-borrowing timing token returned by `Metrics::start_timer`.
     ///
     /// Using an owned token instead of an RAII guard avoids holding `&mut Metrics` across calls to
     /// other `MineField` methods and cleanly supports nested timing scopes.
     #[derive(Debug, Clone, Copy)]
-    pub(crate) struct Timer(Instant);
+    pub struct Timer(Instant);
 
     impl Timer {
         #[cfg(test)]
@@ -497,8 +497,9 @@ mod imp {
         }
     }
 
+    /// Per-game solver performance and step-count metrics.
     #[derive(Debug, Default, Clone, Copy)]
-    pub(crate) struct Metrics {
+    pub struct Metrics {
         counters: [u64; Counter::COUNT],
         extrema: [Option<u64>; Extremum::COUNT],
         activities: [RunningStats; Activity::COUNT],
@@ -743,10 +744,11 @@ mod imp {
     /// Aggregates per-game [`Metrics`] across multiple games to compute cross-game averages and
     /// standard deviations.
     #[derive(Debug, Default, Copy, Clone)]
-    pub(crate) struct AggregatedMetrics {
+    pub struct AggregatedMetrics {
         games: u64,
         wins: u64,
         losses: u64,
+        incomplete: u64,
         no_guess_games: u64,
         counters: [RunningStats; Counter::COUNT],
         extrema: [RunningStats; Extremum::COUNT],
@@ -757,14 +759,16 @@ mod imp {
     }
 
     impl AggregatedMetrics {
-        pub(crate) fn apply_metrics(&mut self, metrics: &Metrics) {
+        /// Merges the counters, durations, outcome, and partition profile from `metrics` into
+        /// this aggregate.
+        pub fn apply_metrics(&mut self, metrics: &Metrics) {
             self.games += 1;
             match metrics.outcome {
                 GameOutcome::Won => self.wins += 1,
                 GameOutcome::Lost => self.losses += 1,
-                GameOutcome::Incomplete => {}
+                GameOutcome::Incomplete => self.incomplete += 1,
             }
-            if metrics.counter(Counter::HintsNeeded) == 0 {
+            if metrics.counter(Counter::Guesses) == 0 {
                 self.no_guess_games += 1;
             }
 
@@ -791,20 +795,29 @@ mod imp {
                 .apply(metrics.total_solve_duration().as_nanos() as f64);
         }
 
-        pub(crate) fn is_empty(&self) -> bool {
+        /// Returns `true` if no games have been recorded yet.
+        pub fn is_empty(&self) -> bool {
             self.games == 0
         }
 
-        pub(crate) fn games(&self) -> u64 {
+        /// Returns the total number of games recorded in this aggregate.
+        pub fn games(&self) -> u64 {
             self.games
         }
 
-        pub(crate) fn wins(&self) -> u64 {
+        /// Returns the number of won games recorded in this aggregate.
+        pub fn wins(&self) -> u64 {
             self.wins
         }
 
-        pub(crate) fn losses(&self) -> u64 {
+        /// Returns the number of lost games recorded in this aggregate.
+        pub fn losses(&self) -> u64 {
             self.losses
+        }
+
+        /// Returns the number of games left unfinished.
+        pub fn incomplete(&self) -> u64 {
+            self.incomplete
         }
     }
 
@@ -822,7 +835,7 @@ mod imp {
             }
 
             let g = self.games as f64;
-            if self.wins + self.losses > 0 {
+            if self.wins + self.losses + self.incomplete > 0 {
                 write!(
                     f,
                     "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}  ({:>5.1}%)",
@@ -836,6 +849,13 @@ mod imp {
                     "Losses",
                     self.losses,
                     self.losses as f64 * 100.0 / g,
+                )?;
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}  ({:>5.1}%)",
+                    "Incomplete",
+                    self.incomplete,
+                    self.incomplete as f64 * 100.0 / g,
                 )?;
             }
             let ng_pct = format!("{:.1}%", self.no_guess_games as f64 * 100.0 / g);
@@ -876,16 +896,18 @@ mod imp {
     }
 }
 
-#[cfg(not(any(debug_assertions, test, feature = "debug")))]
+#[cfg(not(any(debug_assertions, test, feature = "metrics")))]
 #[allow(dead_code)]
 mod imp {
     use super::*;
 
+    /// No-op timer stub when metrics collection is disabled in release builds.
     #[derive(Debug, Default, Clone, Copy)]
-    pub(crate) struct Timer;
+    pub struct Timer;
 
+    /// No-op per-game metrics stub when metrics collection is disabled in release builds.
     #[derive(Debug, Default, Clone, Copy)]
-    pub(crate) struct Metrics;
+    pub struct Metrics;
 
     impl Metrics {
         #[inline(always)]
@@ -946,30 +968,36 @@ mod imp {
         }
     }
 
+    /// No-op aggregated metrics stub when metrics collection is disabled in release builds.
     #[derive(Debug, Default, Clone, Copy)]
-    pub(crate) struct AggregatedMetrics;
+    pub struct AggregatedMetrics;
 
     impl AggregatedMetrics {
+        /// No-op when metrics collection is disabled.
         #[inline(always)]
-        pub(crate) fn apply_metrics(&mut self, _metrics: &Metrics) {}
+        pub fn apply_metrics(&mut self, _metrics: &Metrics) {}
 
+        /// Always returns `true` when metrics collection is disabled.
         #[inline(always)]
-        pub(crate) fn is_empty(&self) -> bool {
+        pub fn is_empty(&self) -> bool {
             true
         }
 
+        /// Returns `0` when metrics collection is disabled.
         #[inline(always)]
-        pub(crate) fn games(&self) -> u64 {
+        pub fn games(&self) -> u64 {
             0
         }
 
+        /// Returns `0` when metrics collection is disabled.
         #[inline(always)]
-        pub(crate) fn wins(&self) -> u64 {
+        pub fn wins(&self) -> u64 {
             0
         }
 
+        /// Returns `0` when metrics collection is disabled.
         #[inline(always)]
-        pub(crate) fn losses(&self) -> u64 {
+        pub fn losses(&self) -> u64 {
             0
         }
     }
@@ -981,14 +1009,15 @@ mod imp {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "debug"))]
 #[allow(unused_imports)]
-pub(crate) use imp::RunningStats;
-#[allow(unused_imports)]
-pub(crate) use imp::{AggregatedMetrics, Metrics, Timer};
+pub use imp::AggregatedMetrics;
+
+pub use imp::Metrics;
 
 #[cfg(test)]
 mod tests {
+    use crate::metrics::imp::{AggregatedMetrics, Metrics};
+
     use super::*;
 
     #[test]
@@ -997,7 +1026,7 @@ mod tests {
         assert_eq!(m.counter(Counter::PartitionSteps), 0);
         assert_eq!(m.counter(Counter::PartitionsCreated), 0);
         assert_eq!(m.counter(Counter::NeighborVisits), 0);
-        assert_eq!(m.counter(Counter::HintsNeeded), 0);
+        assert_eq!(m.counter(Counter::Guesses), 0);
         assert_eq!(m.extremum(Extremum::MaxPartitions), None);
         assert_eq!(m.extremum(Extremum::MaxPartitionSize), None);
         assert_eq!(m.outcome(), GameOutcome::Incomplete);
@@ -1011,8 +1040,8 @@ mod tests {
         m.add(Counter::NeighborVisits, 3);
         assert_eq!(m.counter(Counter::NeighborVisits), 3);
 
-        m.inc(Counter::HintsNeeded);
-        assert_eq!(m.counter(Counter::HintsNeeded), 1);
+        m.inc(Counter::Guesses);
+        assert_eq!(m.counter(Counter::Guesses), 1);
 
         m.observe(Extremum::MaxPartitions, 3);
         m.observe(Extremum::MaxPartitions, 2);
@@ -1144,7 +1173,7 @@ mod tests {
         m2.observe(Extremum::MaxPartitions, 5);
         m2.observe(Extremum::MaxPartitionSize, 3);
         m2.add(Counter::NeighborVisits, 1);
-        m2.inc(Counter::HintsNeeded);
+        m2.inc(Counter::Guesses);
         m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
         m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
         m2.set_outcome(GameOutcome::Lost);
@@ -1158,8 +1187,11 @@ mod tests {
         let mut incomplete = Metrics::default();
         incomplete.observe(Extremum::MaxPartitions, 3);
         agg_empty.apply_metrics(&incomplete);
+        assert_eq!(agg_empty.wins(), 0);
+        assert_eq!(agg_empty.losses(), 0);
+        assert_eq!(agg_empty.incomplete(), 1);
         let no_outcome_disp = format!("{agg_empty}");
-        assert!(!no_outcome_disp.contains("Wins"));
+        assert!(no_outcome_disp.contains("Incomplete                   :          1  (100.0%)"));
         assert!(no_outcome_disp.contains("Max partition size           :        N/A"));
 
         let empty_profile = imp::PartitionSizeProfile::default();
@@ -1194,7 +1226,7 @@ mod tests {
         assert!(disp.contains("Max partition size           :     3.500 +/- "));
         assert!(disp.contains("Partitions created           :     0.500 +/- "));
         assert!(disp.contains("Neighbor visits              :     1.500 +/- "));
-        assert!(disp.contains("Hints needed                 :     0.500 +/- "));
+        assert!(disp.contains("Guesses                      :     0.500 +/- "));
         assert!(disp.contains("Total time on solve          :  175.00µs +/- "));
         assert!(disp.contains("  ├─ Basic solve             :  150.00µs +/- "));
         assert!(disp.contains("(1.50x) (min/max:  100.00µs /  200.00µs)"));
