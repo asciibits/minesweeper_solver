@@ -21,7 +21,7 @@ fn hunt_no_guess_boards(seed: u64, target_boards: usize) -> (usize, u64) {
     for _ in 0..target_boards {
         state = state.wrapping_add(1);
         let board = hunter
-            .hunt_with_seed(EXPERT_START, state)
+            .hunt(EXPERT_START, state)
             .expect("valid expert hunt start");
         total_attempts += board.attempts();
         black_box(board);

@@ -42,7 +42,8 @@ pub(crate) mod api {
 
     impl Cell {
         /// Creates a new [`Cell`] at `point` initialized to [`CellValue::Unknown`].
-        pub fn new(point: Point) -> Cell {
+        #[inline]
+        pub const fn new(point: Point) -> Cell {
             Cell {
                 point,
                 value: CellValue::Unknown,
@@ -111,6 +112,13 @@ pub(crate) mod api {
 
     impl DifficultyLevel {
         pub(crate) const COUNT: usize = 5;
+        pub(crate) const ALL: [Self; Self::COUNT] = [
+            Self::Basic,
+            Self::Pair,
+            Self::TripleLinear,
+            Self::TripleCoupled,
+            Self::Complex,
+        ];
 
         #[inline]
         pub(crate) const fn index(self) -> usize {
@@ -138,7 +146,7 @@ pub(crate) mod api {
     ///
     /// Counts are recorded when unknown cells are newly inferred, preserved when confirmed by user
     /// reveals, and decremented if stale inferences are invalidated by inconsistent edits.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct InferenceStats {
         pub(super) safe_by_level: [u32; DifficultyLevel::COUNT],
         pub(super) mine_by_level: [u32; DifficultyLevel::COUNT],
@@ -165,26 +173,38 @@ pub(crate) mod api {
 
         /// Total safe cell inferences across all difficulty levels.
         #[inline]
-        pub fn total_safe(&self) -> u32 {
-            self.safe_by_level.iter().sum()
+        pub const fn total_safe(&self) -> u32 {
+            let mut sum = 0;
+            let mut i = 0;
+            while i < self.safe_by_level.len() {
+                sum += self.safe_by_level[i];
+                i += 1;
+            }
+            sum
         }
 
         /// Total mine inferences across all difficulty levels.
         #[inline]
-        pub fn total_mines(&self) -> u32 {
-            self.mine_by_level.iter().sum()
+        pub const fn total_mines(&self) -> u32 {
+            let mut sum = 0;
+            let mut i = 0;
+            while i < self.mine_by_level.len() {
+                sum += self.mine_by_level[i];
+                i += 1;
+            }
+            sum
         }
 
         /// Total inferences across all difficulty levels.
         #[inline]
-        pub fn total(&self) -> u32 {
+        pub const fn total(&self) -> u32 {
             self.total_safe() + self.total_mines()
         }
     }
 
     /// What the solver has deduced about a [`CellValue::Unknown`] cell, along with the
     /// [`DifficultyLevel`] that produced it.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum InferredValue {
         /// Nothing has been deduced.
         #[default]
@@ -229,7 +249,7 @@ pub(crate) mod api {
     ///
     /// `inferred` is only ever non-[`InferredValue::None`] when `value` is
     /// [`CellValue::Unknown`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct BoardCell {
         /// Grid coordinates of the cell.
         pub point: Point,
@@ -354,6 +374,7 @@ impl CellIdx {
     ///
     /// Lane `k` (`0..=7`, corresponding to NW..SE) toggles bit `7 - k` in the neighbor because
     /// from that neighbor's point of view, `idx` lies in the opposite compass direction.
+    #[inline]
     pub(super) fn update_neighbors(
         &self,
         cells: &mut [Cell],
@@ -420,8 +441,8 @@ impl From<CellIdx> for usize {
 }
 
 impl BitBoardIdx {
-    // Given the CellIdx for the center of the grid (3, 3) and the width of the board, return the
-    // CellIdx for this GridIdx
+    /// Given the [`CellIdx`] for the center of the 8×8 [`BitBoard`](super::grid::BitBoard) `(3, 3)`
+    /// and the bordered width of the board, returns the [`CellIdx`] for `self`.
     #[inline]
     pub fn cell_idx_from_center(&self, center: CellIdx, width: u32) -> CellIdx {
         let Point { x, y } = Point::from(*self);
@@ -448,7 +469,7 @@ impl Display for CellIdx {
 /// | `10` | `1010` | Interior Wall | `false` | `false` | `false` | `false` | [`CellType::Wall`] |
 /// | `12` | `1100` | Unknown | `false` | `false` | `false` | `false` | [`CellType::Unknown`] |
 /// | `14` | `1110` | User Mine | `false` | `false` | `true` | `false` | [`CellType::Mine`] |
-/// | `15` | `1111` | Inferred Mine (Flag) | `false` | `false` | `true` | `true` | [`CellType::Flag`] |
+/// | `15` | `1111` | Inferred Mine (Flag) | `false` | `false` | `true` | `true` | [`CellType::InfMine`] |
 ///
 /// # Invariants & Predicates
 ///
@@ -535,15 +556,25 @@ impl CellValue {
     /// Returns the high-level [`CellType`] classification for this cell value.
     #[inline]
     pub(super) fn cell_type(&self) -> CellType {
-        match self.0.saturating_sub(8) {
-            0b000 => CellType::Opened,
-            0b001 => CellType::Cleared,
-            0b010 => CellType::Wall,
-            0b100 => CellType::Unknown,
-            0b110 => CellType::Mine,
-            0b111 => CellType::InfMine,
-            _ => unreachable!(),
-        }
+        static CELL_TYPES: [CellType; 16] = [
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Opened,
+            CellType::Cleared,
+            CellType::Wall,
+            CellType::Wall,
+            CellType::Unknown,
+            CellType::Wall,
+            CellType::Mine,
+            CellType::InfMine,
+        ];
+        CELL_TYPES[(self.0 & 0xf) as usize]
     }
 
     pub(super) fn remaining_mines(&self, neighbors: NeighborSets) -> i8 {
@@ -643,7 +674,7 @@ impl Display for CellValue {
     }
 }
 
-/// Packed 8-byte AoS per-cell state combining value, monotonic solved [`DifficultyLevel`], 16-bit
+/// Packed 8-byte AoS per-cell state combining value, inferred [`DifficultyLevel`], 16-bit
 /// queue/state flags, and neighbor masks.
 ///
 /// Packs per-cell solver state into a single `#[repr(C, align(8))]` allocation with zero padding
@@ -652,13 +683,9 @@ impl Display for CellValue {
 #[repr(C, align(8))]
 pub(super) struct Cell {
     pub(super) value: CellValue,
-    /// Disjoint [`DifficultyLevel`] metadata keyed by `value`:
-    /// - When `value.is_opened()`: highest monotonic [`DifficultyLevel`] evaluated on this opened
-    ///   cell since it was opened or its neighborhood changed (`None` = unprocessed).
-    /// - When `value.is_inferred()` (`CLEARED` / `INF_MINE`): the [`DifficultyLevel`] that deduced
-    ///   this inference.
-    /// - Otherwise (`UNKNOWN`, `WALL`, `MINE`): always `None`.
-    pub(super) solve_level: Option<DifficultyLevel>,
+    /// When `value.is_inferred()` (`CLEARED` / `INF_MINE`), stores the [`DifficultyLevel`] that
+    /// deduced this inference; `None` for all non-inferred states.
+    pub(super) inferred_level: Option<DifficultyLevel>,
     pub(super) flags: CellFlags,
     pub(super) neighbors: NeighborSets,
 }
@@ -666,37 +693,16 @@ pub(super) struct Cell {
 impl Cell {
     pub(super) const UNKNOWN: Self = Self {
         value: CellValue::UNKNOWN,
-        solve_level: None,
+        inferred_level: None,
         flags: CellFlags::new(),
         neighbors: NeighborSets::all_unknown(),
     };
     pub(super) const WALL: Self = Self {
         value: CellValue::WALL,
-        solve_level: None,
+        inferred_level: None,
         flags: CellFlags::new(),
         neighbors: NeighborSets::all_unknown(),
     };
-
-    /// Returns `true` if this opened cell has already been processed at or beyond `level`.
-    #[inline]
-    #[allow(dead_code)]
-    pub(super) fn is_solved_at(&self, level: DifficultyLevel) -> bool {
-        debug_assert!(self.value.is_opened());
-        self.solve_level.is_some_and(|cur| cur >= level)
-    }
-
-    /// Monotonically advances `solve_level` on this opened cell to at least `level`.
-    #[inline]
-    pub(super) fn advance_solve_level(&mut self, level: DifficultyLevel) {
-        debug_assert!(self.value.is_opened());
-        self.solve_level = self.solve_level.max(Some(level));
-    }
-
-    /// Clears `solve_level` back to unprocessed (`None`).
-    #[inline]
-    pub(super) fn reset_solve_level(&mut self) {
-        self.solve_level = None;
-    }
 
     #[inline]
     pub(super) fn remaining_mines(&self) -> i8 {
@@ -709,8 +715,8 @@ impl Display for Cell {
         let spacer = if f.alternate() { "\n    " } else { " " };
         write!(f, "Cell[{}] {{", self.value)?;
         write!(f, "{spacer}neighbors: {},", self.neighbors)?;
-        if let Some(level) = self.solve_level {
-            write!(f, "{spacer}solve_level: {level:?},")?;
+        if let Some(level) = self.inferred_level {
+            write!(f, "{spacer}inferred_level: {level:?},")?;
         }
         write!(f, "{spacer}flags: {}", self.flags)?;
         if f.alternate() {
@@ -741,60 +747,38 @@ pub(super) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
         assert!(size_of::<Cell>() == 8 && align_of::<Cell>() == 8);
     }
     let len = (width as usize + 1) * (height as usize + 2) + 1;
-    let mut cells = vec![Cell::UNKNOWN; len];
-    reset_grid_with_border_inner(&mut cells, width, height, false);
+    let mut cells = vec![Cell::WALL; len];
+    reset_grid_with_border(&mut cells, width, height);
     cells.into_boxed_slice()
 }
 
 /// Resets an already-allocated bordered grid for a `width` × `height` board back to its initial
-/// all-`UNKNOWN` (plus border `WALL`) state.
+/// all-`UNKNOWN` (plus border `WALL`) state in a single sequential row-by-row pass.
 pub(super) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32) {
-    reset_grid_with_border_inner(cells, width, height, true);
-}
-
-fn reset_grid_with_border_inner(cells: &mut [Cell], width: u32, height: u32, fill_unknown: bool) {
-    let width = width as usize;
-    let height = height as usize;
-    let len = (width + 1) * (height + 2) + 1;
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w + 1;
+    let len = stride * (h + 2) + 1;
     debug_assert_eq!(cells.len(), len);
-    if fill_unknown {
-        cells.fill(Cell::UNKNOWN);
-    }
 
-    // Set the border
-    cells[0..width + 2].fill(Cell::WALL);
-    cells[len - width - 2..len].fill(Cell::WALL);
-    for cell in cells.iter_mut().skip(width + 1).step_by(width + 1) {
-        *cell = Cell::WALL;
-    }
+    cells[..stride].fill(Cell::WALL);
+    for y in 0..h {
+        let row_start = (y + 1) * stride;
+        cells[row_start] = Cell::WALL;
 
-    // Set the edge neighbors
-    for cell in cells.iter_mut().skip(width + 2).take(width) {
-        // top border row
-        cell.neighbors.unknown -= DirectionSet::N_DIRECTIONS;
+        let mut row_cell = Cell::UNKNOWN;
+        if y == 0 {
+            row_cell.neighbors.unknown -= DirectionSet::N_DIRECTIONS;
+        }
+        if y + 1 == h {
+            row_cell.neighbors.unknown -= DirectionSet::S_DIRECTIONS;
+        }
+        let interior = &mut cells[row_start + 1..row_start + 1 + w];
+        interior.fill(row_cell);
+        interior[0].neighbors.unknown -= DirectionSet::W_DIRECTIONS;
+        interior[w - 1].neighbors.unknown -= DirectionSet::E_DIRECTIONS;
     }
-    for cell in cells.iter_mut().skip(len - 2 * width - 2).take(width) {
-        // bottom row
-        cell.neighbors.unknown -= DirectionSet::S_DIRECTIONS;
-    }
-    for cell in cells
-        .iter_mut()
-        .skip(width + 2)
-        .step_by(width + 1)
-        .take(height)
-    {
-        // left col
-        cell.neighbors.unknown -= DirectionSet::W_DIRECTIONS;
-    }
-    for cell in cells
-        .iter_mut()
-        .skip(2 * width + 1)
-        .step_by(width + 1)
-        .take(height)
-    {
-        // right col
-        cell.neighbors.unknown -= DirectionSet::E_DIRECTIONS;
-    }
+    cells[(h + 1) * stride..len].fill(Cell::WALL);
 }
 
 /// High-level classification of a cell's value used to simplify traversal and neighbor updates.
@@ -913,22 +897,6 @@ impl Display for NeighborSets {
             write!(f, " ")?;
         }
         write!(f, "}}")
-    }
-}
-
-impl Index<CellIdx> for [NeighborSets] {
-    type Output = NeighborSets;
-
-    #[inline]
-    fn index(&self, index: CellIdx) -> &Self::Output {
-        &self[index.0 as usize]
-    }
-}
-
-impl IndexMut<CellIdx> for [NeighborSets] {
-    #[inline]
-    fn index_mut(&mut self, index: CellIdx) -> &mut Self::Output {
-        &mut self[index.0 as usize]
     }
 }
 
@@ -1084,11 +1052,10 @@ pub(super) struct FlagMask(u16);
 
 impl FlagMask {
     /// Queued in `partition_dirty_queue` (`Opened` cells only) for
-    /// [`DifficultyLevel::Complex`](super::DifficultyLevel::Complex) partition creation,
-    /// splitting, or dissolution.
+    /// [`DifficultyLevel::Complex`] partition creation, splitting, or dissolution.
     pub(super) const PARTITION_DIRTY: FlagMask = FlagMask(0b1);
     /// Queued in `basic_queue` (`Opened` cells only) for single-cell
-    /// [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic) inspection.
+    /// [`DifficultyLevel::Basic`] inspection.
     pub(super) const BASIC_QUEUE: FlagMask = FlagMask(0b10);
     /// Transiently queued in `desolve_queue` (`Opened` or formerly-`Opened` cells reverting in the
     /// current batch); guaranteed `0` outside `apply_updates` / `prepare_partition_solve`.
@@ -1105,7 +1072,7 @@ impl FlagMask {
     /// avoid loading `partition_ids`.
     pub(super) const IN_PARTITION: FlagMask = FlagMask(0b10000000);
     /// Queued in `subset_queue` (`Opened` cells only) for pairwise
-    /// [`DifficultyLevel::Pair`](super::DifficultyLevel::Pair) inspection.
+    /// [`DifficultyLevel::Pair`] inspection.
     pub(super) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
     /// Transiently marked during [`MineField::process_desolved`](super::MineField::process_desolved)
     /// BFS traversal; guaranteed `0` outside it.
@@ -1302,6 +1269,26 @@ mod tests {
             InferredValue::Safe(DifficultyLevel::Complex)
         );
         assert_eq!(CellValue::from(inferred_safe), CellValue::CLEARED);
+        assert!(InferredValue::None.is_none());
+        assert_eq!(InferredValue::None.level(), None);
+        assert!(inferred_safe.inferred.is_safe());
+        assert!(!inferred_safe.inferred.is_none());
+        assert_eq!(
+            inferred_safe.inferred.level(),
+            Some(DifficultyLevel::Complex)
+        );
+        assert!(inferred_mine.inferred.is_mine());
+        assert_eq!(inferred_mine.inferred.level(), Some(DifficultyLevel::Pair));
+        assert!(InferredValue::None.is_none());
+        assert_eq!(InferredValue::None.level(), None);
+        assert!(inferred_safe.inferred.is_safe());
+        assert!(!inferred_safe.inferred.is_none());
+        assert_eq!(
+            inferred_safe.inferred.level(),
+            Some(DifficultyLevel::Complex)
+        );
+        assert!(inferred_mine.inferred.is_mine());
+        assert_eq!(inferred_mine.inferred.level(), Some(DifficultyLevel::Pair));
         assert_eq!(std::mem::size_of::<Option<DifficultyLevel>>(), 1);
         assert_eq!(DifficultyLevel::Complex.index(), DifficultyLevel::COUNT - 1);
     }
@@ -1414,42 +1401,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cell_solve_level_and_size() {
+    fn test_cell_layout_size() {
         assert_eq!(std::mem::size_of::<Cell>(), 8);
         assert_eq!(std::mem::align_of::<Cell>(), 8);
-
-        for count in 0..=8 {
-            let mut cell = Cell::UNKNOWN;
-            cell.value = CellValue::for_mine_count(count);
-            assert_eq!(cell.solve_level, None);
-            assert!(!cell.is_solved_at(DifficultyLevel::Basic));
-
-            cell.advance_solve_level(DifficultyLevel::Basic);
-            assert_eq!(cell.solve_level, Some(DifficultyLevel::Basic));
-            assert!(cell.is_solved_at(DifficultyLevel::Basic));
-            assert!(!cell.is_solved_at(DifficultyLevel::Pair));
-
-            cell.advance_solve_level(DifficultyLevel::Complex);
-            assert_eq!(cell.solve_level, Some(DifficultyLevel::Complex));
-            assert!(cell.is_solved_at(DifficultyLevel::Pair));
-            assert!(cell.is_solved_at(DifficultyLevel::TripleLinear));
-            assert!(cell.is_solved_at(DifficultyLevel::TripleCoupled));
-            assert!(cell.is_solved_at(DifficultyLevel::Complex));
-
-            // Monotonic: advancing to a lower level must keep `Complex`.
-            cell.advance_solve_level(DifficultyLevel::Basic);
-            assert_eq!(cell.solve_level, Some(DifficultyLevel::Complex));
-
-            cell.reset_solve_level();
-            assert_eq!(cell.solve_level, None);
-            assert_eq!(cell.value, CellValue::for_mine_count(count));
-        }
-
-        let mut flags = CellFlags::new();
-        assert!(flags.mark(FlagMask::IN_PARTITION));
-        assert!(flags.is_marked(FlagMask::IN_PARTITION));
-        assert!(flags.mark_mask(1u16 << 15));
-        assert!(flags.is_marked_mask(1u16 << 15));
+        let mut cell = Cell::UNKNOWN;
+        cell.value = CellValue::CLEARED;
+        cell.inferred_level = Some(DifficultyLevel::Pair);
+        assert!(format!("{cell}").contains("inferred_level: Pair"));
     }
 
     #[test]
@@ -1597,34 +1555,8 @@ mod tests {
     }
 
     #[test]
-    fn test_indexed_neighbor_normalized() {
-        // assume a 4X4 grid
-        assert_eq!(
-            IndexedNeighbors {
-                idx: CellIdx(9),
-                neighbors: N | NE
-            }
-            .normalized(4),
-            IndexedNeighbors {
-                idx: CellIdx(1),
-                neighbors: S | SE
-            }
-        );
-        assert_eq!(
-            IndexedNeighbors {
-                idx: CellIdx(10),
-                neighbors: N | NW
-            }
-            .normalized(4),
-            IndexedNeighbors {
-                idx: CellIdx(1),
-                neighbors: S | SE
-            }
-        );
-    }
-
-    #[test]
-    fn test_indexed_neighbor_normalized_id() {
+    fn test_indexed_neighbor_normalized_and_id() {
+        // assume a 4x4 grid
         let a = IndexedNeighbors {
             idx: CellIdx(9),
             neighbors: N | NE,
@@ -1640,6 +1572,12 @@ mod tests {
             neighbors: N | crate::solver::grid::W,
         }
         .normalized(4);
+        let expected = IndexedNeighbors {
+            idx: CellIdx(1),
+            neighbors: S | SE,
+        };
+        assert_eq!(a, expected);
+        assert_eq!(b, expected);
         assert_eq!(a.id(), b.id());
         assert_ne!(a.id(), c.id());
     }

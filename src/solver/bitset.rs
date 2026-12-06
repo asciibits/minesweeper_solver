@@ -2,8 +2,8 @@ use std::{
     fmt::{self, Display, Formatter},
     marker::PhantomData,
     ops::{
-        Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Index,
-        IndexMut, Not, Range, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
+        BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Index, IndexMut, Not,
+        Range, Shl, ShlAssign, Shr, ShrAssign, Sub,
     },
     slice,
 };
@@ -83,14 +83,13 @@ pub(super) trait BitWord:
     + ShlAssign<u8>
     + Shr<u8, Output = Self>
     + ShrAssign<u8>
-    + Add<Output = Self>
-    + AddAssign
     + Sub<Output = Self>
-    + SubAssign
 {
+    type WordArray<V: Copy>: AsRef<[V]> + AsMut<[V]> + Clone;
     const BITS: u8;
     const ZERO: Self;
     const ONE: Self;
+    fn word_array<V: Copy>(init: V) -> Self::WordArray<V>;
     fn count_ones(self) -> u8;
     fn trailing_zeros(self) -> u8;
 }
@@ -99,9 +98,15 @@ macro_rules! impl_bit_word {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl BitWord for $ty {
+                type WordArray<V: Copy> = [V; <$ty>::BITS as usize];
                 const BITS: u8 = <$ty>::BITS as u8;
                 const ZERO: Self = 0;
                 const ONE: Self = 1;
+
+                #[inline]
+                fn word_array<V: Copy>(init: V) -> Self::WordArray<V> {
+                    [init; <$ty>::BITS as usize]
+                }
 
                 #[inline]
                 fn count_ones(self) -> u8 {
@@ -168,7 +173,6 @@ impl<T: BitWord, I: BitIndex> BitSet<T, I> {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn bit(&self, bit: I) -> bool {
         (self.0 & (T::ONE << bit.as_u8())) != T::ZERO
@@ -262,8 +266,6 @@ macro_rules! define_shift_op_fn {
 define_bit_op_fn!(BitXor, bitxor, BitXorAssign, bitxor_assign);
 define_bit_op_fn!(BitOr, bitor, BitOrAssign, bitor_assign);
 define_bit_op_fn!(BitAnd, bitand, BitAndAssign, bitand_assign);
-define_bit_op_fn!(Add, add, AddAssign, add_assign);
-define_bit_op_fn!(Sub, sub, SubAssign, sub_assign);
 define_shift_op_fn!(Shr, shr, ShrAssign, shr_assign);
 define_shift_op_fn!(Shl, shl, ShlAssign, shl_assign);
 
@@ -707,14 +709,6 @@ mod test {
         assert_eq!(a | b, BitSet::from_raw(0b1011_1101));
         assert_eq!(a ^ b, BitSet::from_raw(0b1001_1001));
         assert_eq!(!a, BitSet::from_raw(0b0101_1010));
-        assert_eq!(
-            BitSet::<u8>::from_raw(1) + BitSet::<u8>::from_raw(2),
-            BitSet::from_raw(3)
-        );
-        assert_eq!(
-            BitSet::<u8>::from_raw(5) - BitSet::<u8>::from_raw(2),
-            BitSet::from_raw(3)
-        );
 
         let mut x = a;
         x &= b;
@@ -722,9 +716,6 @@ mod test {
         x |= b;
         assert_eq!(x, (a & b) | b);
         x ^= BitSet::from_raw(0b0000_1111);
-        assert_eq!(x, ((a & b) | b) ^ BitSet::from_raw(0b0000_1111));
-        x += BitSet::from_raw(1);
-        x -= BitSet::from_raw(1);
         assert_eq!(x, ((a & b) | b) ^ BitSet::from_raw(0b0000_1111));
 
         let mut s16 = BitSet::<u16>::ZERO;

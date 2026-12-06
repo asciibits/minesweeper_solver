@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn test_colored_minefield_display() {
-        let mut field = MineField::create(
+        let mut field = MineField::from_spec(
             "1.*@@1
              0123@@
              45678.",
@@ -348,7 +348,7 @@ mod tests {
         }
 
         // Partitioned + inferred mine + walls board hits partition coloring and footer walls
-        let mut partitioned = MineField::create("121@.1.\n@@@.@..");
+        let mut partitioned = MineField::from_spec("121@.1.\n@@@.@..");
         partitioned.calculate_probabilities();
         let part_colored = format!(
             "{}",
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn test_detail_minefield_display() {
-        let mut field = MineField::create(
+        let mut field = MineField::from_spec(
             "mines: 2
              .1.1.
              .....",

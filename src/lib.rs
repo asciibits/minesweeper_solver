@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! A Minesweeper [`Board`] representation, [`MineField`] constraint solver, and no-guess
 //! [`BoardHunter`].
 //!
@@ -14,14 +16,14 @@
 //!
 //! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
 //! let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
-//! let hunted = hunter.hunt_with_seed(Point::new(4, 4), 42).unwrap();
+//! let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
 //!
 //! // Replay it on a fresh MineField until won:
 //! let start = hunted.start();
 //! let mut game = hunted.into_game();
 //! game.expand_points([start]);
 //! while !game.mine_field().is_won() {
-//!     assert!(game.mine_field().solve_until_safe());
+//!     assert!(game.mine_field_mut().solve_until_safe());
 //!     let safe: Vec<_> = game.mine_field().inferred_safe_cells().collect();
 //!     game.expand_points(safe);
 //! }
@@ -29,13 +31,13 @@
 //!
 //! # Specification Format
 //!
-//! [`MineField::create`], [`MineField::update`], [`Board::from_spec`], and
+//! [`MineField::from_spec`], [`MineField::update`], [`Board::from_spec`], and
 //! [`Game::from_spec`] parse multi-line ASCII grids (`y = 0` at the top, `x = 0` on the
 //! left; leading whitespace per line is trimmed):
 //!
 //! - Optional `mines: <N>` header line: specifies total board mines (sets [`MineField::mine_count`]
-//!   in [`MineField::create`], echoed by [`MineField`]'s `Display` when set, and validated against
-//!   [`MineField::mine_count`] / [`Board::mine_count`] if present in [`MineField::update`],
+//!   in [`MineField::from_spec`], echoed by [`MineField`]'s `Display` when set, and validated
+//!   against [`MineField::mine_count`] / [`Board::mine_count`] if present in [`MineField::update`],
 //!   [`Board::from_spec`], or [`Game::from_spec`]).
 //! - `'0'..='8'`: [`CellValue::Opened(n)`](CellValue::Opened) (in [`Board::from_spec`] and
 //!   [`Game::from_spec`], asserts that the computed adjacent mine count equals `n`).
@@ -55,8 +57,9 @@
 mod solver;
 
 pub use solver::{
-    Board, BoardHunter, CellProbability, FrontierCell, HuntCriteria, HuntOutcome, HuntedBoard,
-    MineField, SolveDepth, SolveOptions, SolveOutcome, SolverError,
+    Board, BoardHunter, CellProbability, EntropySource, FrontierCell, HuntCriteria, HuntOutcome,
+    HuntedBoard, MineField, OsRandom, SolveDepth, SolveLimits, SolveOptions, SolveOutcome,
+    SolverError, StartConstraint,
     cell::api::{
         BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue,
         LevelGranularity,
@@ -64,3 +67,7 @@ pub use solver::{
     game::Game,
     grid::Point,
 };
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

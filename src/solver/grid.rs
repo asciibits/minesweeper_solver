@@ -85,8 +85,8 @@ const DIRECTION_NAMES: [&str; 8] = ["NW", "N", "NE", "W", "E", "SW", "S", "SE"];
 /// All 8 compass directions ordered by bitmask position (`NW`, `N`, `NE`, `W`, `E`, `SW`, `S`,
 /// `SE`).
 ///
-/// Opposite directions use bit-reversed masks (`mask.reverse_bits()`), allowing O(1)
-/// reversal via [`Direction::reverse`].
+/// Opposite directions lie at symmetric bit positions (`7 - dir_idx`), allowing O(1)
+/// direction inversion when updating or aligning neighbor masks.
 pub(super) const ALL_DIRECTIONS: [Direction; 8] = [
     // NW
     Direction(0b000_00_001),
@@ -493,7 +493,7 @@ impl BitBoard {
         self.0 == 0
     }
 
-    /// Iterates over all set [`GridIdx`] positions in row-major order.
+    /// Iterates over all set [`BitBoardIdx`] positions in row-major order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = BitBoardIdx> {
         BitSetIterator(self.0).map(BitBoardIdx)
@@ -568,7 +568,7 @@ impl Display for BitBoard {
     }
 }
 
-/// Bit index (`0..64`, `y * 8 + x`) within a [`Grid`].
+/// Bit index (`0..64`, `y * 8 + x`) within a [`BitBoard`].
 #[derive(Debug, Copy, Default, Hash, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct BitBoardIdx(u8);
 
@@ -961,8 +961,8 @@ mod tests {
         assert_eq!(Point::from(BitBoardIdx(27)), Point::new(3, 3));
 
         // Every direction placed via `at_center` matches `Point(3, 3).neighbor(d)`, and
-        // `from_center(ALL, dir_idx)` places the 8-ring around that stepped neighbor (including
-        // `Grid::CENTER`).
+        // `neighbor_from_center(ALL, dir_idx)` places the 8-ring around that stepped neighbor
+        // (including `BitBoard::CENTER`).
         let center = Point::new(3, 3);
         for d in ALL_DIRECTIONS {
             let at_c = BitBoard::at_center(!!d);

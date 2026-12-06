@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use crate::solver::{
-    bitset::{BitSet, BitWord, IndexArray, IndexBox, define_u8_idx},
+    bitset::{BitIndex, BitSet, BitWord, IndexArray, define_u8_idx},
     partition::{UnsolvedCell, UnsolvedIdx},
 };
 
@@ -13,11 +13,24 @@ impl BucketIdx {
     const NONE: Self = Self(u8::MAX);
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct SolutionCountQueue<T> {
+#[derive(Clone)]
+pub(super) struct SolutionCountQueue<T: BitWord> {
     table: IndexArray<BucketIdx, BitSet<T, UnsolvedIdx>, 16>,
-    id_to_bucket: IndexBox<UnsolvedIdx, BucketIdx>,
+    id_to_bucket: T::WordArray<BucketIdx>,
+    len: u8,
     non_empty_buckets: BitSet<u16, BucketIdx>,
+}
+
+impl<T: BitWord> Default for SolutionCountQueue<T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            table: IndexArray::default(),
+            id_to_bucket: T::word_array(BucketIdx::NONE),
+            len: 0,
+            non_empty_buckets: BitSet::default(),
+        }
+    }
 }
 
 const SOLUTION_COUNTS: IndexArray<BucketIdx, u8, 16> =
@@ -46,14 +59,17 @@ impl<T: BitWord> SolutionCountQueue<T> {
         SOL_COUNT_TO_BUCKET[solution_count as usize]
     }
 
-    pub(super) fn new(unsolved_cells: &IndexBox<UnsolvedIdx, UnsolvedCell<T>>) -> Self {
-        let mut id_to_bucket = IndexBox::filled(BucketIdx::NONE, unsolved_cells.len());
+    pub(super) fn new(unsolved_cells: &[UnsolvedCell<T>]) -> Self {
+        debug_assert!(unsolved_cells.len() <= T::BITS as usize);
+        let mut id_to_bucket = T::word_array(BucketIdx::NONE);
+        let id_to_bucket_slice = id_to_bucket.as_mut();
         let mut table = IndexArray::new([BitSet::<T, UnsolvedIdx>::ZERO; 16]);
         let mut non_empty_buckets = BitSet::ZERO;
 
-        for (i, unsolved) in unsolved_cells.enumerate_idx() {
+        for (raw_i, unsolved) in unsolved_cells.iter().enumerate() {
+            let i = UnsolvedIdx::from_u8(raw_i as u8);
             let bucket = Self::bucket_index(unsolved.solution_count());
-            id_to_bucket[i] = bucket;
+            id_to_bucket_slice[i.index()] = bucket;
             table[bucket].set_bit(i);
             non_empty_buckets.set_bit(bucket);
         }
@@ -61,6 +77,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         SolutionCountQueue {
             table,
             id_to_bucket,
+            len: unsolved_cells.len() as u8,
             non_empty_buckets,
         }
     }
@@ -69,7 +86,7 @@ impl<T: BitWord> SolutionCountQueue<T> {
         let min_bucket = self.non_empty_buckets.min_bit()?;
         let min_cells = &mut self.table[min_bucket];
         let min_cell_idx = min_cells.pop_min_bit().unwrap();
-        self.id_to_bucket[min_cell_idx] = BucketIdx::NONE;
+        self.id_to_bucket.as_mut()[min_cell_idx.index()] = BucketIdx::NONE;
         if min_cells.is_empty() {
             self.non_empty_buckets.clear_bit(min_bucket);
         }
@@ -81,14 +98,14 @@ impl<T: BitWord> SolutionCountQueue<T> {
 
     pub(super) fn update(&mut self, i: UnsolvedIdx, solution_count: u8) {
         let new_bucket = Self::bucket_index(solution_count);
-        let old_bucket = self.id_to_bucket[i];
+        let old_bucket = self.id_to_bucket.as_ref()[i.index()];
         if old_bucket != BucketIdx::NONE {
             self.table[old_bucket].clear_bit(i);
             if self.table[old_bucket].is_empty() {
                 self.non_empty_buckets.clear_bit(old_bucket);
             }
         }
-        self.id_to_bucket[i] = new_bucket;
+        self.id_to_bucket.as_mut()[i.index()] = new_bucket;
         self.table[new_bucket].set_bit(i);
         self.non_empty_buckets.set_bit(new_bucket);
     }
@@ -105,7 +122,10 @@ impl<T: BitWord> Display for SolutionCountQueue<T> {
         write!(f, "{{")?;
         write!(f, "{spacer}non_empty_buckets: {},", self.non_empty_buckets)?;
         write!(f, "{spacer}id_lookup: [")?;
-        for (i, &id) in self.id_to_bucket.enumerate_idx() {
+        for (i, &id) in self.id_to_bucket.as_ref()[..self.len as usize]
+            .iter()
+            .enumerate()
+        {
             write!(f, "{spacer2}[{i}]: {id},")?;
         }
         write!(f, "{spacer}table: [")?;
@@ -126,8 +146,8 @@ pub(super) struct IndexedSolutionCount {
     pub(super) solution_count: u8,
 }
 
-#[derive(Debug, Copy, Clone)]
-struct SolutionCountQueueIter<'a, T> {
+#[derive(Copy, Clone)]
+struct SolutionCountQueueIter<'a, T: BitWord> {
     remaining_buckets: BitSet<u16, BucketIdx>,
     remaining_bits: BitSet<T, UnsolvedIdx>,
     solution_count: u8,
@@ -173,13 +193,13 @@ mod tests {
 
     #[test]
     fn test_solution_count_queue_pop_update_and_iter() {
-        let cells = IndexBox::from([
+        let cells = [
             UnsolvedCell::<u64>::with_solution_count(70),
             UnsolvedCell::<u64>::with_solution_count(6),
             UnsolvedCell::<u64>::with_solution_count(2),
             UnsolvedCell::<u64>::with_solution_count(6),
             UnsolvedCell::<u64>::with_solution_count(1),
-        ]);
+        ];
         let mut queue = SolutionCountQueue::new(&cells);
 
         // Iterating returns all entries ordered by (solution_count, id) without mutating queue
@@ -282,11 +302,11 @@ mod tests {
 
     #[test]
     fn test_solution_count_queue_n2_over_64() {
-        let mut cells = IndexBox::filled(UnsolvedCell::<u128>::with_solution_count(56), 128);
-        cells[idx(0)] = UnsolvedCell::<u128>::with_solution_count(10);
-        cells[idx(63)] = UnsolvedCell::<u128>::with_solution_count(4);
-        cells[idx(64)] = UnsolvedCell::<u128>::with_solution_count(8);
-        cells[idx(127)] = UnsolvedCell::<u128>::with_solution_count(2);
+        let mut cells = [UnsolvedCell::<u128>::with_solution_count(56); 128];
+        cells[0] = UnsolvedCell::<u128>::with_solution_count(10);
+        cells[63] = UnsolvedCell::<u128>::with_solution_count(4);
+        cells[64] = UnsolvedCell::<u128>::with_solution_count(8);
+        cells[127] = UnsolvedCell::<u128>::with_solution_count(2);
 
         let mut queue = SolutionCountQueue::new(&cells);
         assert_eq!(
@@ -341,10 +361,7 @@ mod tests {
 
     #[test]
     fn test_solution_count_queue_edge_cases_and_display() {
-        let empty = SolutionCountQueue::new(&IndexBox::<UnsolvedIdx, UnsolvedCell<u64>>::filled(
-            UnsolvedCell::default(),
-            0,
-        ));
+        let empty = SolutionCountQueue::<u64>::new(&[]);
         assert_eq!(empty.iter().count(), 0);
         let mut empty_mut = empty.clone();
         assert_eq!(empty_mut.pop_min(), None);
@@ -352,9 +369,9 @@ mod tests {
 
         // Exercise remaining SOLUTION_COUNTS buckets and same-bucket no-op updates.
         let remaining_counts = [5u8, 7, 15, 20, 21, 35];
-        let mut cells = IndexBox::filled(UnsolvedCell::<u64>::default(), remaining_counts.len());
+        let mut cells = [UnsolvedCell::<u64>::default(); 6];
         for (i, &cnt) in remaining_counts.iter().enumerate() {
-            cells[idx(i as u8)] = UnsolvedCell::<u64>::with_solution_count(cnt);
+            cells[i] = UnsolvedCell::<u64>::with_solution_count(cnt);
         }
         let mut queue = SolutionCountQueue::new(&cells);
         let disp = format!("{queue}");

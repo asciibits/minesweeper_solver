@@ -1,6 +1,6 @@
 //! Combinatorial utilities for computing solution counts on cell neighborhoods.
 
-/// Returns the binomial coefficient $\binom{n}{k}$ ("`n` choose `k`") for up to $n, k = 8$.
+/// Returns the binomial coefficient `C(n, k)` ("`n` choose `k`") for up to `n, k = 8`.
 ///
 /// Returns `0` if `k > n` within bounds.
 ///
@@ -8,11 +8,11 @@
 ///
 /// Panics if `n >= 9` or `k >= 9`.
 #[inline]
-pub fn choose(n: u8, k: u8) -> u8 {
+pub(super) fn choose(n: u8, k: u8) -> u8 {
     /// Maximum size of the precomputed Pascal's triangle (`0..=8` neighbors).
     const TRIANGLE_SIZE: usize = 9;
 
-    /// Compile-time lookup table of binomial coefficients $\binom{n}{k}$ for $0 \le n, k \le 8$.
+    /// Compile-time lookup table of binomial coefficients `C(n, k)` for `0 <= n, k <= 8`.
     static PASCAL_TRIANGLE: [[u8; TRIANGLE_SIZE]; TRIANGLE_SIZE] = const {
         let mut triangle = [[0u8; TRIANGLE_SIZE]; TRIANGLE_SIZE];
         let mut n = 0;
@@ -41,6 +41,59 @@ pub(super) fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// Starting-position constraint for random board generation and hunting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StartConstraint {
+    /// No cells are reserved; mines may be placed anywhere on the playable grid.
+    #[default]
+    Unconstrained,
+    /// The given cell is guaranteed not to contain a mine.
+    SafeCell(crate::Point),
+    /// The given cell and all of its playable neighbors are guaranteed not to contain mines
+    /// (opening a `0`-clue region when possible).
+    ZeroRegion(crate::Point),
+}
+
+/// Unit marker selecting OS-backed random entropy (`getrandom`) for board generation and hunting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct OsRandom;
+
+/// Source of 64-bit pseudo-random words for [`Board::random`](crate::Board::random),
+/// [`Game::random`](crate::Game::random), and [`BoardHunter::hunt`](crate::BoardHunter::hunt).
+///
+/// Implemented for:
+/// - `u64` (deterministic SplitMix64 seeded with the given value),
+/// - [`OsRandom`] (OS-backed `getrandom` entropy), and
+/// - any `F: FnMut() -> u64` closure.
+pub trait EntropySource {
+    /// Advances the entropy source and returns the next 64-bit random word.
+    fn next_u64(&mut self) -> u64;
+}
+
+impl EntropySource for u64 {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        splitmix64(self)
+    }
+}
+
+impl EntropySource for OsRandom {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    }
+}
+
+impl<F: FnMut() -> u64> EntropySource for F {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self()
+    }
 }
 
 #[cfg(test)]

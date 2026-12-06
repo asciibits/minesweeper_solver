@@ -19,7 +19,11 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             y: rng.random_range(0..height),
         };
         builder
-            .reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+            .reset_random(
+                mine_count,
+                minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
+                || rng.next_u64(),
+            )
             .unwrap();
         builder.expand_points([start_pt]);
         if builder.safe_frontier_hint().is_some() {
@@ -142,8 +146,12 @@ fn create_midgame_dense_boards(
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        game.reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
-            .unwrap();
+        game.reset_random(
+            mine_count,
+            minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
+            || rng.next_u64(),
+        )
+        .unwrap();
         game.expand_points([start_pt]);
 
         while boards.len() < count {
@@ -153,7 +161,7 @@ fn create_midgame_dense_boards(
                 boards.push(game.mine_field().clone());
             }
 
-            if game.mine_field().solve_until_safe() {
+            if game.mine_field_mut().solve_until_safe() {
                 let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
                 game.expand_points(partition_safe);
             } else if let Some(pt) = game.safe_frontier_hint() {
@@ -202,7 +210,7 @@ fn create_u128_complex_boards() -> Vec<MineField> {
             .map(|r| r.into_iter().collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        let field = MineField::create(&ladder_spec);
+        let field = MineField::from_spec(&ladder_spec);
         boards.push(field);
     }
 
@@ -220,7 +228,7 @@ fn create_u128_complex_boards() -> Vec<MineField> {
             .collect();
         let wave_unknown: String = ".".repeat(wave_w);
         let wave_spec = format!("{wave_unknown}\n{wave_clues}\n{wave_unknown}");
-        let field = MineField::create(&wave_spec);
+        let field = MineField::from_spec(&wave_spec);
         boards.push(field);
     }
 

@@ -23,7 +23,8 @@ pub enum CellProbability {
 
 impl CellProbability {
     /// Returns `Some(probability)` if calculated, or `None` for [`CellProbability::NotCalculated`].
-    pub fn value(&self) -> Option<f64> {
+    #[inline]
+    pub const fn value(&self) -> Option<f64> {
         match *self {
             Self::NotCalculated => None,
             Self::Exact(p) | Self::Estimated(p) => Some(p),
@@ -31,12 +32,14 @@ impl CellProbability {
     }
 
     /// Returns `true` when a numeric probability is available.
-    pub fn is_calculated(&self) -> bool {
+    #[inline]
+    pub const fn is_calculated(&self) -> bool {
         !matches!(self, Self::NotCalculated)
     }
 
     /// Returns `true` when this is [`CellProbability::Exact`].
-    pub fn is_exact(&self) -> bool {
+    #[inline]
+    pub const fn is_exact(&self) -> bool {
         matches!(self, Self::Exact(_))
     }
 }
@@ -532,7 +535,7 @@ pub(super) struct ExactGlobalOutcome {
 /// completed partitions (`parts`), returning `None` if no valid global mine assignment exists.
 ///
 /// - `cells`: backing board slice used to read remaining un-flagged unknown counts.
-/// - `remaining_mines_all_unknowns`: total board mines not yet accounted for by `Mine`/`FLAGGED`.
+/// - `remaining_mines_all_unknowns`: total board mines not yet accounted for by `Mine`/`INF_MINE`.
 /// - `exterior_unknowns`: count of un-inferred unknown cells outside any partition.
 /// - `calculate_probabilities`: when `true`, computes and caches exact marginal probabilities on
 ///   each partition as well as the common exterior probability.

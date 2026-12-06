@@ -283,7 +283,11 @@ fn create_prepared_board(
         y: rng.random_range(0..height),
     };
     board
-        .reset_random_with_zero_region(mine_count, start_pt, || rng.next_u64())
+        .reset_random(
+            mine_count,
+            minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
+            || rng.next_u64(),
+        )
         .unwrap();
     let mut values = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
@@ -345,7 +349,7 @@ fn bench_solver_incremental_replay_expert_200_games(b: &mut Bencher) {
 fn bench_solver_incremental_replay_100x100_20_games(b: &mut Bencher) {
     bench_replay(
         b,
-        "replay 100x100/2063",
+        "replay 100x100/1700",
         20,
         LARGE_WIDTH,
         LARGE_HEIGHT,
