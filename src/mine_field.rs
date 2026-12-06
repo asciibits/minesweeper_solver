@@ -282,7 +282,7 @@ impl Iterator for FrontierIter<'_> {
 impl MineField {
     /// Creates a new [`MineField`] with the given dimensions and no total mine count constraint.
     ///
-    /// All cells are initialized to [`crate::CellValue::Unknown`].
+    /// All cells are initialized to [CellValue::Unknown`](crate::CellValue::Unknown).
     ///
     /// # Errors
     ///
@@ -295,7 +295,7 @@ impl MineField {
 
     /// Creates a new [`MineField`] with the given dimensions and total `mine_count`.
     ///
-    /// All cells are initialized to [`crate::CellValue::Unknown`].
+    /// All cells are initialized to [CellValue::Unknown`](crate::CellValue::Unknown).
     ///
     /// # Errors
     ///
@@ -627,7 +627,7 @@ impl MineField {
             && !self.basic_queue.iter().any(|idx| self.is_cell_invalid(idx))
     }
 
-    /// Returns the [`crate::BoardCell`] at the given coordinate `p`.
+    /// Returns the [`BoardCell`] at the given coordinate `p`.
     ///
     /// # Panics
     ///
@@ -650,7 +650,7 @@ impl MineField {
     /// (see the [specification format](crate#specification-format)).
     ///
     /// Cells marked `'.'` or `' '` are left untouched, while `'_'`, `'x'`, and `'#'` reset cells to
-    /// [`crate::CellValue::Unknown`].
+    /// [CellValue::Unknown`](crate::CellValue::Unknown).
     ///
     /// # Examples
     ///
@@ -710,7 +710,7 @@ impl MineField {
         self.apply_updates();
     }
 
-    /// Applies a single [`crate::Cell`] update to the board without running solver deductions.
+    /// Applies a single [`Cell`](crate::Cell) update to the board without running solver deductions.
     /// Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new inferences.
     ///
     /// # Errors
@@ -724,7 +724,7 @@ impl MineField {
         self.set_cells([cell])
     }
 
-    /// Applies a batch of [`crate::Cell`] updates to the board without running solver deductions.
+    /// Applies a batch of [`Cell`](crate::Cell) updates to the board without running solver deductions.
     /// Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new inferences.
     ///
     /// # Examples
@@ -788,7 +788,7 @@ impl MineField {
         Ok(())
     }
 
-    /// Iterates over every cell in row-major order as a [`crate::BoardCell`]. For fast access to
+    /// Iterates over every cell in row-major order as a [`BoardCell`]. For fast access to
     /// deduced or contradictory cells, refer to [`MineField::inferred_safe_cells`],
     /// [`MineField::inferred_mine_cells`], and [`MineField::invalid_cells`].
     pub fn cells(&self) -> impl Iterator<Item = BoardCell> + use<'_> {
