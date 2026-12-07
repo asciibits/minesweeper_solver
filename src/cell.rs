@@ -113,40 +113,49 @@ pub(crate) mod api {
     ///
     /// Every cell inferred safe or mine is labeled with the [`DifficultyLevel`] that produced it
     /// (stored in [`InferredValue`] and tallied in [`InferenceStats`]). When
-    /// [`LevelGranularity::Fast`] is active (the default), complex multi-clue and global
+    /// [`LevelGranularity::Fast`] is active (the default), complex multi-clue and bifurcation
     /// deductions are grouped under [`DifficultyLevel::Complex`]; [`LevelGranularity::Detailed`]
-    /// further splits out 3-clue [`DifficultyLevel::TripleLinear`] and
-    /// [`DifficultyLevel::TripleCoupled`] patterns (along with any triggered `Basic`/`Pair`
-    /// cascades).
+    /// further splits out 3-clue [`DifficultyLevel::TripleLinear`],
+    /// [`DifficultyLevel::TripleCoupled`], and 1-step [`DifficultyLevel::Bifurcation`] patterns
+    /// (along with any triggered `Basic`/`Pair` cascades).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u8)]
     #[non_exhaustive]
     pub enum DifficultyLevel {
         /// Single-clue deductions where all remaining unknown neighbors are forced mines or safe.
         Basic = 1,
+        /// Trivial endgame `mine_count` deductions when no unsolved frontier partitions remain
+        /// (`remaining_mines == 0` or `remaining_mines == exterior_unknowns`).
+        EndgameMineCount = 2,
         /// Pairwise deductions across two overlapping opened clues sharing at least two unknown
         /// neighbors.
-        Pair = 2,
+        Pair = 3,
         /// Three-clue additive subset deductions (`C - S1 - S2`) hitting a boundary limit.
-        TripleLinear = 3,
+        TripleLinear = 4,
         /// Three-clue coupled deductions (such as 3-cycles or parity constraints) not reducible
         /// to `C - S1 - S2`.
-        TripleCoupled = 4,
-        /// Global deductions that require total board `mine_count` (combining partitions and/or
-        /// exterior unknown cells).
-        MineCount = 5,
-        /// Complex multi-clue (4+ clues) deductions, as well as unsplit local multi-clue deductions
-        /// under [`LevelGranularity::Fast`].
-        Complex = 6,
+        TripleCoupled = 5,
+        /// Deductions proved by 1-step human bifurcation: assuming the opposite value and
+        /// propagating [`DifficultyLevel::Basic`] and [`DifficultyLevel::Pair`] hits a
+        /// contradiction.
+        Bifurcation = 6,
+        /// Partition-coupled global deductions that require combining total board `mine_count`
+        /// with unsolved frontier partitions.
+        MineCount = 7,
+        /// Deep multi-clue (4+ clues) deductions, as well as unsplit complex deductions under
+        /// [`LevelGranularity::Fast`].
+        Complex = 8,
     }
 
     impl DifficultyLevel {
-        pub(crate) const COUNT: usize = 6;
+        pub(crate) const COUNT: usize = 8;
         pub(crate) const ALL: [Self; Self::COUNT] = [
             Self::Basic,
+            Self::EndgameMineCount,
             Self::Pair,
             Self::TripleLinear,
             Self::TripleCoupled,
+            Self::Bifurcation,
             Self::MineCount,
             Self::Complex,
         ];
@@ -181,6 +190,7 @@ pub(crate) mod api {
     pub struct InferenceStats {
         pub(crate) safe_by_level: [u32; DifficultyLevel::COUNT],
         pub(crate) mine_by_level: [u32; DifficultyLevel::COUNT],
+        pub(crate) waves_by_level: [u32; DifficultyLevel::COUNT],
     }
 
     impl InferenceStats {
@@ -230,6 +240,48 @@ pub(crate) mod api {
         #[inline]
         pub const fn total(&self) -> u32 {
             self.total_safe() + self.total_mines()
+        }
+
+        /// Number of solver escalation waves that produced at least one deduction at `level`.
+        #[inline]
+        pub const fn wave_count(&self, level: DifficultyLevel) -> u32 {
+            self.waves_by_level[level.index()]
+        }
+
+        /// Total solver escalation waves across all difficulty levels.
+        #[inline]
+        pub const fn total_waves(&self) -> u32 {
+            let mut sum = 0;
+            let mut i = 0;
+            while i < self.waves_by_level.len() {
+                sum += self.waves_by_level[i];
+                i += 1;
+            }
+            sum
+        }
+
+        /// Highest [`DifficultyLevel`] that produced at least one inference, or `None` if no
+        /// inferences were recorded.
+        #[inline]
+        pub fn peak_level(&self) -> Option<DifficultyLevel> {
+            DifficultyLevel::ALL
+                .into_iter()
+                .rev()
+                .find(|&level| self.count(level) > 0)
+        }
+
+        /// Composite human-effort difficulty score based on non-`Basic` escalation waves weighted
+        /// by tier and normalized per 100 playable cells.
+        #[inline]
+        pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
+            let weighted_waves = self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.0
+                + self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
+                + self.wave_count(DifficultyLevel::TripleLinear) as f64 * 2.5
+                + self.wave_count(DifficultyLevel::TripleCoupled) as f64 * 4.5
+                + self.wave_count(DifficultyLevel::Bifurcation) as f64 * 6.0
+                + self.wave_count(DifficultyLevel::MineCount) as f64 * 8.0
+                + self.wave_count(DifficultyLevel::Complex) as f64 * 9.0;
+            weighted_waves / (playable_cells.max(1) as f64 / 100.0)
         }
     }
 
@@ -316,6 +368,11 @@ impl InferenceStats {
         } else {
             debug_assert!(false, "unexpected inferred CellValue {value}");
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_wave(&mut self, level: DifficultyLevel) {
+        self.waves_by_level[level.index()] += 1;
     }
 
     #[inline]

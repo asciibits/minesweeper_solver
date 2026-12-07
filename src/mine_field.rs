@@ -1481,6 +1481,9 @@ impl MineField {
             .record_duration(Activity::BasicSolveInferences, t);
         self.metrics.record_elapsed(Activity::BasicSolve, d_inf);
         self.advance_exterior_cursor();
+        if outcome.made_progress {
+            self.inference_stats.record_wave(DifficultyLevel::Basic);
+        }
         outcome
     }
 
@@ -1635,6 +1638,7 @@ impl MineField {
                 }
             }
             if made_progress {
+                self.inference_stats.record_wave(DifficultyLevel::Pair);
                 return SolvePassOutcome {
                     found_safe,
                     made_progress: true,
@@ -2155,6 +2159,19 @@ impl MineField {
         false
     }
 
+    fn can_infer_bifurcation(&self, idx: CellIdx, target_value: CellValue) -> bool {
+        let hyp = if target_value == CellValue::CLEARED {
+            CellValue::MINE
+        } else {
+            CellValue::CLEARED
+        };
+        let mut scratch = self.clone();
+        scratch.pair_complete = false;
+        scratch.change_cell_value(idx, hyp, Some(DifficultyLevel::Basic), true);
+        scratch.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
+        !scratch.invalid_cells.is_empty()
+    }
+
     fn commit_partition_level_wave(
         &mut self,
         pending: &mut Vec<(CellIdx, CellValue)>,
@@ -2169,8 +2186,9 @@ impl MineField {
                 DifficultyLevel::Pair => self.can_infer_pair(idx, value),
                 DifficultyLevel::TripleLinear => self.can_infer_triple_linear(idx, value),
                 DifficultyLevel::TripleCoupled => self.can_infer_triple_coupled(idx, value),
+                DifficultyLevel::Bifurcation => self.can_infer_bifurcation(idx, value),
                 DifficultyLevel::Complex => true,
-                DifficultyLevel::MineCount => {
+                DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount => {
                     unreachable!("Global deductions are applied via apply_global_deduction")
                 }
             };
@@ -2184,11 +2202,16 @@ impl MineField {
         if matched.is_empty() {
             return false;
         }
+        let mut committed = false;
         for (idx, value) in matched {
             if self.change_cell_value(idx, value, Some(level), false) {
+                committed = true;
                 *made_progress = true;
                 *found_cleared |= value == CellValue::CLEARED;
             }
+        }
+        if committed {
+            self.inference_stats.record_wave(level);
         }
         true
     }
@@ -2232,11 +2255,24 @@ impl MineField {
             ) {
                 continue;
             }
+            if self.commit_partition_level_wave(
+                &mut pending,
+                DifficultyLevel::Bifurcation,
+                &mut found_cleared,
+                &mut made_progress,
+            ) {
+                continue;
+            }
+            let mut committed_complex = false;
             for (idx, value) in pending.drain(..) {
                 if self.change_cell_value(idx, value, Some(DifficultyLevel::Complex), false) {
+                    committed_complex = true;
                     made_progress = true;
                     found_cleared |= value == CellValue::CLEARED;
                 }
+            }
+            if committed_complex {
+                self.inference_stats.record_wave(DifficultyLevel::Complex);
             }
         }
         (found_cleared, made_progress)
@@ -2295,6 +2331,9 @@ impl MineField {
                             found_cleared |= value == CellValue::CLEARED;
                         }
                     });
+                    if made_progress {
+                        self.inference_stats.record_wave(DifficultyLevel::Complex);
+                    }
                     (found_cleared, made_progress)
                 }
                 LevelGranularity::Detailed => {
@@ -2365,6 +2404,9 @@ impl MineField {
                             found_cleared |= value == CellValue::CLEARED;
                         }
                     });
+                    if made_progress {
+                        self.inference_stats.record_wave(DifficultyLevel::Complex);
+                    }
                     (found_cleared, made_progress)
                 }
                 LevelGranularity::Detailed => {
@@ -2391,6 +2433,9 @@ impl MineField {
                             made_progress = true;
                             found_cleared |= value == CellValue::CLEARED;
                         }
+                    }
+                    if made_progress {
+                        self.inference_stats.record_wave(DifficultyLevel::Complex);
                     }
                     (found_cleared, made_progress)
                 }
@@ -2507,8 +2552,15 @@ impl MineField {
                 };
 
                 if let Some(exact) = outcome {
+                    let global_level = if self.partitions.is_empty() {
+                        DifficultyLevel::EndgameMineCount
+                    } else {
+                        DifficultyLevel::MineCount
+                    };
+                    let mut wave_inferred = false;
                     for (idx, value) in exact.forced_partition_cells {
-                        if self.apply_global_deduction(idx, value) {
+                        if self.apply_global_deduction(idx, value, global_level) {
+                            wave_inferred = true;
                             made_progress = true;
                             found_cleared |= value == CellValue::CLEARED;
                         }
@@ -2519,12 +2571,16 @@ impl MineField {
                             let cell = self.cells[idx];
                             if cell.value.is_unknown()
                                 && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
-                                && self.apply_global_deduction(idx, ext_val)
+                                && self.apply_global_deduction(idx, ext_val, global_level)
                             {
+                                wave_inferred = true;
                                 made_progress = true;
                                 found_cleared |= ext_val == CellValue::CLEARED;
                             }
                         }
+                    }
+                    if wave_inferred {
+                        self.inference_stats.record_wave(global_level);
                     }
                     if let Some(summary) = cache_summary {
                         let frontier = self.build_cached_frontier(exact.exterior_probability);
@@ -2753,9 +2809,14 @@ impl MineField {
         true
     }
 
-    fn apply_global_deduction(&mut self, idx: CellIdx, value: CellValue) -> bool {
+    fn apply_global_deduction(
+        &mut self,
+        idx: CellIdx,
+        value: CellValue,
+        level: DifficultyLevel,
+    ) -> bool {
         if self.cells[idx].value.is_unknown()
-            && self.change_cell_value(idx, value, Some(DifficultyLevel::MineCount), false)
+            && self.change_cell_value(idx, value, Some(level), false)
         {
             if self.cells[idx]
                 .flags
@@ -5592,7 +5653,7 @@ mod tests {
         for pt in [(1, 0), (0, 1), (1, 1)] {
             assert_eq!(
                 empty.cell(pt.into()).inferred,
-                InferredValue::Safe(DifficultyLevel::MineCount)
+                InferredValue::Safe(DifficultyLevel::EndgameMineCount)
             );
             assert_eq!(
                 empty.cell_probability(pt.into()),
@@ -7048,6 +7109,51 @@ mod tests {
             InferredValue::Mine(DifficultyLevel::Basic)
         );
         assert_all_invariants(&cascade);
+        assert!(
+            cascade
+                .inference_stats()
+                .wave_count(DifficultyLevel::TripleLinear)
+                >= 1
+        );
+        assert!(cascade.inference_stats().wave_count(DifficultyLevel::Basic) >= 1);
+        assert!(cascade.inference_stats().total_waves() >= 2);
+        assert_eq!(
+            cascade.inference_stats().peak_level(),
+            Some(DifficultyLevel::TripleLinear)
+        );
+        assert!(cascade.inference_stats().difficulty_score(12) > 0.0);
+
+        // 1-step `Bifurcation` under `LevelGranularity::Detailed`:
+        // 4 clues that cannot be solved by Pair, TripleLinear, or TripleCoupled, yet assuming
+        // `(2,0)=Safe` triggers a `Basic` contradiction across the 4-clue chain.
+        let mut bifurcation = MineField::from_spec(
+            "@@.@@
+             @.2.@
+             1@@@1
+             @.1.@",
+        );
+        assert!(
+            bifurcation
+                .solve_with_options(
+                    SolveOptions::new().with_level_granularity(LevelGranularity::Detailed)
+                )
+                .is_complete()
+        );
+        assert_eq!(
+            bifurcation.cell(Point::new(2, 0)).inferred,
+            InferredValue::Mine(DifficultyLevel::Bifurcation)
+        );
+        assert_eq!(
+            bifurcation
+                .inference_stats()
+                .wave_count(DifficultyLevel::Bifurcation),
+            1
+        );
+        assert_eq!(
+            bifurcation.inference_stats().peak_level(),
+            Some(DifficultyLevel::Bifurcation)
+        );
+        assert_all_invariants(&bifurcation);
 
         // True 4-clue deduction (`Complex` even under `LevelGranularity::Detailed`):
         // Hub `(2,1)=3` covers three disjoint `1`-pairs plus `(3,2)`, forcing `(3,2)=Safe`.
