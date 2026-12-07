@@ -2,6 +2,10 @@
 
 An incremental constraint-based Minesweeper solver, probability calculator, and board generator written in Rust with zero runtime dependencies.
 
+GitHub project page: https://github.com/asciibits/minesweeper_solver
+
+Rust Docs: https://asciibits.github.io/minesweeper_solver/
+
 ## Features
 
 - **`MineField`** — Incremental visible board state indexing (`set_cell`, `set_cells`, `update`) with explicit solving passes (`SolveDepth::Basic`, `Pair`, `Complete`) via `solve`, `solve_until_safe`, and `solve_with_options`, per-level difficulty attribution (`DifficultyLevel`, `LevelGranularity`, `InferenceStats`), deterministic work and timeout budgets (`SolveOptions`, `SolveOutcome`), and exact/estimated mine probability calculation (`calculate_probabilities`, `frontier_cells`, `exterior_probability`).
