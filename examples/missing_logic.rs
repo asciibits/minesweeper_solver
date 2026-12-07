@@ -4,7 +4,7 @@ use minesweeper_solver::{
 use rand::{Rng, rng};
 
 fn main() {
-    let pt = Point::default();
+    let pt = Point::new(5, 5);
     let mut game = Game::empty(30, 16).unwrap();
     let mut inferred = Vec::with_capacity(48);
 
@@ -54,6 +54,9 @@ fn main() {
         );
     }
     // now desolve the newly inferred and print
+    game.hide_points(inferred.drain(..));
+    inferred.clear();
+    inferred.extend(game.mine_field().inferred_mine_cells());
     game.hide_points(inferred.drain(..));
     eprintln!("The game without the hard solve shown:");
     eprintln!("{}", game.mine_field().colored());

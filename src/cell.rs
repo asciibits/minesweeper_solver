@@ -132,18 +132,22 @@ pub(crate) mod api {
         /// Three-clue coupled deductions (such as 3-cycles or parity constraints) not reducible
         /// to `C - S1 - S2`.
         TripleCoupled = 4,
-        /// Complex multi-clue (4+ clues) or global `mine_count` deductions, as well as unsplit
-        /// complex deductions under [`LevelGranularity::Fast`].
-        Complex = 5,
+        /// Global deductions that require total board `mine_count` (combining partitions and/or
+        /// exterior unknown cells).
+        MineCount = 5,
+        /// Complex multi-clue (4+ clues) deductions, as well as unsplit local multi-clue deductions
+        /// under [`LevelGranularity::Fast`].
+        Complex = 6,
     }
 
     impl DifficultyLevel {
-        pub(crate) const COUNT: usize = 5;
+        pub(crate) const COUNT: usize = 6;
         pub(crate) const ALL: [Self; Self::COUNT] = [
             Self::Basic,
             Self::Pair,
             Self::TripleLinear,
             Self::TripleCoupled,
+            Self::MineCount,
             Self::Complex,
         ];
 
