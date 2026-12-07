@@ -309,6 +309,10 @@ impl Game {
         Self::try_random(config, start, entropy).unwrap()
     }
 
+    pub(crate) fn board_mut(&mut self) -> &mut Board {
+        &mut self.board
+    }
+
     pub(crate) fn reset_board_only_with_zero_region(
         &mut self,
         mine_count: u32,

@@ -290,7 +290,12 @@ pub(crate) mod api {
         /// - **Insane (`> 15.0`)**: Dense chains of `Bifurcation`, `MineCount`, and `Complex`
         ///   waves.
         #[inline]
-        pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
+        pub const fn difficulty_score(&self, playable_cells: u32) -> f64 {
+            let playable_cells = if playable_cells == 0 {
+                1.0
+            } else {
+                playable_cells as f64
+            };
             let weighted_waves = self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.0
                 + self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
                 + self.wave_count(DifficultyLevel::TripleLinear) as f64 * 2.5
@@ -298,7 +303,7 @@ pub(crate) mod api {
                 + self.wave_count(DifficultyLevel::Bifurcation) as f64 * 6.0
                 + self.wave_count(DifficultyLevel::MineCount) as f64 * 8.0
                 + self.wave_count(DifficultyLevel::Complex) as f64 * 9.0;
-            weighted_waves / (playable_cells.max(1) as f64 / 100.0)
+            weighted_waves / (playable_cells / 100.0)
         }
     }
 

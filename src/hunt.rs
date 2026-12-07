@@ -12,6 +12,21 @@ use crate::{
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
+const MAX_GUIDED_REPAIRS: usize = 3;
+
+/// Strategy used by [`BoardHunter`] when a candidate board stalls on a guess.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HuntStrategy {
+    /// Discard any stalled candidate and sample a fresh random board (uniform sampling).
+    #[default]
+    UniformRejection,
+    /// When a candidate stalls after solving at least 70% of the board, relocate a mine
+    /// bordering the stuck frontier to an unrevealed exterior safe cell and re-verify.
+    ///
+    /// This can significantly speed up hunting on dense boards, at the cost of slightly biasing
+    /// sampling toward boards near local repairs.
+    GuidedRepair,
+}
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
@@ -46,6 +61,7 @@ pub struct HuntCriteria {
     max_waves: [u32; DifficultyLevel::COUNT],
     min_difficulty_score: Option<f64>,
     max_difficulty_score: Option<f64>,
+    strategy: HuntStrategy,
 }
 
 impl HuntCriteria {
@@ -61,6 +77,7 @@ impl HuntCriteria {
             max_waves: [u32::MAX; DifficultyLevel::COUNT],
             min_difficulty_score: None,
             max_difficulty_score: None,
+            strategy: HuntStrategy::UniformRejection,
         }
     }
 
@@ -146,6 +163,19 @@ impl HuntCriteria {
     #[inline]
     pub const fn max_difficulty_score(&self) -> Option<f64> {
         self.max_difficulty_score
+    }
+
+    /// Configures the [`HuntStrategy`] used when a candidate board stalls on a guess.
+    #[inline]
+    pub const fn with_strategy(mut self, strategy: HuntStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Returns the configured [`HuntStrategy`].
+    #[inline]
+    pub const fn strategy(&self) -> HuntStrategy {
+        self.strategy
     }
 
     #[inline]
@@ -337,6 +367,12 @@ impl HuntedBoard {
     #[inline]
     pub const fn inference_stats(&self) -> &InferenceStats {
         &self.inference_stats
+    }
+
+    /// Difficulty score. See [`InferenceStats::dificulty_score()`]
+    #[inline]
+    pub const fn difficulty_score(&self) -> f64 {
+        self.inference_stats.difficulty_score(self.dimensions().area())
     }
 
     /// Returns the ground-truth [`CellValue`] (`Mine` or `Opened(0..=8)`) at `point`.
@@ -682,6 +718,7 @@ impl BoardHunter {
                 self.criteria,
                 criteria_granularity,
                 &mut budget,
+                &mut entropy,
             ) {
                 CandidateEval::Qualified(fast_stats) => {
                     let inference_stats = if criteria_granularity == LevelGranularity::Detailed {
@@ -695,6 +732,7 @@ impl BoardHunter {
                             self.criteria,
                             LevelGranularity::Detailed,
                             &mut budget,
+                            &mut entropy,
                         ) {
                             CandidateEval::Qualified(detailed_stats) => detailed_stats,
                             CandidateEval::Rejected => continue,
@@ -861,6 +899,7 @@ impl BoardHunter {
                 self.criteria,
                 self.criteria.level_granularity(),
                 &mut budget,
+                &mut entropy,
             ) {
                 CandidateEval::Qualified(inference_stats) => {
                     let board = HuntedBoard {
@@ -896,9 +935,78 @@ enum CandidateEval {
     Interrupted,
 }
 
+/// Attempts an in-place incremental repair on a stalled [`Game`] by swapping a mine bordering
+/// the stuck frontier with an unrevealed exterior safe cell (outside `start`'s 3×3 neighborhood)
+/// and updating only the affected `Opened` neighbors on the [`MineField`].
+///
+/// Returns `true` if the repair succeeded and solving can resume in place, or `false` if fewer
+/// than 70% of playable cells are opened or no valid frontier-mine / exterior-safe pair exists.
+fn try_incremental_repair(game: &mut Game, start: Point, entropy: &mut impl EntropySource) -> bool {
+    let playable = game.board().dimensions().area();
+    let opened = game.mine_field().opened_count();
+    if opened * 10 < playable * 7 {
+        return false;
+    }
+
+    let frontier_mine = game
+        .mine_field()
+        .frontier_cells()
+        .find_map(|fc| game.board().is_mine(fc.point).then_some(fc.point));
+    let Some(mine_pt) = frontier_mine else {
+        return false;
+    };
+
+    // Pick an exterior safe cell (no adjacent Opened cells) so flipping it to a mine changes
+    // zero existing clues on the visible MineField.
+    let mut exterior_safe_count = 0usize;
+    let mut safe_pt = None;
+    let pick_seed = entropy.next_u64();
+    for pt in game.mine_field().exterior_cells() {
+        if pt.x.abs_diff(start.x) <= 1 && pt.y.abs_diff(start.y) <= 1 {
+            continue;
+        }
+        if !game.board().is_mine(pt) {
+            exterior_safe_count += 1;
+            if exterior_safe_count == 1 || (pick_seed as usize).is_multiple_of(exterior_safe_count)
+            {
+                safe_pt = Some(pt);
+            }
+        }
+    }
+    let Some(safe_pt) = safe_pt else {
+        return false;
+    };
+
+    game.board_mut().swap_mine(mine_pt, safe_pt);
+
+    let dims = game.board().dimensions();
+    let mut updates = [crate::Cell {
+        point: start,
+        value: CellValue::Unknown,
+    }; 8];
+    let mut update_len = 0usize;
+    for dir in crate::grid::DirectionSet::all_neighbors(mine_pt, dims) {
+        let n_pt = mine_pt.neighbor(dir);
+        if matches!(game.mine_field().cell(n_pt).value, CellValue::Opened(_)) {
+            updates[update_len] = crate::Cell {
+                point: n_pt,
+                value: game.board().cell_value(n_pt),
+            };
+            update_len += 1;
+        }
+    }
+    game.mine_field_mut()
+        .set_cells(updates[..update_len].iter().copied())
+        .is_ok()
+}
+
 /// Evaluates whether `game` is completely solvable without guessing from `start` within
 /// `max_rounds` flood-fill rounds while satisfying `criteria` and deducting work and deadline
 /// checks from `budget`.
+///
+/// When `criteria.strategy == HuntStrategy::GuidedRepair`, stalls after solving at least 70% of
+/// the board trigger up to `MAX_GUIDED_REPAIRS` in-place repairs via [`try_incremental_repair`],
+/// followed by a clean [`eval_candidate_no_repair`] pass if a repaired board wins.
 ///
 /// # Entry Preconditions
 /// - `game` holds a freshly reset [`Board`] with an unrevealed [`MineField`] (`opened_count == 0`).
@@ -907,11 +1015,91 @@ enum CandidateEval {
 /// # Exit Postconditions
 /// - Returns `Qualified(inference_stats)` if `game` reaches `is_won()` without guessing and meets
 ///   all [`HuntCriteria`] thresholds.
-/// - Returns `Rejected` if the candidate stalls (requires a guess) or can no longer satisfy
+/// - Returns `Rejected` if the candidate stalls (and cannot be repaired) or can no longer satisfy
 ///   `criteria` before `budget` expires.
 /// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
 ///   immediately rather than testing more candidates).
 fn eval_candidate(
+    game: &mut Game,
+    start: Point,
+    max_rounds: usize,
+    criteria: HuntCriteria,
+    granularity: LevelGranularity,
+    budget: &mut SolveBudget,
+    entropy: &mut impl EntropySource,
+) -> CandidateEval {
+    let has_min_inferences = criteria.min_inferences.iter().any(|&c| c > 0);
+    let has_min_bounds =
+        has_min_inferences || criteria.has_min_waves() || criteria.min_difficulty_score.is_some();
+    let has_max_bounds = criteria.has_max_bounds();
+    let mut repairs = 0usize;
+    game.expand_points([start]);
+    for _ in 0..max_rounds {
+        let field = game.mine_field_mut();
+        if field.is_won() {
+            if repairs > 0 {
+                // Re-verify cleanly from `start` once for accurate `InferenceStats` and
+                // guaranteed end-to-end replay soundness.
+                if game.reset_field_to_board().is_err() {
+                    return CandidateEval::Rejected;
+                }
+                return eval_candidate_no_repair(
+                    game,
+                    start,
+                    max_rounds,
+                    criteria,
+                    granularity,
+                    budget,
+                );
+            }
+            let stats = *field.inference_stats();
+            return if (!has_min_bounds && !has_max_bounds)
+                || criteria.matches(&stats, max_rounds as u32)
+            {
+                CandidateEval::Qualified(stats)
+            } else {
+                CandidateEval::Rejected
+            };
+        }
+        if repairs == 0
+            && ((has_min_inferences
+                && criteria.remaining_deficit(field.inference_stats())
+                    > field.remaining_inferable_count())
+                || (has_max_bounds
+                    && criteria.exceeds_max(field.inference_stats(), max_rounds as u32)))
+        {
+            return CandidateEval::Rejected;
+        }
+
+        if !field.has_inferred_safe_cells() {
+            let (found_safe, interrupted) = field.solve_until_safe_with_budget(granularity, budget);
+            if interrupted {
+                return CandidateEval::Interrupted;
+            }
+            if !found_safe {
+                if criteria.strategy == HuntStrategy::GuidedRepair
+                    && repairs < MAX_GUIDED_REPAIRS
+                    && !budget.check_exhausted()
+                    && try_incremental_repair(game, start, entropy)
+                {
+                    repairs += 1;
+                    budget.consume_work(CANDIDATE_ATTEMPT_WORK);
+                    continue;
+                }
+                return CandidateEval::Rejected;
+            }
+        }
+
+        if !game.expand_inferred_safe() {
+            return CandidateEval::Rejected;
+        }
+    }
+    CandidateEval::Rejected
+}
+
+/// Cleanly evaluates `game` from `start` without performing any guided repairs (used both
+/// directly in unit tests and to cleanly re-verify repaired winners for exact [`InferenceStats`]).
+fn eval_candidate_no_repair(
     game: &mut Game,
     start: Point,
     max_rounds: usize,
@@ -1387,7 +1575,7 @@ mod tests {
                 if game.board().has_unavoidable_guess() {
                     filtered += 1;
                     let mut budget = SolveBudget::from_options(SolveOptions::new());
-                    let eval = eval_candidate(
+                    let eval = eval_candidate_no_repair(
                         &mut game,
                         start,
                         (w * h) as usize,
@@ -1473,5 +1661,14 @@ mod tests {
                 Err(SolverError::InvalidSpec { .. })
             ));
         }
+    }
+
+    #[test]
+    fn test_hunt_strategy_guided_repair_produces_valid_no_guess_board() {
+        let criteria = HuntCriteria::no_guess().with_strategy(HuntStrategy::GuidedRepair);
+        assert_eq!(criteria.strategy(), HuntStrategy::GuidedRepair);
+        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
+        let board = hunter.hunt(Point::new(8, 8), 42u64).unwrap();
+        verify_no_guess_playable(&board);
     }
 }

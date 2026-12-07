@@ -632,9 +632,9 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                     let add_mine = u8::from(f_val == CellValue::INF_MINE);
                     for opened_idx in f_idx.neighbor_iter(offsets, cells[f_idx].neighbors.opened())
                     {
-                        let id = opened_members
-                            .binary_search(&opened_idx)
-                            .expect("partition opened neighbor must be in opened_members");
+                        let Ok(id) = opened_members.binary_search(&opened_idx) else {
+                            continue;
+                        };
                         unsolved_slice[id].unknown_count += 1;
                         unsolved_slice[id].remaining_mines += add_mine;
                     }
@@ -661,12 +661,10 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             let mut group_opened_mask = BitSet::<T, UnsolvedIdx>::ZERO;
 
             for opened_idx in rep_idx.neighbor_iter(offsets, cells[rep_idx].neighbors.opened()) {
-                let id = UnsolvedIdx(
-                    opened_members
-                        .binary_search(&opened_idx)
-                        .expect("partition opened neighbor must be in opened_members")
-                        as u8,
-                );
+                let Ok(raw_id) = opened_members.binary_search(&opened_idx) else {
+                    continue;
+                };
+                let id = UnsolvedIdx(raw_id as u8);
                 group_opened[group_opened_len] = id;
                 group_opened_len += 1;
                 group_opened_mask.set_bit(id);
