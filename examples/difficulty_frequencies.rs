@@ -22,6 +22,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
     let mut boards_with_wave = [0usize; LEVELS.len()];
     let mut boards_peaking_at = [0usize; LEVELS.len()];
     let mut total_waves = [0u64; LEVELS.len()];
+    let mut scores = Vec::with_capacity(target_boards);
     let mut total_attempts = 0u64;
 
     let t0 = Instant::now();
@@ -29,6 +30,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
         let seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i as u64) + 1);
         let hunted = hunter.hunt(start, seed).unwrap();
         total_attempts += hunted.attempts();
+        scores.push(hunted.difficulty_score());
 
         let stats = hunted.inference_stats();
         let peak = stats.peak_level();
@@ -47,8 +49,17 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
 
     let n = target_boards as f64;
     let ng_rate = 100.0 * n / total_attempts as f64;
+    scores.sort_by(f64::total_cmp);
+    let score_mean = scores.iter().sum::<f64>() / n;
+    let p50 = scores[target_boards / 2];
+    let p90 = scores[(target_boards * 90) / 100];
+    let p99 = scores[(target_boards * 99) / 100];
+    let score_max = scores[target_boards - 1];
     println!(
         "\n=== {label} ({config}, start {start}): {target_boards} no-guess boards in {total_attempts} attempts ({ng_rate:.2}% no-guess, {elapsed:.2?}) ==="
+    );
+    println!(
+        "Score: mean {score_mean:.2}, median {p50:.2}, p90 {p90:.2}, p99 {p99:.2}, max {score_max:.2}"
     );
     println!(
         "{:<18} {:>9} {:>8} {:>9} {:>8} {:>10} {:>12} {:>12}",

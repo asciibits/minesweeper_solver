@@ -293,16 +293,23 @@ pub(crate) mod api {
         /// [`LevelGranularity::Detailed`] for exact per-tier scoring.
         ///
         /// Because the score is normalized per 100 playable cells, it is most directly comparable
-        /// across boards of the same dimensions and mine count. As a rough guide for standard
-        /// no-guess boards (`9×9/10`, `16×16/40`, `30×16/99`):
-        /// - **Easy (`0.0` – `2.0`)**: Mostly `Basic` deductions with at most 1–2 `Pair` or
-        ///   `EndgameMineCount` waves.
-        /// - **Average (`2.0` – `6.0`)**: Multiple `Pair` waves and occasional `TripleLinear` /
-        ///   `TripleCoupled` steps.
-        /// - **Hard (`6.0` – `15.0`)**: Repeated `TripleLinear` / `TripleCoupled` waves,
-        ///   `Bifurcation`, or `MineCount` deductions.
-        /// - **Insane (`> 15.0`)**: Dense chains of `Bifurcation`, `MineCount`, and `Complex`
-        ///   waves.
+        /// across boards of the same dimensions and mine count (a single `MineCount` wave adds
+        /// `~9.88` on `9×9`, `~3.13` on `16×16`, and `~1.67` on `30×16`). Observed
+        /// [`LevelGranularity::Detailed`] distributions on uniform no-guess boards:
+        ///
+        /// - **Beginner (`9×9/10`):** mean `1.39`, median `0.00`, p90 `4.94`, p99 `12.35` (spikes
+        ///   when `MineCount` / `Bifurcation` occurs on only 81 cells).
+        /// - **Intermediate (`16×16/40`):** mean `0.99`, median `0.39`, p90 `3.52`, p99 `5.47`.
+        /// - **Expert (`30×16/99`):** mean `2.28`, median `2.08`, p90 `4.17`, p99 `6.04`.
+        ///
+        /// As a rough guide for **Expert (`30×16/99`)** no-guess boards:
+        /// - **Easy (`0.0` – `1.5`)**: Mostly `Basic` and a few `Pair` waves (~25th percentile).
+        /// - **Average (`1.5` – `3.0`)**: Typical Expert `Pair` chains with occasional
+        ///   `EndgameMineCount` or `TripleLinear` (~25th–75th percentile).
+        /// - **Hard (`3.0` – `5.5`)**: Heavy `Pair` + `TripleLinear`, `Bifurcation`, or `MineCount`
+        ///   deductions (~75th–98th percentile).
+        /// - **Insane (`> 5.5`)**: Top ~1–2% of random no-guess boards (multiple `MineCount`,
+        ///   `Bifurcation`, or `Complex` waves).
         #[inline]
         pub const fn difficulty_score(&self, playable_cells: u32) -> f64 {
             let playable_cells = if playable_cells == 0 {
