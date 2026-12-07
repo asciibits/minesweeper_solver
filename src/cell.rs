@@ -179,7 +179,8 @@ pub(crate) mod api {
         /// Because [`DifficultyLevel::TripleLinear`], [`DifficultyLevel::TripleCoupled`],
         /// [`DifficultyLevel::Bifurcation`], and 4+ clue [`DifficultyLevel::Complex`] patterns are
         /// collapsed into a single tier, [`InferenceStats::difficulty_score`] is less accurate in
-        /// `Fast` mode (scoring `Complex` waves with a blended weight rather than per-tier weights).
+        /// `Fast` mode (scoring `Complex` waves with a blended weight rather than per-tier
+        /// weights).
         #[default]
         Fast,
         /// Post-hoc classifies [`DifficultyLevel::TripleLinear`] and
