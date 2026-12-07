@@ -74,13 +74,13 @@ const CALIBRATION: [CalibrationPoint; 3] = [
 
 const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
 
-/// Approximate expected hunt effort returned by [`BoardHunter::estimate`](crate::BoardHunter::estimate)
-/// and [`HuntCriteria::estimate_for`].
+/// Approximate expected hunt effort returned by
+/// [`BoardHunter::estimate`](crate::BoardHunter::estimate) and [`HuntCriteria::estimate_for`].
 ///
 /// # Limitations
-/// - **Heuristic approximation:** Calibrated against standard `9×9/10`, `16×16/40`, and
-///   `30×16/99` distributions and interpolated by area and mine density; custom dimensions or
-///   extreme densities are approximate.
+/// - **Heuristic approximation:** Calibrated against standard `9×9/10`, `16×16/40`, and `30×16/99`
+///   distributions and interpolated by area and mine density; custom dimensions or extreme
+///   densities are approximate.
 /// - **Independence assumption:** Treats per-[`DifficultyLevel`] bounds as independent, which can
 ///   slightly overestimate attempts when multiple hard tiers co-occur or underestimate when bounds
 ///   conflict (e.g., high `difficulty_score` combined with `Pair` capped at `0`).
@@ -311,7 +311,8 @@ fn interpolate_rates(
 
     let c0 = CALIBRATION[i0];
     let c1 = CALIBRATION[i1];
-    let ref_area = REFERENCE_AREAS[i0] + t.clamp(0.0, 1.0) * (REFERENCE_AREAS[i1] - REFERENCE_AREAS[i0]);
+    let ref_area =
+        REFERENCE_AREAS[i0] + t.clamp(0.0, 1.0) * (REFERENCE_AREAS[i1] - REFERENCE_AREAS[i0]);
     let area_scale = (area / ref_area).max(0.05);
 
     // No-guess probability hazard per playable cell, tapered toward 0 when density -> 0 or -> 1.
@@ -426,10 +427,12 @@ fn pair_dispersion_shape(density: f64) -> f64 {
     if density <= CALIBRATION[0].density {
         SHAPES[0]
     } else if density <= CALIBRATION[1].density {
-        let t = (density - CALIBRATION[0].density) / (CALIBRATION[1].density - CALIBRATION[0].density);
+        let t =
+            (density - CALIBRATION[0].density) / (CALIBRATION[1].density - CALIBRATION[0].density);
         SHAPES[0] + t * (SHAPES[1] - SHAPES[0])
     } else if density <= CALIBRATION[2].density {
-        let t = (density - CALIBRATION[1].density) / (CALIBRATION[2].density - CALIBRATION[1].density);
+        let t =
+            (density - CALIBRATION[1].density) / (CALIBRATION[2].density - CALIBRATION[1].density);
         SHAPES[1] + t * (SHAPES[2] - SHAPES[1])
     } else {
         SHAPES[2]
