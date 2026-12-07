@@ -2,6 +2,7 @@
 
 use std::{
     fmt::{self, Display, Formatter},
+    ops::{Bound, RangeBounds},
     time::Duration,
 };
 
@@ -33,23 +34,21 @@ pub enum HuntStrategy {
 /// Use [`HuntCriteria::no_guess`] to require boards that are completely solvable without guessing
 /// from the starting position (`max_guesses == 0`), or [`HuntCriteria::new`] to allow any number
 /// of guesses (`0..=u32::MAX`). Optionally enforces guess-count bounds
-/// ([`HuntCriteria::with_min_guesses`], [`HuntCriteria::with_max_guesses`]),
-/// per-[`DifficultyLevel`] wave/inference bounds ([`HuntCriteria::with_min_waves`],
-/// [`HuntCriteria::with_max_waves`], [`HuntCriteria::with_min_inferences`],
-/// [`HuntCriteria::with_max_inferences`]), and [`InferenceStats::difficulty_score`] bounds
-/// ([`HuntCriteria::with_min_difficulty_score`], [`HuntCriteria::with_max_difficulty_score`]).
+/// ([`HuntCriteria::with_guesses`]), per-[`DifficultyLevel`] wave/inference bounds
+/// ([`HuntCriteria::with_waves`], [`HuntCriteria::with_inferences`]), and
+/// [`InferenceStats::difficulty_score`] bounds ([`HuntCriteria::with_difficulty_score`]).
 ///
 /// # Waves vs. Inferences
 ///
-/// Each bound can be expressed either in terms of **waves** (`with_min_waves` /
-/// `with_max_waves`) or **inferences** (`with_min_inferences` / `with_max_inferences`):
+/// Each bound can be expressed either in terms of **waves** ([`HuntCriteria::with_waves`]) or
+/// **inferences** ([`HuntCriteria::with_inferences`]):
 ///
 /// - **Waves** ([`InferenceStats::wave_count`]) count how many solver escalation passes at a given
 ///   [`DifficultyLevel`] produced at least one deduction.
 /// - **Inferences** count the total number of individual cells deduced (safe or mine) at that
 ///   [`DifficultyLevel`].
 ///
-/// In general, prefer the **wave** bounds (`with_min_waves` / `with_max_waves`):
+/// In general, prefer the **wave** bounds (`with_waves`):
 ///
 /// - **A single deduction step can resolve multiple cells at once.** One `Pair`, `Complex`,
 ///   `EndgameMineCount`, or `MineCount` pass can deduce several cells simultaneously (for example,
@@ -60,9 +59,9 @@ pub enum HuntStrategy {
 ///   weighted escalation waves rather than raw cell counts, so wave bounds correlate much more
 ///   closely with perceived puzzle difficulty and score bounds.
 ///
-/// Note that for a zero upper bound (`0`), `with_max_waves(level, 0)` and
-/// `with_max_inferences(level, 0)` are equivalent—neither allows any deduction at `level`—though
-/// `with_max_waves` keeps your criteria consistent with `with_min_waves`.
+/// Note that for a zero upper bound (`..=0`), `with_waves(level, ..=0)` and
+/// `with_inferences(level, ..=0)` are equivalent—neither allows any deduction at `level`—though
+/// `with_waves` keeps your criteria consistent with other wave bounds.
 ///
 /// # Examples
 ///
@@ -72,9 +71,9 @@ pub enum HuntStrategy {
 /// // No-guess board with at least 2 Pair waves, at most 1 Complex wave,
 /// // and no MineCount waves:
 /// let criteria = HuntCriteria::no_guess()
-///     .with_min_waves(DifficultyLevel::Pair, 2)
-///     .with_max_waves(DifficultyLevel::Complex, 1)
-///     .with_max_waves(DifficultyLevel::MineCount, 0);
+///     .with_waves(DifficultyLevel::Pair, 2..)
+///     .with_waves(DifficultyLevel::Complex, ..=1)
+///     .with_waves(DifficultyLevel::MineCount, ..=0);
 /// assert_eq!(criteria.min_waves(DifficultyLevel::Pair), 2);
 /// assert_eq!(criteria.max_waves(DifficultyLevel::Complex), 1);
 /// ```
@@ -97,7 +96,7 @@ impl HuntCriteria {
     /// Creates unbounded hunt criteria allowing any number of guesses (`0..=u32::MAX`) and
     /// imposing no per-level inference, wave, or difficulty score thresholds.
     ///
-    /// Use [`HuntCriteria::no_guess`] (or [`HuntCriteria::with_max_guesses`] with `0`) to require
+    /// Use [`HuntCriteria::no_guess`] (or [`HuntCriteria::with_guesses`] with `..=0`) to require
     /// boards that are completely solvable without guessing.
     #[inline]
     pub const fn new() -> Self {
@@ -119,26 +118,21 @@ impl HuntCriteria {
     /// inference or wave thresholds.
     #[inline]
     pub const fn no_guess() -> Self {
-        Self::new().with_max_guesses(0)
+        let mut criteria = Self::new();
+        criteria.max_guesses = 0;
+        criteria
     }
 
-    /// Requires at least `min` guesses when solving the board from the configured starting
-    /// position.
+    /// Requires the number of guesses when solving the board from the configured starting position
+    /// to fall within `range`.
     ///
-    /// Note that [`HuntCriteria::no_guess`] sets `max_guesses` to `0`; if starting from
-    /// `no_guess()`, also raise [`HuntCriteria::with_max_guesses`] (or start from
-    /// [`HuntCriteria::new`]).
+    /// A guess is any move required after logical solving stalls (including any move beyond the
+    /// solver's deduction depth or limits, even if a deeper solver pass could have deduced it).
+    /// Setting `..=0` requires a no-guess board (equivalent to [`HuntCriteria::no_guess`]).
     #[inline]
-    pub const fn with_min_guesses(mut self, min: u32) -> Self {
+    pub fn with_guesses(mut self, range: impl RangeBounds<u32>) -> Self {
+        let (min, max) = resolve_u32_range(range);
         self.min_guesses = min;
-        self
-    }
-
-    /// Allows at most `max` guesses when solving the board from the configured starting position.
-    ///
-    /// Setting `max` to `0` requires a no-guess board (equivalent to [`HuntCriteria::no_guess`]).
-    #[inline]
-    pub const fn with_max_guesses(mut self, max: u32) -> Self {
         self.max_guesses = max;
         self
     }
@@ -155,35 +149,29 @@ impl HuntCriteria {
         self.max_guesses
     }
 
-    /// Requires at least `min` cell inferences (safe + mine) at `level` while solving the board
-    /// from the configured starting position.
+    /// Requires the number of cell inferences (safe + mine) at `level` while solving the board
+    /// from the configured starting position to fall within `range`.
     #[inline]
-    pub const fn with_min_inferences(mut self, level: DifficultyLevel, min: u32) -> Self {
-        self.min_inferences[level.index()] = min;
+    pub fn with_inferences(
+        mut self,
+        level: DifficultyLevel,
+        range: impl RangeBounds<u32>,
+    ) -> Self {
+        let (min, max) = resolve_u32_range(range);
+        let idx = level.index();
+        self.min_inferences[idx] = min;
+        self.max_inferences[idx] = max;
         self
     }
 
-    /// Requires at most `max` cell inferences (safe + mine) at `level` while solving the board
-    /// from the configured starting position.
+    /// Requires the number of solver escalation waves at `level` while solving the board from the
+    /// configured starting position to fall within `range`.
     #[inline]
-    pub const fn with_max_inferences(mut self, level: DifficultyLevel, max: u32) -> Self {
-        self.max_inferences[level.index()] = max;
-        self
-    }
-
-    /// Requires at least `min` solver escalation waves at `level` while solving the board from the
-    /// configured starting position.
-    #[inline]
-    pub const fn with_min_waves(mut self, level: DifficultyLevel, min: u32) -> Self {
-        self.min_waves[level.index()] = min;
-        self
-    }
-
-    /// Requires at most `max` solver escalation waves at `level` while solving the board from the
-    /// configured starting position.
-    #[inline]
-    pub const fn with_max_waves(mut self, level: DifficultyLevel, max: u32) -> Self {
-        self.max_waves[level.index()] = max;
+    pub fn with_waves(mut self, level: DifficultyLevel, range: impl RangeBounds<u32>) -> Self {
+        let (min, max) = resolve_u32_range(range);
+        let idx = level.index();
+        self.min_waves[idx] = min;
+        self.max_waves[idx] = max;
         self
     }
 
@@ -213,17 +201,14 @@ impl HuntCriteria {
         self.max_waves[level.index()]
     }
 
-    /// Requires the board's [`InferenceStats::difficulty_score`] to be at least `score`.
+    /// Requires the board's [`InferenceStats::difficulty_score`] to fall within `range`.
+    ///
+    /// Exclusive bounds are treated identically to inclusive bounds.
     #[inline]
-    pub const fn with_min_difficulty_score(mut self, score: f64) -> Self {
-        self.min_difficulty_score = Some(score);
-        self
-    }
-
-    /// Requires the board's [`InferenceStats::difficulty_score`] to be at most `score`.
-    #[inline]
-    pub const fn with_max_difficulty_score(mut self, score: f64) -> Self {
-        self.max_difficulty_score = Some(score);
+    pub fn with_difficulty_score(mut self, range: impl RangeBounds<f64>) -> Self {
+        let (min, max) = resolve_f64_range(range);
+        self.min_difficulty_score = min;
+        self.max_difficulty_score = max;
         self
     }
 
@@ -369,6 +354,40 @@ impl Default for HuntCriteria {
     fn default() -> Self {
         Self::no_guess()
     }
+}
+
+#[inline]
+fn resolve_u32_range(range: impl RangeBounds<u32>) -> (u32, u32) {
+    let min = match range.start_bound() {
+        Bound::Included(&n) => n,
+        Bound::Excluded(&n) => n.saturating_add(1),
+        Bound::Unbounded => 0,
+    };
+    let max = match range.end_bound() {
+        Bound::Included(&n) => n,
+        Bound::Excluded(&n) => {
+            if n == 0 {
+                // Empty range (e.g. `0..0`): force min > max so validation rejects it.
+                return (1, 0);
+            }
+            n - 1
+        }
+        Bound::Unbounded => u32::MAX,
+    };
+    (min, max)
+}
+
+#[inline]
+fn resolve_f64_range(range: impl RangeBounds<f64>) -> (Option<f64>, Option<f64>) {
+    let min = match range.start_bound() {
+        Bound::Included(&x) | Bound::Excluded(&x) => Some(x),
+        Bound::Unbounded => None,
+    };
+    let max = match range.end_bound() {
+        Bound::Included(&x) | Bound::Excluded(&x) => Some(x),
+        Bound::Unbounded => None,
+    };
+    (min, max)
 }
 
 /// A generated Minesweeper [`Board`] satisfying a [`BoardHunter`]'s criteria, paired with hunt
@@ -1542,8 +1561,8 @@ mod tests {
     #[test]
     fn test_hunt_criteria_min_inferences_by_level_and_validation() {
         let criteria = HuntCriteria::no_guess()
-            .with_min_inferences(DifficultyLevel::Pair, 4)
-            .with_min_inferences(DifficultyLevel::Complex, 2);
+            .with_inferences(DifficultyLevel::Pair, 4..)
+            .with_inferences(DifficultyLevel::Complex, 2..);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Basic), 0);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 2);
@@ -1561,7 +1580,7 @@ mod tests {
         // Requesting TripleLinear automatically enables Detailed attribution granularity during
         // hunting.
         let triple_criteria =
-            HuntCriteria::no_guess().with_min_inferences(DifficultyLevel::TripleLinear, 1);
+            HuntCriteria::no_guess().with_inferences(DifficultyLevel::TripleLinear, 1..);
         assert_eq!(
             triple_criteria.level_granularity(),
             LevelGranularity::Detailed
@@ -1586,11 +1605,11 @@ mod tests {
         let board_c = relaxed.hunt(start, 42u64).unwrap();
         assert_eq!(board_c, board_a);
 
-        // `with_max_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
+        // `with_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
         // and triggers Detailed granularity when bounding TripleLinear / TripleCoupled.
         let capped_criteria = HuntCriteria::no_guess()
-            .with_max_inferences(DifficultyLevel::MineCount, 0)
-            .with_max_inferences(DifficultyLevel::Complex, 4);
+            .with_inferences(DifficultyLevel::MineCount, ..=0)
+            .with_inferences(DifficultyLevel::Complex, ..=4);
         assert_eq!(
             capped_criteria.max_inferences(DifficultyLevel::MineCount),
             0
@@ -1601,7 +1620,7 @@ mod tests {
         );
         assert_eq!(
             HuntCriteria::no_guess()
-                .with_max_inferences(DifficultyLevel::TripleCoupled, 0)
+                .with_inferences(DifficultyLevel::TripleCoupled, ..=0)
                 .level_granularity(),
             LevelGranularity::Detailed
         );
@@ -1624,26 +1643,23 @@ mod tests {
         // `min > max` returns `SolverError::InvalidSpec` instead of looping forever.
         let mut invalid_range = BoardHunter::new(
             BoardConfig::BEGINNER,
-            HuntCriteria::no_guess()
-                .with_min_inferences(DifficultyLevel::Pair, 3)
-                .with_max_inferences(DifficultyLevel::Pair, 2),
+            HuntCriteria::no_guess().with_inferences(DifficultyLevel::Pair, 3..=2),
         );
         assert!(matches!(
             invalid_range.hunt(Point::new(4, 4), 0u64),
             Err(SolverError::InvalidSpec { .. })
         ));
 
-        // `with_min_waves` / `with_max_waves` bound escalation wave counts and validate
-        // `min_waves > max_waves`.
+        // `with_waves` bounds escalation wave counts and validates `min_waves > max_waves`.
         let wave_criteria = HuntCriteria::no_guess()
-            .with_min_waves(DifficultyLevel::Pair, 1)
-            .with_max_waves(DifficultyLevel::MineCount, 0);
+            .with_waves(DifficultyLevel::Pair, 1..)
+            .with_waves(DifficultyLevel::MineCount, ..=0);
         assert_eq!(wave_criteria.min_waves(DifficultyLevel::Pair), 1);
         assert_eq!(wave_criteria.max_waves(DifficultyLevel::MineCount), 0);
         assert_eq!(wave_criteria.max_waves(DifficultyLevel::Basic), u32::MAX);
         assert_eq!(
             HuntCriteria::no_guess()
-                .with_min_waves(DifficultyLevel::Bifurcation, 1)
+                .with_waves(DifficultyLevel::Bifurcation, 1..)
                 .level_granularity(),
             LevelGranularity::Detailed
         );
@@ -1663,9 +1679,7 @@ mod tests {
         );
         let mut invalid_wave_range = BoardHunter::new(
             BoardConfig::BEGINNER,
-            HuntCriteria::no_guess()
-                .with_min_waves(DifficultyLevel::Pair, 2)
-                .with_max_waves(DifficultyLevel::Pair, 1),
+            HuntCriteria::no_guess().with_waves(DifficultyLevel::Pair, 2..=1),
         );
         assert!(matches!(
             invalid_wave_range.hunt(Point::new(4, 4), 0u64),
@@ -1677,8 +1691,8 @@ mod tests {
         let mut too_high = BoardHunter::new(
             BoardConfig::new(4, 4, 1),
             HuntCriteria::no_guess()
-                .with_min_inferences(DifficultyLevel::Pair, 5)
-                .with_min_inferences(DifficultyLevel::Complex, 3),
+                .with_inferences(DifficultyLevel::Pair, 5..)
+                .with_inferences(DifficultyLevel::Complex, 3..),
         );
         assert_eq!(
             too_high.hunt(Point::new(1, 1), 0u64),
@@ -1691,8 +1705,8 @@ mod tests {
 
         too_high.set_criteria(
             HuntCriteria::no_guess()
-                .with_min_inferences(DifficultyLevel::Pair, u32::MAX)
-                .with_min_inferences(DifficultyLevel::Complex, 1),
+                .with_inferences(DifficultyLevel::Pair, u32::MAX..)
+                .with_inferences(DifficultyLevel::Complex, 1..),
         );
         assert_eq!(
             too_high.hunt(Point::new(1, 1), 0u64),
@@ -1706,7 +1720,7 @@ mod tests {
         // Zero mines flood-fills the whole board with 0 inferences, so any >0 requirement fails.
         let mut zero_mines = BoardHunter::new(
             BoardConfig::new(4, 4, 0),
-            HuntCriteria::no_guess().with_min_inferences(DifficultyLevel::Basic, 1),
+            HuntCriteria::no_guess().with_inferences(DifficultyLevel::Basic, 1..),
         );
         assert_eq!(
             zero_mines.hunt(Point::new(0, 0), 0u64),
@@ -1788,9 +1802,7 @@ mod tests {
 
     #[test]
     fn test_hunt_criteria_min_max_difficulty_score() {
-        let criteria = HuntCriteria::no_guess()
-            .with_min_difficulty_score(1.0)
-            .with_max_difficulty_score(10.0);
+        let criteria = HuntCriteria::no_guess().with_difficulty_score(1.0..=10.0);
         assert_eq!(criteria.min_difficulty_score(), Some(1.0));
         assert_eq!(criteria.max_difficulty_score(), Some(10.0));
         assert_eq!(criteria.level_granularity(), LevelGranularity::Detailed);
@@ -1803,9 +1815,7 @@ mod tests {
 
         let mut invalid = BoardHunter::new(
             BoardConfig::BEGINNER,
-            HuntCriteria::no_guess()
-                .with_min_difficulty_score(10.0)
-                .with_max_difficulty_score(5.0),
+            HuntCriteria::no_guess().with_difficulty_score(10.0..=5.0),
         );
         assert!(matches!(
             invalid.hunt(Point::new(4, 4), 0u64),
@@ -1813,8 +1823,8 @@ mod tests {
         ));
 
         for nan_criteria in [
-            HuntCriteria::no_guess().with_min_difficulty_score(f64::NAN),
-            HuntCriteria::no_guess().with_max_difficulty_score(f64::NAN),
+            HuntCriteria::no_guess().with_difficulty_score(f64::NAN..),
+            HuntCriteria::no_guess().with_difficulty_score(..=f64::NAN),
         ] {
             let mut nan_hunter = BoardHunter::new(BoardConfig::BEGINNER, nan_criteria);
             assert!(matches!(
@@ -1872,10 +1882,10 @@ mod tests {
         assert_eq!(no_guess.min_guesses(), 0);
         assert_eq!(no_guess.max_guesses(), 0);
 
-        // Invalid: min_guesses > max_guesses (including starting from no_guess without raising max).
+        // Invalid: min_guesses > max_guesses (including empty exclusive range `0..0`).
         for bad_criteria in [
-            HuntCriteria::no_guess().with_min_guesses(1),
-            HuntCriteria::new().with_min_guesses(3).with_max_guesses(2),
+            HuntCriteria::new().with_guesses(0..0),
+            HuntCriteria::new().with_guesses(3..=2),
         ] {
             let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, bad_criteria);
             assert!(matches!(
@@ -1885,7 +1895,7 @@ mod tests {
         }
 
         // Hunt a board requiring between 1 and 2 guesses on Intermediate (16x16/40).
-        let criteria = HuntCriteria::new().with_min_guesses(1).with_max_guesses(2);
+        let criteria = HuntCriteria::new().with_guesses(1..=2);
         let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
         let board = hunter.hunt(Point::new(8, 8), 19u64).unwrap();
         assert!(
@@ -1899,8 +1909,7 @@ mod tests {
     #[test]
     fn test_hunt_criteria_guesses_with_guided_repair() {
         let criteria = HuntCriteria::new()
-            .with_min_guesses(1)
-            .with_max_guesses(1)
+            .with_guesses(1..=1)
             .with_strategy(HuntStrategy::GuidedRepair);
         let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
         let board = hunter.hunt(Point::new(8, 8), 77u64).unwrap();

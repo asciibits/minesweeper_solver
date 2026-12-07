@@ -62,7 +62,7 @@ fn bench_hunt_no_guess_expert_25_boards_guided_repair(b: &mut Bencher) {
 fn bench_hunt_hard_expert_2_boards_guided_repair(b: &mut Bencher) {
     let board_count = 2;
     let hunt_strategy = HuntCriteria::no_guess()
-        .with_min_difficulty_score(7.0)
+        .with_difficulty_score(7.0..)
         .with_strategy(HuntStrategy::GuidedRepair);
     let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, hunt_strategy, board_count);
     let rate = 100.0 * found as f64 / attempts as f64;
