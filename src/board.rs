@@ -511,6 +511,26 @@ impl Board {
         Ok(())
     }
 
+    pub(crate) fn swap_mine(&mut self, mine_pt: Point, safe_pt: Point) {
+        let dims = self.dimensions();
+        let mine_idx = dims.cell_idx(mine_pt) as usize;
+        let safe_idx = dims.cell_idx(safe_pt) as usize;
+        debug_assert!(self.cells[mine_idx].is_mine());
+        debug_assert!(!self.cells[safe_idx].is_mine() && !self.cells[safe_idx].is_wall());
+
+        self.cells[mine_idx] = MineOrCount::UNCOMPUTED_SAFE;
+        self.cells[safe_idx] = MineOrCount::MINE;
+
+        for pt in [mine_pt, safe_pt] {
+            for dir in DirectionSet::all_neighbors(pt, dims) {
+                let n_idx = dims.cell_idx(pt.neighbor(dir)) as usize;
+                if !self.cells[n_idx].is_mine() && !self.cells[n_idx].is_wall() {
+                    self.cells[n_idx] = MineOrCount::UNCOMPUTED_SAFE;
+                }
+            }
+        }
+    }
+
     pub(crate) fn validate_zero_region(
         dimensions: Dimensions,
         mine_count: u32,

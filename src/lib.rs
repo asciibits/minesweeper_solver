@@ -77,7 +77,7 @@ pub use cell::api::{
 };
 pub use game::Game;
 pub use grid::{BoardConfig, Dimensions, Point};
-pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
+pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntStrategy, HuntedBoard};
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
