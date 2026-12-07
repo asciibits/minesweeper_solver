@@ -272,6 +272,18 @@ pub(crate) mod api {
 
         /// Composite human-effort difficulty score based on non-`Basic` escalation waves weighted
         /// by tier and normalized per 100 playable cells.
+        ///
+        /// Because the score is normalized per 100 playable cells, it is most directly comparable
+        /// across boards of the same dimensions and mine count. As a rough guide for standard
+        /// no-guess boards (`9×9/10`, `16×16/40`, `30×16/99`):
+        /// - **Easy (`0.0` – `2.0`)**: Mostly `Basic` deductions with at most 1–2 `Pair` or
+        ///   `EndgameMineCount` waves.
+        /// - **Average (`2.0` – `6.0`)**: Multiple `Pair` waves and occasional `TripleLinear` /
+        ///   `TripleCoupled` steps.
+        /// - **Hard (`6.0` – `15.0`)**: Repeated `TripleLinear` / `TripleCoupled` waves,
+        ///   `Bifurcation`, or `MineCount` deductions.
+        /// - **Insane (`> 15.0`)**: Dense chains of `Bifurcation`, `MineCount`, and `Complex`
+        ///   waves.
         #[inline]
         pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
             let weighted_waves = self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.0
