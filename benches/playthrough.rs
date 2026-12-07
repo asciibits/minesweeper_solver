@@ -288,7 +288,7 @@ fn create_prepared_board(board: &mut Board, seed: u64, board_config: BoardConfig
 }
 
 fn bench_replay(b: &mut Bencher, label: &str, game_count: u64, board_config: BoardConfig) {
-    let mut reusable_board = Board::empty(board_config.dimensions).unwrap();
+    let mut reusable_board = Board::empty(board_config.dimensions);
     let boards: Vec<PreparedBoard> = (0..game_count)
         .map(|seed| create_prepared_board(&mut reusable_board, seed, board_config))
         .collect();
@@ -296,7 +296,7 @@ fn bench_replay(b: &mut Bencher, label: &str, game_count: u64, board_config: Boa
 
     let mut preview_stats = WinLossStats::default();
     for board in &boards {
-        let mut field = MineField::with_mine_count(board_config).unwrap();
+        let mut field = MineField::with_mine_count(board_config);
         preview_stats.record(play_board(
             &mut field,
             board,
@@ -309,7 +309,7 @@ fn bench_replay(b: &mut Bencher, label: &str, game_count: u64, board_config: Boa
     b.iter(|| {
         let mut stats = WinLossStats::default();
         for board in &boards {
-            let mut field = MineField::with_mine_count(board_config).unwrap();
+            let mut field = MineField::with_mine_count(board_config);
             stats.record(play_board(
                 &mut field,
                 board,

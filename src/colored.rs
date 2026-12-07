@@ -231,7 +231,7 @@ mod tests {
         }
 
         // Empty-interior height (0 rows would fail MineField::new, so test minimum 1x1)
-        let small = MineField::new(Dimensions::new(1, 1)).unwrap();
+        let small = MineField::new(Dimensions::new(1, 1));
         let small_colored = small.colored().to_string();
         assert!(small_colored.contains("   1 "));
     }

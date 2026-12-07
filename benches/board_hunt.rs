@@ -10,8 +10,7 @@ const EXPERT_START: Point = Point::new(15, 8);
 const HUNT_SEED: u64 = 0;
 
 fn hunt_no_guess_boards(seed: u64, target_boards: usize) -> (usize, u64) {
-    let mut hunter =
-        BoardHunter::no_guess(BoardConfig::EXPERT).expect("valid expert hunt dimensions");
+    let mut hunter = BoardHunter::no_guess(BoardConfig::EXPERT);
     let mut state = seed;
     let mut total_attempts = 0u64;
 

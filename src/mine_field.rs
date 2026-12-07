@@ -59,7 +59,7 @@ use crate::{
 /// ```
 /// use minesweeper_solver::MineField;
 ///
-/// let mut field = MineField::with_mine_count(minesweeper_solver::BoardConfig::new(3, 2, 1)).unwrap();
+/// let mut field = MineField::with_mine_count(minesweeper_solver::BoardConfig::new(3, 2, 1));
 /// field.update_with_spec("1..\n...");
 ///
 /// // 1. Try fast logical deductions without probabilities first:
@@ -282,7 +282,7 @@ impl Iterator for FrontierIter<'_> {
 impl MineField {
     /// Creates a new [`MineField`] with the given dimensions and no total mine count constraint.
     ///
-    /// All cells are initialized to [CellValue::Unknown`](crate::CellValue::Unknown).
+    /// All cells are initialized to [`CellValue::Unknown`](crate::CellValue::Unknown).
     ///
     /// # Errors
     ///
@@ -290,8 +290,17 @@ impl MineField {
     ///   0`.
     /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
     ///   supported grid limit.
-    pub fn new(dimensions: Dimensions) -> Result<MineField, SolverError> {
+    pub fn try_new(dimensions: Dimensions) -> Result<MineField, SolverError> {
         Self::new_helper(dimensions, None)
+    }
+
+    /// Creates a new [`MineField`] with the given dimensions and no total mine count constraint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dimensions` fails [`Self::try_new`] validation.
+    pub fn new(dimensions: Dimensions) -> MineField {
+        Self::try_new(dimensions).unwrap()
     }
 
     /// Creates a new [`MineField`] with the given [`BoardConfig`] (dimensions and total mine
@@ -305,8 +314,18 @@ impl MineField {
     /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
     ///   supported grid limit.
     /// * Returns [`SolverError::MineCountTooLarge`] if `config.mine_count > config.area()`.
-    pub fn with_mine_count(config: BoardConfig) -> Result<MineField, SolverError> {
+    pub fn try_with_mine_count(config: BoardConfig) -> Result<MineField, SolverError> {
         Self::new_helper(config.dimensions, Some(config.mine_count))
+    }
+
+    /// Creates a new [`MineField`] with the given [`BoardConfig`] (dimensions and total mine
+    /// count).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config` fails [`Self::try_with_mine_count`] validation.
+    pub fn with_mine_count(config: BoardConfig) -> MineField {
+        Self::try_with_mine_count(config).unwrap()
     }
     /// Validates board dimensions (accounting for border `WALL` padding) and optional `mine_count`.
     pub(crate) fn validate_config(
@@ -717,7 +736,7 @@ impl MineField {
     ///
     /// ```
     /// # use minesweeper_solver::{Cell, CellValue, DifficultyLevel, InferredValue, MineField, Point};
-    /// let mut field = MineField::new(minesweeper_solver::Dimensions::new(3, 1)).unwrap();
+    /// let mut field = MineField::new(minesweeper_solver::Dimensions::new(3, 1));
     /// field
     ///     .set_cells([
     ///         Cell { point: Point::new(0, 0), value: CellValue::Mine },
@@ -4092,7 +4111,7 @@ mod tests {
 
     #[test]
     fn test_new_minefield_validation() {
-        let field = MineField::new(Dimensions::new(10, 10)).expect("valid field");
+        let field = MineField::new(Dimensions::new(10, 10));
         assert_eq!(field.dimensions(), Dimensions::new(10, 10));
         assert_eq!(field.unknown_count(), 100);
         assert_eq!(
@@ -4101,31 +4120,31 @@ mod tests {
         );
 
         // AreaTooLarge (both saturating overflow and exact MAX_SIZE boundary)
-        let err = MineField::new(Dimensions::new(u32::MAX, u32::MAX)).unwrap_err();
+        let err = MineField::try_new(Dimensions::new(u32::MAX, u32::MAX)).unwrap_err();
         assert!(matches!(err, SolverError::AreaTooLarge { .. }));
         assert!(err.to_string().contains("must be below"));
         let dimensions = Dimensions::new(MAX_SIZE, 1);
         assert_eq!(
-            MineField::new(dimensions).unwrap_err(),
+            MineField::try_new(dimensions).unwrap_err(),
             SolverError::AreaTooLarge { dimensions }
         );
 
         // MineCountTooLarge
         let board_config = BoardConfig::new(4, 4, 17);
-        let err = MineField::with_mine_count(board_config).unwrap_err();
+        let err = MineField::try_with_mine_count(board_config).unwrap_err();
         assert_eq!(err, SolverError::MineCountTooLarge { board_config });
         assert!(err.to_string().contains("must be less than or equal to"));
 
         // 0x0 field rejected as AreaTooSmall
         assert!(matches!(
-            MineField::new(Dimensions::new(0, 0)),
+            MineField::try_new(Dimensions::new(0, 0)),
             Err(SolverError::AreaTooSmall)
         ));
     }
 
     #[test]
     fn test_set_cell_out_of_bounds() {
-        let mut field = MineField::new(Dimensions::new(3, 3)).unwrap();
+        let mut field = MineField::new(Dimensions::new(3, 3));
         let err = field
             .set_cell(UserCell {
                 point: Point { x: 3, y: 0 },
@@ -4153,14 +4172,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "out of bounds")]
     fn test_update_x_out_of_bounds_panics() {
-        let mut field = MineField::new(Dimensions::new(2, 2)).unwrap();
+        let mut field = MineField::new(Dimensions::new(2, 2));
         field.update_with_spec("..1");
     }
 
     #[test]
     #[should_panic(expected = "out of bounds")]
     fn test_update_y_out_of_bounds_panics() {
-        let mut field = MineField::new(Dimensions::new(2, 2)).unwrap();
+        let mut field = MineField::new(Dimensions::new(2, 2));
         field.update_with_spec("..\n..\n1");
     }
 
@@ -4782,15 +4801,15 @@ mod tests {
     #[test]
     fn test_1x1_and_zero_dimension_boards() {
         assert!(matches!(
-            MineField::new(Dimensions::new(5, 0)),
+            MineField::try_new(Dimensions::new(5, 0)),
             Err(SolverError::AreaTooSmall)
         ));
         assert!(matches!(
-            MineField::new(Dimensions::new(0, 5)),
+            MineField::try_new(Dimensions::new(0, 5)),
             Err(SolverError::AreaTooSmall)
         ));
 
-        let single_mine = MineField::with_mine_count(BoardConfig::new(1, 1, 1)).unwrap();
+        let single_mine = MineField::with_mine_count(BoardConfig::new(1, 1, 1));
         assert_eq!(single_mine.mine_count(), Some(1));
         assert_eq!(single_mine.dimensions(), Dimensions::new(1, 1));
         assert!(single_mine.is_won());
@@ -4927,7 +4946,7 @@ mod tests {
 
     #[test]
     fn test_set_cell_updates_board_and_infers() {
-        let mut field = MineField::new(Dimensions::new(3, 1)).unwrap();
+        let mut field = MineField::new(Dimensions::new(3, 1));
         field
             .set_cell(UserCell {
                 point: Point { x: 0, y: 0 },
@@ -5008,7 +5027,7 @@ mod tests {
 
     #[test]
     fn test_cell_out_of_bounds_panics() {
-        let field = MineField::new(Dimensions::new(2, 2)).unwrap();
+        let field = MineField::new(Dimensions::new(2, 2));
         assert!(std::panic::catch_unwind(|| field.cell(Point { x: 2, y: 0 })).is_err());
         assert!(std::panic::catch_unwind(|| field.cell(Point { x: 0, y: 2 })).is_err());
     }
@@ -5457,7 +5476,7 @@ mod tests {
     fn test_partition_mine_probabilities_large_board_no_overflow() {
         // 100x100 with 1806 mines produces huge C(U_out, R - s) combinatorics; verify log2 DP
         // stays finite and matches expected ~18% remaining density weighting.
-        let mut field = MineField::with_mine_count(BoardConfig::new(100, 100, 1806)).unwrap();
+        let mut field = MineField::with_mine_count(BoardConfig::new(100, 100, 1806));
         field
             .set_cells([
                 UserCell {
@@ -5916,7 +5935,7 @@ mod tests {
     fn test_minefield_counts_and_is_won() {
         // With mine_count set: unflagged exterior mines still count as won once all safe cells are
         // opened.
-        let mut field = MineField::with_mine_count(BoardConfig::new(3, 1, 1)).unwrap();
+        let mut field = MineField::with_mine_count(BoardConfig::new(3, 1, 1));
         assert_eq!(field.opened_count(), 0);
         assert_eq!(field.unknown_count(), 3);
         assert!(!field.is_won());
@@ -5943,8 +5962,7 @@ mod tests {
         // Even with an isolated exterior mine that has never been inferred/flagged, opening all
         // safe cells wins (`4x1` with 2 mines: `(2, 0)` is flagged by count cell `1`, while `(3,
         // 0)` stays `UNKNOWN`).
-        let mut with_unflagged_mine =
-            MineField::with_mine_count(BoardConfig::new(4, 1, 2)).unwrap();
+        let mut with_unflagged_mine = MineField::with_mine_count(BoardConfig::new(4, 1, 2));
         with_unflagged_mine
             .set_cells([
                 UserCell {
@@ -5965,7 +5983,7 @@ mod tests {
         assert_all_invariants(&with_unflagged_mine);
 
         // Un-opened CLEARED cells do not count as won until opened.
-        let mut pending_cleared = MineField::with_mine_count(BoardConfig::new(3, 1, 1)).unwrap();
+        let mut pending_cleared = MineField::with_mine_count(BoardConfig::new(3, 1, 1));
         pending_cleared
             .set_cells([UserCell {
                 point: Point::new(0, 0),
@@ -5986,7 +6004,7 @@ mod tests {
         assert_all_invariants(&unbounded);
 
         // Interior walls reduce playable non-mine cells accurately.
-        let mut walled = MineField::with_mine_count(BoardConfig::new(3, 1, 1)).unwrap();
+        let mut walled = MineField::with_mine_count(BoardConfig::new(3, 1, 1));
         walled.update_with_spec("0@.");
         assert_eq!(walled.opened_count(), 1);
         assert_eq!(walled.unknown_count(), 1);
@@ -5995,7 +6013,7 @@ mod tests {
         assert_all_invariants(&walled);
 
         // Contradictory opened cells never report is_won.
-        let mut invalid = MineField::with_mine_count(BoardConfig::new(2, 1, 1)).unwrap();
+        let mut invalid = MineField::with_mine_count(BoardConfig::new(2, 1, 1));
         invalid
             .set_cells([UserCell {
                 point: Point::new(0, 0),
@@ -6010,7 +6028,7 @@ mod tests {
         // 4x2 board with `Opened(1)` at (0, 0) and 3 total mines:
         // Frontier unknowns touching (0, 0): {(1, 0), (0, 1), (1, 1)} (partition has 1 mine).
         // Exterior unknowns: {(2, 0), (3, 0), (2, 1), (3, 1)} (4 cells sharing 2 mines => 0.5).
-        let mut field = MineField::with_mine_count(BoardConfig::new(4, 2, 3)).unwrap();
+        let mut field = MineField::with_mine_count(BoardConfig::new(4, 2, 3));
         field.update_with_spec("1");
         assert_eq!(field.exterior_probability(), CellProbability::NotCalculated);
         let expected_exterior = vec![
@@ -6178,7 +6196,7 @@ mod tests {
         );
 
         // All-walls board has 0 playable cells and is immediately won with empty exterior.
-        let mut all_walls = MineField::with_mine_count(BoardConfig::new(2, 2, 0)).unwrap();
+        let mut all_walls = MineField::with_mine_count(BoardConfig::new(2, 2, 0));
         all_walls.update_with_spec("@@\n@@");
         assert_eq!(all_walls.wall_count(), 4);
         assert_eq!(all_walls.unknown_count(), 0);
@@ -7342,7 +7360,7 @@ mod tests {
 
         // 2. Differential property check across 60 seeded boards: `Detailed` and `Fast` deduce the
         //    exact same safe and mine sets, and every deduction is 100% sound against ground truth.
-        let mut game = Game::empty(Dimensions::new(12, 8)).unwrap();
+        let mut game = Game::empty(Dimensions::new(12, 8));
         for seed in 0..60u64 {
             let start = Point::new((seed as u32) % 12, ((seed >> 4) as u32) % 8);
             game.reset_random(20, StartConstraint::ZeroRegion(start), seed)

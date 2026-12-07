@@ -11,7 +11,7 @@ use test::Bencher;
 
 fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
-    let mut builder = Game::empty(Dimensions::new(width, height)).unwrap();
+    let mut builder = Game::empty(Dimensions::new(width, height));
     let mut seed = 0u64;
     while boards.len() < count {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -112,8 +112,7 @@ fn create_random_strip_boards(
         let mut builder = Game::from_points(
             Dimensions::new(width, height),
             candidates[..mine_count as usize].iter().copied(),
-        )
-        .unwrap();
+        );
         // Rows 0 and 1 are mine-free, so expanding (0, 0) reveals the full top strip plus any
         // connected zero pockets extending into rows 2+.
         builder.expand_points([Point { x: 0, y: 0 }]);
@@ -135,7 +134,7 @@ fn create_midgame_dense_boards(
     min_frontier_unknowns: usize,
 ) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
-    let mut game = Game::empty(Dimensions::new(width, height)).unwrap();
+    let mut game = Game::empty(Dimensions::new(width, height));
     let mut seed = 0u64;
 
     while boards.len() < count {
@@ -263,7 +262,7 @@ fn create_u128_strip_boards(count: usize, width: u32, height: u32) -> Vec<MineFi
             }
         }
 
-        let mut builder = Game::from_points(Dimensions::new(width, height), mines).unwrap();
+        let mut builder = Game::from_points(Dimensions::new(width, height), mines);
         builder.expand_points([Point { x: 0, y: 0 }]);
         boards.push(builder.into_mine_field());
     }

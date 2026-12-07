@@ -41,7 +41,7 @@ fn main() {
 
     let mut warmup_metrics = AggregatedMetrics::default();
     let mut warmup_validation = AggregatedMetrics::default();
-    let mut game = Game::empty(config.board_config.dimensions).unwrap();
+    let mut game = Game::empty(config.board_config.dimensions);
     for _ in 0..warmup_count {
         let seed = rng.next_u64();
         test_single_random_incremental_play_through(
