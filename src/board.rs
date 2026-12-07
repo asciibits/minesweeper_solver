@@ -385,6 +385,87 @@ impl Board {
         self.wall_count
     }
 
+    /// Computes the standard 3BV (Bechtel's Board Benchmark Value) for this board: the minimum
+    /// number of left-clicks required to reveal all safe cells without flagging or chording.
+    ///
+    /// Each 8-connected component of `Opened(0)` cells counts as 1 click (revealing the zero-region
+    /// and all adjacent non-mine, non-wall cells), and each remaining unrevealed safe cell counts as
+    /// 1 click. Interior walls (`@`) are neither safe cells nor mines and block flood-fill.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use minesweeper_solver::Board;
+    ///
+    /// // 4x3 board with one mine at (0, 0):
+    /// // * 1 0 0
+    /// // 1 1 0 0
+    /// // 0 0 0 0
+    /// // The single zero-region reveals every safe cell in 1 click.
+    /// let board = Board::from_spec("*...\n....\n....");
+    /// assert_eq!(board.bbbv(), 1);
+    /// ```
+    #[doc(alias = "3bv")]
+    pub fn bbbv(&self) -> u32 {
+        let w = self.width() as usize;
+        let h = self.height() as usize;
+        let area = w * h;
+        if area == 0 {
+            return 0;
+        }
+
+        let mut visited = vec![false; area];
+        let mut queue = Vec::new();
+        let mut clicks = 0u32;
+
+        // 1. Count 8-connected zero-regions and mark them + their safe neighbors as visited.
+        for idx in 0..area {
+            if visited[idx] || self.cell_at(idx) != MineOrCount::ZERO {
+                continue;
+            }
+            clicks += 1;
+            visited[idx] = true;
+            queue.push(idx);
+
+            while let Some(cur) = queue.pop() {
+                let cx = cur % w;
+                let cy = cur / w;
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(w - 1);
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(h - 1);
+                for ny in y_lo..=y_hi {
+                    let row_off = ny * w;
+                    for nx in x_lo..=x_hi {
+                        let n_idx = row_off + nx;
+                        if visited[n_idx] {
+                            continue;
+                        }
+                        let n_val = self.cell_at(n_idx);
+                        if !n_val.is_mine() && !n_val.is_wall() {
+                            visited[n_idx] = true;
+                            if n_val == MineOrCount::ZERO {
+                                queue.push(n_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Count each remaining non-mine, non-wall cell not adjacent to any zero-region.
+        for idx in 0..area {
+            if !visited[idx] {
+                let cell = self.cells[idx];
+                if !cell.is_mine() && !cell.is_wall() {
+                    clicks += 1;
+                }
+            }
+        }
+
+        clicks
+    }
+
     /// Returns the ground-truth [`crate::CellValue`] (`Mine`, `Wall`, or `Opened(0..=8)`) at
     /// `point`.
     ///
@@ -1085,5 +1166,42 @@ mod tests {
         assert!(std::panic::catch_unwind(|| board.cell_value(Point::new(0, 2))).is_err());
         assert!(std::panic::catch_unwind(|| board.is_mine(Point::new(3, 0))).is_err());
         assert!(std::panic::catch_unwind(|| board.is_wall(Point::new(0, 2))).is_err());
+    }
+
+    #[test]
+    fn test_board_bbbv() {
+        // 1 zero-region revealing all safe cells -> 3BV = 1
+        let single_zero = Board::from_spec("*...\n....\n....");
+        assert_eq!(single_zero.bbbv(), 1);
+
+        // Zero mines on a connected board -> 3BV = 1
+        let empty = Board::empty(Dimensions::new(4, 4));
+        assert_eq!(empty.bbbv(), 1);
+
+        // All mines -> 3BV = 0
+        let all_mines = Board::from_spec("***\n***");
+        assert_eq!(all_mines.bbbv(), 0);
+
+        // No zeros anywhere: every safe cell requires its own click.
+        // 3x3 with mine at center (1,1): 8 safe cells all Opened(1) -> 3BV = 8
+        let no_zeros = Board::from_spec("...\n.*.\n...");
+        assert_eq!(no_zeros.bbbv(), 8);
+
+        // Two disconnected zero-regions separated by a line of mines, plus 1 isolated safe cell:
+        // . . * . .   -> 0 2 * 1 0
+        // . . * . .   -> 0 3 * 2 1
+        // . . * . *   -> 0 2 * 2 *
+        // Left zero-region covers cols 0..=1 (1 click).
+        // Right zero-region at (4, 0) covers (3, 0), (3, 1), (4, 1) (1 click).
+        // Isolated (3, 2) is not adjacent to any zero (1 click).
+        // Total = 3.
+        let two_regions = Board::from_spec("..*..\n..*..\n..*.*");
+        assert_eq!(two_regions.bbbv(), 3);
+
+        // Wall separating two zero-regions (walls are neither mines nor safe):
+        // . @ .
+        // . @ .
+        let wall_split = Board::from_spec(".@.\n.@.");
+        assert_eq!(wall_split.bbbv(), 2);
     }
 }
