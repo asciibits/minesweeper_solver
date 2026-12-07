@@ -15,7 +15,7 @@
 //! use minesweeper_solver::{BoardConfig, BoardHunter, Point};
 //!
 //! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
-//! let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
+//! let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
 //! let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
 //!
 //! // Replay it on a fresh MineField until won:

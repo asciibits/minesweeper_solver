@@ -465,7 +465,7 @@ impl HuntOutcome {
 /// ```
 /// use minesweeper_solver::{BoardHunter, CellValue, Point, SolveLimits};
 ///
-/// let mut hunter = BoardHunter::no_guess(minesweeper_solver::BoardConfig::BEGINNER).unwrap();
+/// let mut hunter = BoardHunter::no_guess(minesweeper_solver::BoardConfig::BEGINNER);
 /// let hunted = hunter.hunt(Point::new(0, 0), 7u64).unwrap();
 ///
 /// assert_eq!(hunted.cell_value(hunted.start()), CellValue::Opened(0));
@@ -495,14 +495,23 @@ impl BoardHunter {
     ///
     /// Returns [`SolverError`] if `board_config.dimensions` fails board validation or
     /// `board_config.mine_count > board_config.area()`.
-    pub fn new(board_config: BoardConfig, criteria: HuntCriteria) -> Result<Self, SolverError> {
+    pub fn try_new(board_config: BoardConfig, criteria: HuntCriteria) -> Result<Self, SolverError> {
         MineField::validate_config(board_config.dimensions, Some(board_config.mine_count))?;
-        let game = Game::empty(board_config.dimensions())?;
+        let game = Game::empty(board_config.dimensions());
         Ok(Self {
             board_config,
             criteria,
             game,
         })
+    }
+
+    /// Creates a new [`BoardHunter`] for `board_config` matching `criteria`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `board_config` fails [`Self::try_new`] validation.
+    pub fn new(board_config: BoardConfig, criteria: HuntCriteria) -> Self {
+        Self::try_new(board_config, criteria).unwrap()
     }
 
     /// Creates a new [`BoardHunter`] targeting [`HuntCriteria::no_guess`] boards for `config`.
@@ -511,8 +520,18 @@ impl BoardHunter {
     ///
     /// Returns [`SolverError`] if `config` fails board validation or `mine_count > width * height`.
     #[inline]
-    pub fn no_guess(config: BoardConfig) -> Result<Self, SolverError> {
-        Self::new(config, HuntCriteria::no_guess())
+    pub fn try_no_guess(config: BoardConfig) -> Result<Self, SolverError> {
+        Self::try_new(config, HuntCriteria::no_guess())
+    }
+
+    /// Creates a new [`BoardHunter`] targeting [`HuntCriteria::no_guess`] boards for `config`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config` fails [`Self::try_no_guess`] validation.
+    #[inline]
+    pub fn no_guess(config: BoardConfig) -> Self {
+        Self::try_no_guess(config).unwrap()
     }
 
     /// Dimensions of candidate boards.
@@ -990,11 +1009,11 @@ mod tests {
 
     #[test]
     fn test_hunt_no_guess_board_is_solvable_and_deterministic() {
-        let mut hunter = BoardHunter::no_guess(BoardConfig::INTERMEDIATE).unwrap();
+        let mut hunter = BoardHunter::no_guess(BoardConfig::INTERMEDIATE);
         let start = Point::new(8, 8);
 
         let board_a = hunter.hunt(start, 123u64).unwrap();
-        let mut hunter_b = BoardHunter::no_guess(BoardConfig::INTERMEDIATE).unwrap();
+        let mut hunter_b = BoardHunter::no_guess(BoardConfig::INTERMEDIATE);
         let board_b = hunter_b.hunt(start, 123u64).unwrap();
 
         assert_eq!(board_a, board_b);
@@ -1016,11 +1035,11 @@ mod tests {
 
     #[test]
     fn test_hunt_expert_corner_and_reuse_across_starts_and_mines() {
-        let mut corner_hunter = BoardHunter::no_guess(BoardConfig::EXPERT).unwrap();
+        let mut corner_hunter = BoardHunter::no_guess(BoardConfig::EXPERT);
         let corner_board = corner_hunter.hunt(Point::new(0, 0), 7u64).unwrap();
         verify_no_guess_playable(&corner_board);
 
-        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
         let small_board = hunter.hunt(Point::new(4, 4), 99u64).unwrap();
         verify_no_guess_playable(&small_board);
         let small_start = small_board.start();
@@ -1040,7 +1059,7 @@ mod tests {
     #[test]
     fn test_hunt_options_timeout_and_validation_errors() {
         let start = Point::new(4, 4);
-        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
         assert_eq!(hunter.width(), 9);
         assert_eq!(hunter.height(), 9);
         assert_eq!(hunter.mine_count(), 10);
@@ -1055,11 +1074,11 @@ mod tests {
         assert_eq!(zero_work.remaining_work(), Some(0));
 
         assert_eq!(
-            BoardHunter::no_guess(BoardConfig::new(0, 5, 1)).unwrap_err(),
+            BoardHunter::try_no_guess(BoardConfig::new(0, 5, 1)).unwrap_err(),
             SolverError::AreaTooSmall
         );
         assert_eq!(
-            BoardHunter::no_guess(BoardConfig::new(4, 4, 17)).unwrap_err(),
+            BoardHunter::try_no_guess(BoardConfig::new(4, 4, 17)).unwrap_err(),
             SolverError::MineCountTooLarge {
                 board_config: BoardConfig::new(4, 4, 17),
             }
@@ -1081,7 +1100,7 @@ mod tests {
         assert_eq!(hunter.mine_count(), 10);
 
         // Corner vs interior reserved region check on a 4x4 hunter:
-        let mut hunter_4x4 = BoardHunter::no_guess(BoardConfig::new(4, 4, 8)).unwrap();
+        let mut hunter_4x4 = BoardHunter::no_guess(BoardConfig::new(4, 4, 8));
         assert_eq!(
             hunter_4x4.hunt(Point::new(1, 1), 0u64),
             Err(SolverError::TooManyMinesForReservedRegion {
@@ -1126,7 +1145,7 @@ mod tests {
         assert!(chained.remaining_work().unwrap() < rem_work);
 
         // Immediate timeout and tight work budget on a dense board return interrupted `None`.
-        let mut hard_hunter = BoardHunter::no_guess(BoardConfig::new(8, 8, 25)).unwrap();
+        let mut hard_hunter = BoardHunter::no_guess(BoardConfig::new(8, 8, 25));
         assert_eq!(
             hard_hunter
                 .hunt_with_limits(
@@ -1183,7 +1202,7 @@ mod tests {
         assert_ne!(criteria, HuntCriteria::no_guess());
 
         // Hunt a 16x16/40 board with at least 4 Pair inferences and 2 Complex inferences.
-        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria).unwrap();
+        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
         let start = Point::new(8, 8);
         let board_a = hunter.hunt(start, 42u64).unwrap();
         assert!(board_a.inference_stats().count(DifficultyLevel::Pair) >= 4);
@@ -1198,8 +1217,7 @@ mod tests {
             triple_criteria.level_granularity(),
             LevelGranularity::Detailed
         );
-        let mut triple_hunter =
-            BoardHunter::new(BoardConfig::INTERMEDIATE, triple_criteria).unwrap();
+        let mut triple_hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, triple_criteria);
         let triple_board = triple_hunter.hunt(start, 7u64).unwrap();
         assert!(
             triple_board
@@ -1209,12 +1227,12 @@ mod tests {
         );
         verify_no_guess_playable_with_granularity(&triple_board, LevelGranularity::Detailed);
 
-        let mut hunter_b = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria).unwrap();
+        let mut hunter_b = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
         let board_b = hunter_b.hunt(start, 42u64).unwrap();
         assert_eq!(board_a, board_b);
 
         // Updating criteria via set_criteria on an existing hunter works cleanly too.
-        let mut relaxed = BoardHunter::no_guess(BoardConfig::INTERMEDIATE).unwrap();
+        let mut relaxed = BoardHunter::no_guess(BoardConfig::INTERMEDIATE);
         relaxed.set_criteria(criteria);
         let board_c = relaxed.hunt(start, 42u64).unwrap();
         assert_eq!(board_c, board_a);
@@ -1238,8 +1256,7 @@ mod tests {
                 .level_granularity(),
             LevelGranularity::Detailed
         );
-        let mut capped_hunter =
-            BoardHunter::new(BoardConfig::INTERMEDIATE, capped_criteria).unwrap();
+        let mut capped_hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, capped_criteria);
         let capped_board = capped_hunter.hunt(start, 11u64).unwrap();
         assert_eq!(
             capped_board
@@ -1261,8 +1278,7 @@ mod tests {
             HuntCriteria::no_guess()
                 .with_min_inferences(DifficultyLevel::Pair, 3)
                 .with_max_inferences(DifficultyLevel::Pair, 2),
-        )
-        .unwrap();
+        );
         assert!(matches!(
             invalid_range.hunt(Point::new(4, 4), 0u64),
             Err(SolverError::InvalidSpec { .. })
@@ -1282,7 +1298,7 @@ mod tests {
                 .level_granularity(),
             LevelGranularity::Detailed
         );
-        let mut wave_hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, wave_criteria).unwrap();
+        let mut wave_hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, wave_criteria);
         let wave_board = wave_hunter.hunt(start, 11u64).unwrap();
         assert!(
             wave_board
@@ -1301,8 +1317,7 @@ mod tests {
             HuntCriteria::no_guess()
                 .with_min_waves(DifficultyLevel::Pair, 2)
                 .with_max_waves(DifficultyLevel::Pair, 1),
-        )
-        .unwrap();
+        );
         assert!(matches!(
             invalid_wave_range.hunt(Point::new(4, 4), 0u64),
             Err(SolverError::InvalidSpec { .. })
@@ -1315,8 +1330,7 @@ mod tests {
             HuntCriteria::no_guess()
                 .with_min_inferences(DifficultyLevel::Pair, 5)
                 .with_min_inferences(DifficultyLevel::Complex, 3),
-        )
-        .unwrap();
+        );
         assert_eq!(
             too_high.hunt(Point::new(1, 1), 0u64),
             Err(SolverError::TooManyInferencesForReservedRegion {
@@ -1344,8 +1358,7 @@ mod tests {
         let mut zero_mines = BoardHunter::new(
             BoardConfig::new(4, 4, 0),
             HuntCriteria::no_guess().with_min_inferences(DifficultyLevel::Basic, 1),
-        )
-        .unwrap();
+        );
         assert_eq!(
             zero_mines.hunt(Point::new(0, 0), 0u64),
             Err(SolverError::TooManyInferencesForReservedRegion {
@@ -1366,7 +1379,7 @@ mod tests {
             (9, 9, 20, Point::new(4, 4)),
             (6, 4, 8, Point::new(0, 0)),
         ] {
-            let mut game = Game::empty(Dimensions::new(w, h)).unwrap();
+            let mut game = Game::empty(Dimensions::new(w, h));
             let mut filtered = 0usize;
             for seed in 0..250u64 {
                 game.reset_random(mines, StartConstraint::ZeroRegion(start), seed)
@@ -1395,12 +1408,12 @@ mod tests {
 
     #[test]
     fn test_hunt_hardest_with_limits_returns_highest_scoring_board() {
-        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
         let start = Point::new(4, 4);
         let first = hunter.hunt(start, 42u64).unwrap();
         let first_score = first.inference_stats().difficulty_score(81);
 
-        let mut hardest_hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
+        let mut hardest_hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
         let outcome = hardest_hunter
             .hunt_hardest_with_limits(start, SolveLimits::new().with_max_work(50_000), 42u64)
             .unwrap();
@@ -1433,7 +1446,7 @@ mod tests {
         assert_eq!(criteria.max_difficulty_score(), Some(10.0));
         assert_eq!(criteria.level_granularity(), LevelGranularity::Detailed);
 
-        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, criteria).unwrap();
+        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, criteria);
         let board = hunter.hunt(Point::new(4, 4), 7u64).unwrap();
         let score = board.inference_stats().difficulty_score(81);
         assert!((1.0..=10.0).contains(&score), "score was {score}");
@@ -1444,8 +1457,7 @@ mod tests {
             HuntCriteria::no_guess()
                 .with_min_difficulty_score(10.0)
                 .with_max_difficulty_score(5.0),
-        )
-        .unwrap();
+        );
         assert!(matches!(
             invalid.hunt(Point::new(4, 4), 0u64),
             Err(SolverError::InvalidSpec { .. })
@@ -1455,7 +1467,7 @@ mod tests {
             HuntCriteria::no_guess().with_min_difficulty_score(f64::NAN),
             HuntCriteria::no_guess().with_max_difficulty_score(f64::NAN),
         ] {
-            let mut nan_hunter = BoardHunter::new(BoardConfig::BEGINNER, nan_criteria).unwrap();
+            let mut nan_hunter = BoardHunter::new(BoardConfig::BEGINNER, nan_criteria);
             assert!(matches!(
                 nan_hunter.hunt(Point::new(4, 4), 0u64),
                 Err(SolverError::InvalidSpec { .. })
