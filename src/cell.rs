@@ -174,6 +174,11 @@ pub(crate) mod api {
         /// Zero-cost difficulty attribution: labels [`DifficultyLevel::Basic`] and
         /// [`DifficultyLevel::Pair`], grouping all higher deductions into
         /// [`DifficultyLevel::Complex`].
+        ///
+        /// Because [`DifficultyLevel::TripleLinear`], [`DifficultyLevel::TripleCoupled`],
+        /// [`DifficultyLevel::Bifurcation`], and 4+ clue [`DifficultyLevel::Complex`] patterns are
+        /// collapsed into a single tier, [`InferenceStats::difficulty_score`] is less accurate in
+        /// `Fast` mode (scoring `Complex` waves with a blended weight rather than per-tier weights).
         #[default]
         Fast,
         /// Post-hoc classifies [`DifficultyLevel::TripleLinear`] and
@@ -192,6 +197,7 @@ pub(crate) mod api {
         pub(crate) safe_by_level: [u32; DifficultyLevel::COUNT],
         pub(crate) mine_by_level: [u32; DifficultyLevel::COUNT],
         pub(crate) waves_by_level: [u32; DifficultyLevel::COUNT],
+        pub(crate) used_fast_complex: bool,
     }
 
     impl InferenceStats {
@@ -278,6 +284,13 @@ pub(crate) mod api {
         /// (such as *Authoritative Minesweeper* and *Minesweeper Online*) rather than a standard
         /// external metric.
         ///
+        /// Note that `difficulty_score` is less accurate when using [`LevelGranularity::Fast`]
+        /// (the default): because `TripleLinear` (`2.5`), `TripleCoupled` (`4.5`),
+        /// `Bifurcation` (`6.0`), and 4+ clue `Complex` (`9.0`) deductions are all grouped into
+        /// [`DifficultyLevel::Complex`], `Complex` waves recorded under `Fast` use a blended
+        /// `4.5` weight to approximate the mix rather than the full `9.0` weight. Use
+        /// [`LevelGranularity::Detailed`] for exact per-tier scoring.
+        ///
         /// Because the score is normalized per 100 playable cells, it is most directly comparable
         /// across boards of the same dimensions and mine count. As a rough guide for standard
         /// no-guess boards (`9×9/10`, `16×16/40`, `30×16/99`):
@@ -296,13 +309,14 @@ pub(crate) mod api {
             } else {
                 playable_cells as f64
             };
+            let complex_weight = if self.used_fast_complex { 4.5 } else { 9.0 };
             let weighted_waves = self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
                 + self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.5
                 + self.wave_count(DifficultyLevel::TripleLinear) as f64 * 2.5
                 + self.wave_count(DifficultyLevel::TripleCoupled) as f64 * 4.5
                 + self.wave_count(DifficultyLevel::Bifurcation) as f64 * 6.0
                 + self.wave_count(DifficultyLevel::MineCount) as f64 * 8.0
-                + self.wave_count(DifficultyLevel::Complex) as f64 * 9.0;
+                + self.wave_count(DifficultyLevel::Complex) as f64 * complex_weight;
             weighted_waves / (playable_cells / 100.0)
         }
     }
@@ -395,6 +409,12 @@ impl InferenceStats {
     #[inline]
     pub(crate) fn record_wave(&mut self, level: DifficultyLevel) {
         self.waves_by_level[level.index()] += 1;
+    }
+
+    #[inline]
+    pub(crate) fn record_fast_complex_wave(&mut self) {
+        self.used_fast_complex = true;
+        self.waves_by_level[DifficultyLevel::Complex.index()] += 1;
     }
 
     #[inline]
@@ -1691,5 +1711,16 @@ mod tests {
         assert_eq!(b, expected);
         assert_eq!(a.id(), b.id());
         assert_ne!(a.id(), c.id());
+    }
+
+    #[test]
+    fn test_inference_stats_fast_vs_detailed_complex_score() {
+        let mut detailed = InferenceStats::default();
+        detailed.record_wave(DifficultyLevel::Complex);
+        assert!((detailed.difficulty_score(100) - 9.0).abs() < 1e-9);
+
+        let mut fast = InferenceStats::default();
+        fast.record_fast_complex_wave();
+        assert!((fast.difficulty_score(100) - 4.5).abs() < 1e-9);
     }
 }
