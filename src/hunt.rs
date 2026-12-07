@@ -16,9 +16,11 @@ const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Requires the board to be completely solvable without guessing from the starting position
-/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum and maximum
-/// per-[`DifficultyLevel`] cell inference counts via [`HuntCriteria::with_min_inferences`] and
-/// [`HuntCriteria::with_max_inferences`].
+/// ([`HuntCriteria::no_guess`]), and optionally enforces per-[`DifficultyLevel`] inference/wave
+/// bounds ([`HuntCriteria::with_min_inferences`], [`HuntCriteria::with_max_inferences`],
+/// [`HuntCriteria::with_min_waves`], [`HuntCriteria::with_max_waves`]) as well as
+/// [`InferenceStats::difficulty_score`] bounds ([`HuntCriteria::with_min_difficulty_score`],
+/// [`HuntCriteria::with_max_difficulty_score`]).
 ///
 /// # Examples
 ///
@@ -294,6 +296,12 @@ impl HuntedBoard {
         self.board
     }
 
+    /// Dimensions of the generated board.
+    #[inline]
+    pub const fn dimensions(&self) -> crate::Dimensions {
+        self.board.dimensions()
+    }
+
     /// Width of the generated board in cells.
     #[inline]
     pub const fn width(&self) -> u32 {
@@ -416,8 +424,9 @@ impl HuntOutcome {
         self.attempts
     }
 
-    /// Returns `true` if hunting stopped early because `max_work` or `max_duration` expired before
-    /// a qualifying board was found.
+    /// Returns `true` if hunting stopped because `max_work` or `max_duration` expired (either
+    /// before a qualifying board was found in [`BoardHunter::hunt_with_limits`], or when
+    /// [`BoardHunter::hunt_hardest_with_limits`] finished its search budget).
     #[inline]
     pub const fn was_interrupted(&self) -> bool {
         self.interrupted
@@ -480,13 +489,12 @@ pub struct BoardHunter {
 }
 
 impl BoardHunter {
-    /// Creates a new [`BoardHunter`] for `width` × `height` boards with `mine_count` mines matching
-    /// `criteria`.
+    /// Creates a new [`BoardHunter`] for `board_config` matching `criteria`.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if `width` × `height` fails board validation or `mine_count > width
-    /// * height`.
+    /// Returns [`SolverError`] if `board_config.dimensions` fails board validation or
+    /// `board_config.mine_count > board_config.area()`.
     pub fn new(board_config: BoardConfig, criteria: HuntCriteria) -> Result<Self, SolverError> {
         MineField::validate_config(board_config.dimensions, Some(board_config.mine_count))?;
         let game = Game::empty(board_config.dimensions())?;
@@ -505,6 +513,18 @@ impl BoardHunter {
     #[inline]
     pub fn no_guess(config: BoardConfig) -> Result<Self, SolverError> {
         Self::new(config, HuntCriteria::no_guess())
+    }
+
+    /// Dimensions of candidate boards.
+    #[inline]
+    pub const fn dimensions(&self) -> crate::Dimensions {
+        self.board_config.dimensions
+    }
+
+    /// Board configuration (dimensions and mine count) for candidate boards.
+    #[inline]
+    pub const fn board_config(&self) -> BoardConfig {
+        self.board_config
     }
 
     /// Width of candidate boards in cells.
@@ -540,31 +560,6 @@ impl BoardHunter {
     pub fn set_mine_count(&mut self, mine_count: u32) -> Result<(), SolverError> {
         MineField::validate_config(self.board_config.dimensions, Some(mine_count))?;
         self.board_config.mine_count = mine_count;
-        if let Some(min_score) = self.criteria.min_difficulty_score
-            && min_score.is_nan()
-        {
-            return Err(SolverError::InvalidSpec {
-                message: "Minimum difficulty score cannot be NaN".to_string(),
-            });
-        }
-        if let Some(max_score) = self.criteria.max_difficulty_score
-            && max_score.is_nan()
-        {
-            return Err(SolverError::InvalidSpec {
-                message: "Maximum difficulty score cannot be NaN".to_string(),
-            });
-        }
-        if let (Some(min_score), Some(max_score)) = (
-            self.criteria.min_difficulty_score,
-            self.criteria.max_difficulty_score,
-        ) && min_score > max_score
-        {
-            return Err(SolverError::InvalidSpec {
-                message: format!(
-                    "Minimum difficulty score ({min_score}) exceeds maximum difficulty score ({max_score})"
-                ),
-            });
-        }
         Ok(())
     }
 
@@ -638,6 +633,7 @@ impl BoardHunter {
         let mut attempts = 0u64;
         let mut best: Option<(f64, HuntedBoard)> = None;
 
+        let criteria_granularity = self.criteria.level_granularity();
         loop {
             if budget.check_exhausted() {
                 return Ok(HuntOutcome {
@@ -665,10 +661,36 @@ impl BoardHunter {
                 start,
                 max_rounds,
                 self.criteria,
-                LevelGranularity::Detailed,
+                criteria_granularity,
                 &mut budget,
             ) {
-                CandidateEval::Qualified(inference_stats) => {
+                CandidateEval::Qualified(fast_stats) => {
+                    let inference_stats = if criteria_granularity == LevelGranularity::Detailed {
+                        fast_stats
+                    } else {
+                        self.game.reset_field_to_board()?;
+                        match eval_candidate(
+                            &mut self.game,
+                            start,
+                            max_rounds,
+                            self.criteria,
+                            LevelGranularity::Detailed,
+                            &mut budget,
+                        ) {
+                            CandidateEval::Qualified(detailed_stats) => detailed_stats,
+                            CandidateEval::Rejected => continue,
+                            CandidateEval::Interrupted => {
+                                return Ok(HuntOutcome {
+                                    board: best.map(|(_, board)| board),
+                                    attempts,
+                                    interrupted: true,
+                                    limits: budget
+                                        .remaining_options_for(normalized_options)
+                                        .limits(),
+                                });
+                            }
+                        }
+                    };
                     let score = inference_stats.difficulty_score(playable_cells);
                     if best
                         .as_ref()
@@ -1387,6 +1409,19 @@ mod tests {
         let hardest = outcome.into_board().expect("expected at least one board");
         assert!(hardest.inference_stats().difficulty_score(81) >= first_score);
         verify_no_guess_playable_with_granularity(&hardest, LevelGranularity::Detailed);
+
+        // `hunt_hardest` with a tiny budget returns `board() == None` cleanly.
+        let empty_outcome = hardest_hunter
+            .hunt_hardest_with_limits(start, SolveLimits::new().with_max_work(1), 42u64)
+            .unwrap();
+        assert!(empty_outcome.was_interrupted());
+        assert!(empty_outcome.board().is_none());
+
+        // `hunt_hardest` duration wrapper runs cleanly.
+        let timed = hardest_hunter
+            .hunt_hardest(start, Duration::from_millis(5), 42u64)
+            .unwrap();
+        assert!(timed.was_interrupted());
     }
 
     #[test]
@@ -1415,5 +1450,16 @@ mod tests {
             invalid.hunt(Point::new(4, 4), 0u64),
             Err(SolverError::InvalidSpec { .. })
         ));
+
+        for nan_criteria in [
+            HuntCriteria::no_guess().with_min_difficulty_score(f64::NAN),
+            HuntCriteria::no_guess().with_max_difficulty_score(f64::NAN),
+        ] {
+            let mut nan_hunter = BoardHunter::new(BoardConfig::BEGINNER, nan_criteria).unwrap();
+            assert!(matches!(
+                nan_hunter.hunt(Point::new(4, 4), 0u64),
+                Err(SolverError::InvalidSpec { .. })
+            ));
+        }
     }
 }

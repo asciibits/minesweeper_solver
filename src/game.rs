@@ -73,14 +73,14 @@ impl From<Board> for Game {
 }
 
 impl Game {
-    /// Creates an empty [`Game`] of dimensions `width` × `height` with zero mines and all
+    /// Creates an empty [`Game`] of `dimensions` with zero mines and all
     /// [`MineField`] cells initialized to [`crate::CellValue::Unknown`], suitable as reusable
     /// scratch before calling `reset_random*`.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `width` ×
-    /// `height` fails board dimension validation.
+    /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `dimensions`
+    /// fails board dimension validation.
     pub fn empty(dimensions: Dimensions) -> Result<Self, SolverError> {
         Board::empty(dimensions).map(Self::from_board)
     }

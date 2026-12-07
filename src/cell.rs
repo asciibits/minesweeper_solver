@@ -274,6 +274,10 @@ pub(crate) mod api {
         /// Composite human-effort difficulty score based on non-`Basic` escalation waves weighted
         /// by tier and normalized per 100 playable cells.
         ///
+        /// This is a project-specific heuristic inspired by community pattern difficulty tiers
+        /// (such as *Authoritative Minesweeper* and *Minesweeper Online*) rather than a standard
+        /// external metric.
+        ///
         /// Because the score is normalized per 100 playable cells, it is most directly comparable
         /// across boards of the same dimensions and mine count. As a rough guide for standard
         /// no-guess boards (`9×9/10`, `16×16/40`, `30×16/99`):

@@ -52,7 +52,7 @@ impl Dimensions {
         self.width * self.height
     }
 
-    /// Returns the total number of cells (`width * height`).
+    /// Returns the grid perimeter (`(width + height) * 2`).
     #[inline]
     pub const fn perimeter(&self) -> u32 {
         (self.width + self.height) * 2
@@ -64,7 +64,7 @@ impl Dimensions {
         point.x < self.width && point.y < self.height
     }
 
-    /// Returns true if the point is within the bounds of this Dimensions instance.
+    /// Returns the row-major cell index of `point` within these dimensions.
     #[inline]
     pub const fn cell_idx(&self, point: Point) -> u32 {
         point.to_index(self.width)
@@ -1208,5 +1208,52 @@ mod tests {
             union - BitBoard::at_center(!!N),
             BitBoard::at_center(NW | SE)
         );
+    }
+
+    #[test]
+    fn test_dimensions_and_board_config() {
+        assert_eq!(Dimensions::BEGINNER, Dimensions::new(9, 9));
+        assert_eq!(Dimensions::INTERMEDIATE, Dimensions::new(16, 16));
+        assert_eq!(Dimensions::EXPERT, Dimensions::new(30, 16));
+        assert_eq!(Dimensions::LARGE, Dimensions::new(100, 100));
+
+        let dims = Dimensions::new(3, 2);
+        assert_eq!(dims.width(), 3);
+        assert_eq!(dims.height(), 2);
+        assert_eq!(dims.area(), 6);
+        assert_eq!(dims.perimeter(), 10);
+        assert!(dims.contains(Point::new(2, 1)));
+        assert!(!dims.contains(Point::new(3, 1)));
+        assert!(!dims.contains(Point::new(0, 2)));
+        assert_eq!(dims.cell_idx(Point::new(2, 1)), 5);
+        assert_eq!(dims.to_string(), "3 x 2");
+
+        let pts: Vec<_> = dims.points().collect();
+        assert_eq!(
+            pts,
+            vec![
+                Point::new(0, 0),
+                Point::new(1, 0),
+                Point::new(2, 0),
+                Point::new(0, 1),
+                Point::new(1, 1),
+                Point::new(2, 1),
+            ]
+        );
+        assert_eq!(Dimensions::new(0, 5).points().len(), 0);
+        assert_eq!(Dimensions::new(5, 0).points().len(), 0);
+
+        assert_eq!(BoardConfig::BEGINNER, BoardConfig::new(9, 9, 10));
+        assert_eq!(BoardConfig::INTERMEDIATE, BoardConfig::new(16, 16, 40));
+        assert_eq!(BoardConfig::EXPERT, BoardConfig::new(30, 16, 99));
+        assert_eq!(BoardConfig::LARGE, BoardConfig::new(100, 100, 1700));
+
+        let cfg = BoardConfig::from_dimensions(dims, 2);
+        assert_eq!(cfg.dimensions(), dims);
+        assert_eq!(cfg.width(), 3);
+        assert_eq!(cfg.height(), 2);
+        assert_eq!(cfg.area(), 6);
+        assert_eq!(cfg.mine_count(), 2);
+        assert_eq!(cfg.to_string(), "3 x 2/2");
     }
 }
