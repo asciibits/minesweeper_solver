@@ -1,7 +1,6 @@
-use std::assert_matches;
-
 use minesweeper_solver::{
-    AggregatedMetrics, BoardConfig, CellValue, Dimensions, Game, Point, StartConstraint,
+    AggregatedMetrics, BoardConfig, CellValue, Dimensions, Game, LevelGranularity, Point,
+    SolveOptions, StartConstraint,
 };
 use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
@@ -22,25 +21,25 @@ struct PlaythroughConfig {
     board_config: BoardConfig,
     start_mode: StartMode,
     continue_after_loss: bool,
+    tally_guess_boards: bool,
 }
 
 fn main() {
     let rng = &mut rng();
 
     let mut metrics = AggregatedMetrics::default();
-    let mut validation_metrics = AggregatedMetrics::default();
 
     let config = PlaythroughConfig {
         board_config: BoardConfig::EXPERT,
         start_mode: StartMode::RandomZeroRegion,
         continue_after_loss: true,
+        tally_guess_boards: true,
     };
 
     let warmup_count = 200;
-    let count = 1000;
+    let count = 10000;
 
     let mut warmup_metrics = AggregatedMetrics::default();
-    let mut warmup_validation = AggregatedMetrics::default();
     let mut game = Game::empty(config.board_config.dimensions);
     for _ in 0..warmup_count {
         let seed = rng.next_u64();
@@ -48,38 +47,40 @@ fn main() {
             &mut game,
             config,
             &mut warmup_metrics,
-            &mut warmup_validation,
             &mut StdRng::seed_from_u64(seed),
         );
     }
     std::hint::black_box(&warmup_metrics);
 
+    let mut wins = 0;
+
     for _seed in 0..count {
         // Uncomment below for some determinism
         let seed = rng.next_u64(); // use _seed for determinism
         // eprintln!("Using random seed: {seed}");
-        test_single_random_incremental_play_through(
+        if test_single_random_incremental_play_through(
             &mut game,
             config,
             &mut metrics,
-            &mut validation_metrics,
             &mut StdRng::seed_from_u64(seed),
-        );
+        ) {
+            wins += 1;
+        }
     }
 
     println!("For incremental:\n{metrics:#}");
-    if !validation_metrics.is_empty() {
-        println!("For validation:\n{validation_metrics:#}");
-    }
+    println!(
+        "Real win rate: {wins}/{count}: {:.2}%",
+        wins as f64 / count as f64 * 100.0
+    );
 }
 
 fn test_single_random_incremental_play_through(
     game: &mut Game,
     config: PlaythroughConfig,
     metrics: &mut AggregatedMetrics,
-    _validation_metrics: &mut AggregatedMetrics,
     rng: &mut impl Rng,
-) {
+) -> bool {
     let PlaythroughConfig {
         board_config:
             BoardConfig {
@@ -88,6 +89,7 @@ fn test_single_random_incremental_play_through(
             },
         start_mode,
         continue_after_loss,
+        tally_guess_boards,
     } = config;
     let start_pt = match start_mode {
         StartMode::SafeCorner => Point { x: 0, y: 0 },
@@ -113,17 +115,24 @@ fn test_single_random_incremental_play_through(
     game.expand_points([start_pt]);
 
     let mut loop_count = 0;
+    let mut lost = false;
+    let mut has_guess = false;
     loop {
-        game.mine_field_mut().solve_until_safe();
+        game.mine_field_mut().solve_with_options(
+            SolveOptions::new()
+                .with_return_early(true)
+                .with_level_granularity(LevelGranularity::Detailed),
+        );
         #[cfg(feature = "debug-playthrough")]
         {
             // DetailMineField::eprintln(&builder.field);
             eprintln!("{}", game.mine_field().colored());
         }
-        let inferred: Vec<_> = game.mine_field().inferred_safe_cells().collect();
-        if inferred.is_empty() {
+        if !game.expand_inferred_safe() {
+            has_guess = true;
             if let Some(mut pt) = game.mine_field().best_guess() {
                 if game.cell_value(pt) == CellValue::Mine {
+                    lost = true;
                     if !continue_after_loss {
                         break;
                     }
@@ -132,17 +141,14 @@ fn test_single_random_incremental_play_through(
                     };
                     pt = hint_pt;
                 }
-                assert_eq!(game.mine_field().cell(pt).value, CellValue::Unknown);
                 game.expand_points([pt]);
-                assert_ne!(game.mine_field().cell(pt).value, CellValue::Unknown);
             } else {
                 break;
             }
-        } else {
-            for &p in inferred.iter() {
-                assert_matches!(game.board().cell_value(p), CellValue::Opened(_));
-            }
-            game.expand_points(inferred);
+        }
+
+        if game.mine_field().is_won() {
+            break;
         }
 
         loop_count += 1;
@@ -150,5 +156,8 @@ fn test_single_random_incremental_play_through(
             panic!("Loop count exceeded limit: {loop_count}");
         }
     }
-    metrics.apply_metrics(&game.mine_field().metrics());
+    if tally_guess_boards || !has_guess {
+        metrics.apply_metrics(&game.mine_field().metrics());
+    }
+    !lost
 }

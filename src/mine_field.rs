@@ -1136,6 +1136,7 @@ impl MineField {
 
         let prefix = self.solve_logical_prefix(depth, options, budget);
         if prefix.interrupted {
+            self.sync_difficulty_metrics();
             return (
                 false,
                 true,
@@ -1151,9 +1152,11 @@ impl MineField {
                     .cached_complete_summary()
                     .is_some_and(|s| s.is_complete()),
             };
+            self.sync_difficulty_metrics();
             return (complete, false, false, true);
         }
         if depth < SolveDepth::Complete {
+            self.sync_difficulty_metrics();
             return (
                 true,
                 false,
@@ -1162,6 +1165,7 @@ impl MineField {
             );
         }
         if let Some(summary) = self.cached_complete_summary() {
+            self.sync_difficulty_metrics();
             return (
                 summary.is_complete(),
                 false,
@@ -1171,12 +1175,25 @@ impl MineField {
         }
 
         let outcome = self.run_depth(SolveDepth::Complete, options, false, forced_only, budget);
+        self.sync_difficulty_metrics();
         (
             !outcome.exited_early && outcome.summary.is_complete(),
             outcome.summary.interrupted > 0,
             outcome.summary.skipped_too_large > 0,
             outcome.found_safe,
         )
+    }
+
+    #[inline]
+    fn sync_difficulty_metrics(&mut self) {
+        #[cfg(any(debug_assertions, test, feature = "metrics"))]
+        {
+            let playable_cells = self.dimensions().area().saturating_sub(self.wall_count);
+            self.metrics.set_difficulty(
+                self.inference_stats.peak_level(),
+                self.inference_stats.difficulty_score(playable_cells),
+            );
+        }
     }
 
     /// Computes marginal mine probabilities across all unresolved frontier and exterior cells,
@@ -1259,6 +1276,7 @@ impl MineField {
     ) -> (bool, bool, bool, bool) {
         let prefix = self.solve_logical_prefix(SolveDepth::Pair, normalized_options, budget);
         if prefix.interrupted {
+            self.sync_difficulty_metrics();
             return (
                 false,
                 true,
@@ -1271,6 +1289,7 @@ impl MineField {
             self.cached_probabilities_summary(Some(normalized_options.fallback_density))
         {
             self.metrics.inc(Counter::ProbabilityCacheHits);
+            self.sync_difficulty_metrics();
             return (
                 summary.is_complete(),
                 false,
@@ -1286,6 +1305,7 @@ impl MineField {
             false,
             budget,
         );
+        self.sync_difficulty_metrics();
         (
             outcome.summary.is_complete(),
             outcome.summary.interrupted > 0,
@@ -3157,6 +3177,7 @@ impl MineField {
         if self.metrics.outcome() != GameOutcome::Lost && self.is_won() {
             self.metrics.set_outcome(GameOutcome::Won);
         }
+        self.sync_difficulty_metrics();
     }
 
     fn index_pending(&mut self) -> bool {

@@ -7,6 +7,8 @@
 use std::fmt::{self, Display};
 use std::time::Duration;
 
+use crate::cell::DifficultyLevel;
+
 /// Monotonically incremented event counters tracked per [`MineField`](super::MineField).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -505,9 +507,35 @@ mod imp {
         activities: [RunningStats; Activity::COUNT],
         partition_profile: PartitionSizeProfile,
         outcome: GameOutcome,
+        peak_level: Option<DifficultyLevel>,
+        difficulty_score: f64,
     }
 
     impl Metrics {
+        #[inline]
+        pub(crate) fn set_difficulty(
+            &mut self,
+            peak_level: Option<DifficultyLevel>,
+            difficulty_score: f64,
+        ) {
+            self.peak_level = peak_level;
+            self.difficulty_score = difficulty_score;
+        }
+
+        /// Returns the highest [`DifficultyLevel`] that produced an inference in this game, or
+        /// `None` if no inferences were recorded.
+        #[inline]
+        pub const fn peak_difficulty_level(&self) -> Option<DifficultyLevel> {
+            self.peak_level
+        }
+
+        /// Returns the
+        /// [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score)
+        /// recorded for this game.
+        #[inline]
+        pub const fn difficulty_score(&self) -> f64 {
+            self.difficulty_score
+        }
         pub(crate) fn inc(&mut self, counter: Counter) {
             self.add(counter, 1);
         }
@@ -679,6 +707,25 @@ mod imp {
         )
     }
 
+    fn write_float_stats(
+        f: &mut fmt::Formatter<'_>,
+        label: &str,
+        stats: RunningStats,
+    ) -> fmt::Result {
+        if stats.count() == 0 {
+            return write!(f, "\n    {label:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}", "N/A");
+        }
+        write!(
+            f,
+            "\n    {label:<LABEL_WIDTH$}: {:>9.3} +/- {:>9.3} /game {:CALLS_COL_WIDTH$} (min/max: {:>9.2} / {:>9.2})",
+            stats.mean(),
+            stats.stdev(),
+            "",
+            stats.min(),
+            stats.max(),
+        )
+    }
+
     impl Display for Metrics {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "Metrics {{")?;
@@ -723,6 +770,19 @@ mod imp {
                     "Outcome", self.outcome
                 )?;
             }
+            if let Some(level) = self.peak_level {
+                let level_str = format!("{level:?}");
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {level_str:>VALUE_WIDTH$}",
+                    "Peak difficulty"
+                )?;
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$.2}",
+                    "Difficulty score", self.difficulty_score
+                )?;
+            }
 
             writeln!(f)?;
             let total = format_duration(self.total_solve_duration());
@@ -750,6 +810,9 @@ mod imp {
         losses: u64,
         incomplete: u64,
         no_guess_games: u64,
+        peak_level_counts: [u64; DifficultyLevel::COUNT],
+        no_inferences_games: u64,
+        difficulty_score: RunningStats,
         counters: [RunningStats; Counter::COUNT],
         extrema: [RunningStats; Extremum::COUNT],
         activities: [RunningStats; Activity::COUNT],
@@ -771,6 +834,11 @@ mod imp {
             if metrics.counter(Counter::Guesses) == 0 {
                 self.no_guess_games += 1;
             }
+            match metrics.peak_level {
+                Some(level) => self.peak_level_counts[level.index()] += 1,
+                None => self.no_inferences_games += 1,
+            }
+            self.difficulty_score.apply(metrics.difficulty_score);
 
             for counter in Counter::ALL {
                 let idx = counter as usize;
@@ -819,6 +887,22 @@ mod imp {
         pub fn incomplete(&self) -> u64 {
             self.incomplete
         }
+
+        /// Returns the number of games whose highest deduction tier was `level`.
+        pub fn peak_level_count(&self, level: DifficultyLevel) -> u64 {
+            self.peak_level_counts[level.index()]
+        }
+
+        /// Returns the mean `difficulty_score` across recorded games.
+        pub fn difficulty_score_mean(&self) -> f64 {
+            self.difficulty_score.mean()
+        }
+
+        /// Returns the maximum `difficulty_score` observed across recorded games, or `0.0` if
+        /// empty.
+        pub fn difficulty_score_max(&self) -> f64 {
+            self.difficulty_score.max()
+        }
     }
 
     impl Display for AggregatedMetrics {
@@ -864,6 +948,27 @@ mod imp {
                 "\n    {:<LABEL_WIDTH$}: {ng_pct:>VALUE_WIDTH$}",
                 "No guess games"
             )?;
+            write_float_stats(f, "Difficulty score", self.difficulty_score)?;
+            for level in DifficultyLevel::ALL {
+                let count = self.peak_level_counts[level.index()];
+                if count > 0 {
+                    let label = format!("  Peak {level:?}");
+                    write!(
+                        f,
+                        "\n    {label:<LABEL_WIDTH$}: {count:>VALUE_WIDTH$}  ({:>5.1}%)",
+                        count as f64 * 100.0 / g,
+                    )?;
+                }
+            }
+            if self.no_inferences_games > 0 {
+                write!(
+                    f,
+                    "\n    {:<LABEL_WIDTH$}: {:>VALUE_WIDTH$}  ({:>5.1}%)",
+                    "  Peak None",
+                    self.no_inferences_games,
+                    self.no_inferences_games as f64 * 100.0 / g,
+                )?;
+            }
 
             writeln!(f)?;
             for counter in Counter::ALL {
@@ -951,6 +1056,26 @@ mod imp {
         pub(crate) fn record_elapsed(&mut self, _activity: Activity, _elapsed: Duration) {}
 
         #[inline(always)]
+        pub(crate) fn set_difficulty(
+            &mut self,
+            _peak_level: Option<DifficultyLevel>,
+            _difficulty_score: f64,
+        ) {
+        }
+
+        /// Always returns `None` when metrics collection is disabled.
+        #[inline(always)]
+        pub const fn peak_difficulty_level(&self) -> Option<DifficultyLevel> {
+            None
+        }
+
+        /// Always returns `0.0` when metrics collection is disabled.
+        #[inline(always)]
+        pub const fn difficulty_score(&self) -> f64 {
+            0.0
+        }
+
+        #[inline(always)]
         pub(crate) fn record_partition_solve(
             &mut self,
             _size: u16,
@@ -999,6 +1124,24 @@ mod imp {
         #[inline(always)]
         pub fn losses(&self) -> u64 {
             0
+        }
+
+        /// Returns `0` when metrics collection is disabled.
+        #[inline(always)]
+        pub fn peak_level_count(&self, _level: DifficultyLevel) -> u64 {
+            0
+        }
+
+        /// Returns `0.0` when metrics collection is disabled.
+        #[inline(always)]
+        pub fn difficulty_score_mean(&self) -> f64 {
+            0.0
+        }
+
+        /// Returns `0.0` when metrics collection is disabled.
+        #[inline(always)]
+        pub fn difficulty_score_max(&self) -> f64 {
+            0.0
         }
     }
 
@@ -1166,6 +1309,7 @@ mod tests {
         m1.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
         m1.record_elapsed(Activity::PartitionSolve, Duration::from_micros(50));
         m1.set_outcome(GameOutcome::Won);
+        m1.set_difficulty(Some(DifficultyLevel::Pair), 2.5);
         agg.apply_metrics(&m1);
         assert!(!agg.is_empty());
 
@@ -1177,11 +1321,17 @@ mod tests {
         m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
         m2.record_elapsed(Activity::BasicSolve, Duration::from_micros(100));
         m2.set_outcome(GameOutcome::Lost);
+        m2.set_difficulty(Some(DifficultyLevel::Complex), 9.5);
         agg.apply_metrics(&m2);
 
         assert_eq!(agg.games(), 2);
         assert_eq!(agg.wins(), 1);
         assert_eq!(agg.losses(), 1);
+        assert_eq!(agg.peak_level_count(DifficultyLevel::Pair), 1);
+        assert_eq!(agg.peak_level_count(DifficultyLevel::Complex), 1);
+        assert_eq!(agg.peak_level_count(DifficultyLevel::Basic), 0);
+        assert!((agg.difficulty_score_mean() - 6.0).abs() < 1e-9);
+        assert!((agg.difficulty_score_max() - 9.5).abs() < 1e-9);
 
         let mut agg_empty = AggregatedMetrics::default();
         let mut incomplete = Metrics::default();
@@ -1222,6 +1372,9 @@ mod tests {
         assert!(disp.contains("Wins                         :          1  ( 50.0%)"));
         assert!(disp.contains("Losses                       :          1  ( 50.0%)"));
         assert!(disp.contains("No guess games               :      50.0%"));
+        assert!(disp.contains("Difficulty score             :     6.000 +/- "));
+        assert!(disp.contains("  Peak Pair                  :          1  ( 50.0%)"));
+        assert!(disp.contains("  Peak Complex               :          1  ( 50.0%)"));
         assert!(disp.contains("Max simultaneous partitions  :     3.500 +/- "));
         assert!(disp.contains("Max partition size           :     3.500 +/- "));
         assert!(disp.contains("Partitions created           :     0.500 +/- "));
@@ -1230,5 +1383,28 @@ mod tests {
         assert!(disp.contains("Total time on solve          :  175.00µs +/- "));
         assert!(disp.contains("  ├─ Basic solve             :  150.00µs +/- "));
         assert!(disp.contains("(1.50x) (min/max:  100.00µs /  200.00µs)"));
+    }
+
+    #[test]
+    fn test_metrics_difficulty_level_and_score_sync() {
+        let mut field = crate::MineField::from_spec("1.1\n...\n@1@");
+        assert_eq!(field.metrics().peak_difficulty_level(), None);
+        assert_eq!(field.metrics().difficulty_score(), 0.0);
+
+        field.solve();
+        assert_eq!(
+            field.metrics().peak_difficulty_level(),
+            field.inference_stats().peak_level()
+        );
+        assert!(field.metrics().peak_difficulty_level().is_some());
+        assert!(
+            (field.metrics().difficulty_score() - field.inference_stats().difficulty_score(7))
+                .abs()
+                < 1e-9
+        );
+
+        let disp = format!("{}", field.metrics());
+        assert!(disp.contains("Peak difficulty              :"));
+        assert!(disp.contains("Difficulty score             :"));
     }
 }
