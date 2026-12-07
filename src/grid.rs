@@ -9,6 +9,196 @@ use std::{
 
 use crate::bitset::BitSetIterator;
 
+/// Width and height of a Minesweeper grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dimensions {
+    /// Grid width in cells.
+    pub width: u32,
+    /// Grid height in cells.
+    pub height: u32,
+}
+
+impl Dimensions {
+    /// Standard Beginner grid dimensions (`9×9`).
+    pub const BEGINNER: Self = Self::new(9, 9);
+    /// Standard Intermediate grid dimensions (`16×16`).
+    pub const INTERMEDIATE: Self = Self::new(16, 16);
+    /// Standard Expert grid dimensions (`30×16`).
+    pub const EXPERT: Self = Self::new(30, 16);
+    /// A generic "Large" board (`100x100`).
+    pub const LARGE: Self = Self::new(100, 100);
+
+    /// Creates a new [`Dimensions`] with the given `width` and `height`.
+    #[inline]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    /// Returns the grid width in cells.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the grid height in cells.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the total number of cells (`width * height`).
+    #[inline]
+    pub const fn area(&self) -> u32 {
+        self.width * self.height
+    }
+
+    /// Returns the total number of cells (`width * height`).
+    #[inline]
+    pub const fn perimeter(&self) -> u32 {
+        (self.width + self.height) * 2
+    }
+
+    /// Returns true if the point is within the bounds of this Dimensions instance.
+    #[inline]
+    pub const fn contains(&self, point: Point) -> bool {
+        point.x < self.width && point.y < self.height
+    }
+
+    /// Returns true if the point is within the bounds of this Dimensions instance.
+    #[inline]
+    pub const fn cell_idx(&self, point: Point) -> u32 {
+        point.to_index(self.width)
+    }
+
+    #[inline]
+    /// Returns an iterator over all [`Point`] coordinates in row-major order.
+    pub fn points(&self) -> impl ExactSizeIterator<Item = Point> + use<> {
+        if self.width == 0 {
+            DimensionPointIter::default()
+        } else {
+            DimensionPointIter {
+                x: 0,
+                y: 0,
+                width_less_1: self.width - 1,
+                height: self.height,
+            }
+        }
+    }
+}
+
+impl Display for Dimensions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} x {}", self.width, self.height)
+    }
+}
+
+#[derive(Debug, Default, Copy, Clone)]
+struct DimensionPointIter {
+    x: u32,
+    y: u32,
+    width_less_1: u32,
+    height: u32,
+}
+
+impl Iterator for DimensionPointIter {
+    type Item = Point;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.y >= self.height {
+            return None;
+        }
+        let pt = Point::new(self.x, self.y);
+        if self.x == self.width_less_1 {
+            self.x = 0;
+            self.y += 1;
+        } else {
+            self.x += 1;
+        }
+        Some(pt)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = ((self.height - self.y) * (self.width_less_1 + 1) - self.x) as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for DimensionPointIter {}
+
+/// Grid dimensions and total mine count for a Minesweeper board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BoardConfig {
+    /// Grid dimensions.
+    pub dimensions: Dimensions,
+    /// Total number of mines on the board.
+    pub mine_count: u32,
+}
+
+impl BoardConfig {
+    /// Standard Beginner board (`9×9`, `10` mines).
+    pub const BEGINNER: Self = Self::new(9, 9, 10);
+    /// Standard Intermediate board (`16×16`, `40` mines).
+    pub const INTERMEDIATE: Self = Self::new(16, 16, 40);
+    /// Standard Expert board (`30×16`, `99` mines).
+    pub const EXPERT: Self = Self::new(30, 16, 99);
+    /// A generic "Large" board (`100x100`, 1700 mines) - the 1700 mines was chosen to give the
+    /// 100x100 board a roughly 50% win rate when the safest mine is always chosen.
+    pub const LARGE: Self = Self::new(100, 100, 1700);
+
+    /// Creates a new [`BoardConfig`] from `width`, `height`, and `mine_count`.
+    #[inline]
+    pub const fn new(width: u32, height: u32, mine_count: u32) -> Self {
+        Self {
+            dimensions: Dimensions::new(width, height),
+            mine_count,
+        }
+    }
+
+    /// Creates a new [`BoardConfig`] from [`Dimensions`] and `mine_count`.
+    #[inline]
+    pub const fn from_dimensions(dimensions: Dimensions, mine_count: u32) -> Self {
+        Self {
+            dimensions,
+            mine_count,
+        }
+    }
+
+    /// Returns the grid dimensions.
+    #[inline]
+    pub const fn dimensions(self) -> Dimensions {
+        self.dimensions
+    }
+
+    /// Returns the grid width in cells.
+    #[inline]
+    pub const fn width(self) -> u32 {
+        self.dimensions.width
+    }
+
+    /// Returns the grid height in cells.
+    #[inline]
+    pub const fn height(self) -> u32 {
+        self.dimensions.height
+    }
+
+    /// Returns the grid area.
+    #[inline]
+    pub const fn area(self) -> u32 {
+        self.dimensions.area()
+    }
+
+    /// Returns the total number of mines.
+    #[inline]
+    pub const fn mine_count(self) -> u32 {
+        self.mine_count
+    }
+}
+
+impl Display for BoardConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.dimensions, self.mine_count)
+    }
+}
+
 /// A 2D coordinate (`x`, `y`) on the Minesweeper grid, with `(0, 0)` at the top-left corner.
 #[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Point {
@@ -151,18 +341,18 @@ impl DirectionSet {
 
     /// Given a point in a fixed size field, return the set of neighbors, taking
     /// edges into consideration.
-    pub fn all_neighbors(p: Point, width: u32, height: u32) -> DirectionSet {
+    pub fn all_neighbors(p: Point, dimensions: Dimensions) -> DirectionSet {
         let mut neighbors = Self::EMPTY;
         if p.x == 0 {
             neighbors |= Self::W_DIRECTIONS;
         }
-        if p.x >= width - 1 {
+        if p.x >= dimensions.width - 1 {
             neighbors |= Self::E_DIRECTIONS;
         }
         if p.y == 0 {
             neighbors |= Self::N_DIRECTIONS;
         }
-        if p.y >= height - 1 {
+        if p.y >= dimensions.height - 1 {
             neighbors |= Self::S_DIRECTIONS;
         }
         !neighbors
@@ -762,36 +952,38 @@ mod tests {
     fn test_all_neighbors_3x3_and_degenerate_grids() {
         // 3x3 grid corners, edges, and center
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 0, y: 0 }, 3, 3),
+            DirectionSet::all_neighbors(Point { x: 0, y: 0 }, Dimensions::new(3, 3)),
             E | S | SE
         );
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 2, y: 0 }, 3, 3),
+            DirectionSet::all_neighbors(Point { x: 2, y: 0 }, Dimensions::new(3, 3)),
             W | SW | S
         );
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 0, y: 2 }, 3, 3),
+            DirectionSet::all_neighbors(Point { x: 0, y: 2 }, Dimensions::new(3, 3)),
             N | NE | E
         );
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 2, y: 2 }, 3, 3),
+            DirectionSet::all_neighbors(Point { x: 2, y: 2 }, Dimensions::new(3, 3)),
             NW | N | W
         );
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 1, y: 0 }, 3, 3),
+            DirectionSet::all_neighbors(Point { x: 1, y: 0 }, Dimensions::new(3, 3)),
             W | E | SW | S | SE
         );
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 1, y: 1 }, 3, 3).len(),
+            DirectionSet::all_neighbors(Point { x: 1, y: 1 }, Dimensions::new(3, 3)).len(),
             8
         );
 
         // 1x1 grid has no valid neighbors
-        assert!(DirectionSet::all_neighbors(Point { x: 0, y: 0 }, 1, 1).is_empty());
+        assert!(
+            DirectionSet::all_neighbors(Point { x: 0, y: 0 }, Dimensions::new(1, 1)).is_empty()
+        );
 
         // 1x3 vertical strip (middle cell only has N and S)
         assert_eq!(
-            DirectionSet::all_neighbors(Point { x: 0, y: 1 }, 1, 3),
+            DirectionSet::all_neighbors(Point { x: 0, y: 1 }, Dimensions::new(1, 3)),
             N | S
         );
     }
@@ -896,9 +1088,18 @@ mod tests {
         assert_eq!(center.neighbor(SE), Point::new(3, 3));
 
         // Horizontal 3x1 strip neighbor bounds
-        assert_eq!(DirectionSet::all_neighbors(Point::new(0, 0), 3, 1), !!E);
-        assert_eq!(DirectionSet::all_neighbors(Point::new(1, 0), 3, 1), W | E);
-        assert_eq!(DirectionSet::all_neighbors(Point::new(2, 0), 3, 1), !!W);
+        assert_eq!(
+            DirectionSet::all_neighbors(Point::new(0, 0), Dimensions::new(3, 1)),
+            !!E
+        );
+        assert_eq!(
+            DirectionSet::all_neighbors(Point::new(1, 0), Dimensions::new(3, 1)),
+            W | E
+        );
+        assert_eq!(
+            DirectionSet::all_neighbors(Point::new(2, 0), Dimensions::new(3, 1)),
+            !!W
+        );
     }
 
     #[test]

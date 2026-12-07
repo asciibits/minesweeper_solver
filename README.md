@@ -12,9 +12,9 @@ An incremental constraint-based Minesweeper solver, probability calculator, and 
 ## Quick Start
 
 ```rust
-use minesweeper_solver::{BoardHunter, Point};
+use minesweeper_solver::{BoardConfig, BoardHunter, Point};
 
-let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
 let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
 
 let start = hunted.start();

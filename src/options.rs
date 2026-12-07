@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(unused_imports)]
-use crate::{DifficultyLevel, MineField};
 use crate::{
-    LevelGranularity, Point,
+    BoardConfig, Dimensions, LevelGranularity, Point,
     mine_field::{DEFAULT_MINE_DENSITY, MAX_SIZE, normalize_fallback_density},
 };
+#[allow(unused_imports)]
+use crate::{DifficultyLevel, MineField};
 
 /// Deterministic work and wall-clock duration limits for bounded [`BoardHunter`](crate::BoardHunter)
 /// or [`MineField`] operations.
@@ -509,32 +509,24 @@ impl PartitionSolveSummary {
 pub enum SolverError {
     /// The requested board dimensions exceed the maximum supported cell count.
     AreaTooLarge {
-        /// Requested board width in cells.
-        width: u32,
-        /// Requested board height in cells.
-        height: u32,
+        /// Requested board dimensions.
+        dimensions: Dimensions,
     },
     /// The requested board dimensions include a zero width or height.
     AreaTooSmall,
     /// The requested mine count is greater than the total number of cells.
     MineCountTooLarge {
-        /// Requested total mine count.
-        mine_count: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
+        /// Board Config, containing width, height, and mine_count.
+        board_config: BoardConfig,
     },
     /// The requested mine count exceeds the cells available outside the reserved safe/zero region.
     TooManyMinesForReservedRegion {
-        /// Requested total mine count.
-        mine_count: u32,
         /// Number of playable cells available outside the reserved safe/zero region.
         available: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
+        /// Requested total mine count.
+        mine_count: u32,
+        /// Board dimensions.
+        dimensions: Dimensions,
     },
     /// The requested minimum inference count exceeds the playable cells outside the reserved
     /// safe/zero region.
@@ -543,19 +535,16 @@ pub enum SolverError {
         required: u32,
         /// Maximum inferable cells outside the reserved safe/zero region.
         available: u32,
-        /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
+        /// Board dimensions.
+        dimensions: Dimensions,
     },
     /// A cell coordinate lies outside the board's `width` and `height`.
     CoordinatesOutOfBounds {
         /// Out-of-bounds cell coordinate.
         point: Point,
         /// Board width in cells.
-        width: u32,
-        /// Board height in cells.
-        height: u32,
+        /// Board dimensions.
+        dimensions: Dimensions,
     },
     /// An opened cell count exceeds the maximum possible 8 neighbors.
     InvalidOpenedCount {
@@ -574,47 +563,46 @@ pub enum SolverError {
 impl fmt::Display for SolverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SolverError::AreaTooLarge { width, height } => write!(
+            SolverError::AreaTooLarge { dimensions } => write!(
                 f,
-                "The mine field area ({width} x {height}) must be below {} (with a little padding for borders).",
+                "The mine field area ({dimensions}) must be below {} (with a little padding for borders).",
                 MAX_SIZE
             ),
             SolverError::AreaTooSmall => write!(f, "The width and height must both be >= 1"),
             SolverError::MineCountTooLarge {
-                mine_count,
-                width,
-                height,
+                board_config:
+                    BoardConfig {
+                        dimensions,
+                        mine_count,
+                    },
             } => {
                 write!(
                     f,
-                    "The mine count ({mine_count}) must be less than or equal to the area of the mine field ({width} x {height})."
+                    "The mine count ({mine_count}) must be less than or equal to the area of the mine field ({dimensions})."
                 )
             }
             SolverError::TooManyMinesForReservedRegion {
                 mine_count,
                 available,
-                width,
-                height,
+                dimensions,
             } => write!(
                 f,
-                "The mine count ({mine_count}) exceeds the {available} cells available outside the reserved region on a {width} x {height} board."
+                "The mine count ({mine_count}) exceeds the {available} cells available outside the reserved region on a {dimensions} board."
             ),
             SolverError::TooManyInferencesForReservedRegion {
                 required,
                 available,
-                width,
-                height,
+                dimensions,
             } => write!(
                 f,
-                "The required inference count ({required}) exceeds the {available} inferable cells available outside the reserved region on a {width} x {height} board."
+                "The required inference count ({required}) exceeds the {available} inferable cells available outside the reserved region on a {dimensions} board."
             ),
             SolverError::CoordinatesOutOfBounds {
                 point: p,
-                width,
-                height,
+                dimensions,
             } => write!(
                 f,
-                "The provided coordinates {p} are outside the mine field ({width} x {height})."
+                "The provided coordinates {p} are outside the mine field ({dimensions})."
             ),
             SolverError::InvalidOpenedCount { point: p, count } => write!(
                 f,

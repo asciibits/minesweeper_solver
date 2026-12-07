@@ -12,10 +12,10 @@
 //! # Quick Start
 //!
 //! ```
-//! use minesweeper_solver::{BoardHunter, Point};
+//! use minesweeper_solver::{BoardConfig, BoardHunter, Point};
 //!
 //! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
-//! let mut hunter = BoardHunter::no_guess(9, 9, 10).unwrap();
+//! let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER).unwrap();
 //! let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
 //!
 //! // Replay it on a fresh MineField until won:
@@ -76,7 +76,7 @@ pub use cell::api::{
     BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue, LevelGranularity,
 };
 pub use game::Game;
-pub use grid::Point;
+pub use grid::{BoardConfig, Dimensions, Point};
 pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntedBoard};
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;

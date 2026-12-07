@@ -5,7 +5,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    EntropySource, InferredValue, MineField, Point, StartConstraint,
+    BoardConfig, Dimensions, EntropySource, InferredValue, MineField, Point, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
     options::SolverError,
@@ -48,7 +48,7 @@ impl ExpandScratch {
 /// ```
 /// # use minesweeper_solver::{CellValue, Game, Point};
 /// // Start a 3x3 game with a single mine at the bottom-right corner (2, 2):
-/// let mut game = Game::from_points(3, 3, [Point::new(2, 2)]).unwrap();
+/// let mut game = Game::from_points(minesweeper_solver::Dimensions::new(3, 3), [Point::new(2, 2)]).unwrap();
 ///
 /// // Flood-fill from top-left (0, 0), which has Opened(0), automatically exposing
 /// // the connected zero region and its numbered boundary:
@@ -81,16 +81,20 @@ impl Game {
     ///
     /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `width` ×
     /// `height` fails board dimension validation.
-    pub fn empty(width: u32, height: u32) -> Result<Self, SolverError> {
-        Board::empty(width, height).map(Self::from_board)
+    pub fn empty(dimensions: Dimensions) -> Result<Self, SolverError> {
+        Board::empty(dimensions).map(Self::from_board)
     }
 
     /// Creates a [`Game`] wrapping an existing ground-truth [`Board`] with playable cells
     /// initialized to [`crate::CellValue::Unknown`] and any walls pre-populated as
     /// [`crate::CellValue::Wall`].
     pub fn from_board(board: Board) -> Self {
-        let mut field =
-            MineField::with_mine_count(board.width(), board.height(), board.mine_count()).unwrap();
+        let mut field = MineField::with_mine_count(BoardConfig::new(
+            board.width(),
+            board.height(),
+            board.mine_count(),
+        ))
+        .unwrap();
         if board.wall_count() > 0 {
             field
                 .set_cells(board.walls().map(|point| UserCell {
@@ -114,14 +118,13 @@ impl Game {
     ///
     /// Returns the same validation errors as [`Board::from_points`].
     pub fn from_points(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mines: impl IntoIterator<Item = Point>,
     ) -> Result<Self, SolverError> {
-        Board::from_points(width, height, mines).map(Self::from_board)
+        Board::from_points(dimensions, mines).map(Self::from_board)
     }
 
-    /// Creates a [`Game`] of dimensions `width` × `height` with mines placed at `mines`
+    /// Creates a [`Game`] of dimensions `dimensions` with mines placed at `mines`
     /// and interior walls placed at `walls`. If a coordinate appears in both iterators, `walls`
     /// takes precedence.
     ///
@@ -129,12 +132,11 @@ impl Game {
     ///
     /// Returns the same validation errors as [`Board::from_points_with_walls`].
     pub fn from_points_with_walls(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mines: impl IntoIterator<Item = Point>,
         walls: impl IntoIterator<Item = Point>,
     ) -> Result<Self, SolverError> {
-        Board::from_points_with_walls(width, height, mines, walls).map(Self::from_board)
+        Board::from_points_with_walls(dimensions, mines, walls).map(Self::from_board)
     }
 
     /// Creates a [`Game`] from a single ground-truth `spec` or a two-part spec separated by
@@ -157,8 +159,8 @@ impl Game {
     ///      ...",
     /// );
     ///
-    /// assert_eq!(game.mine_field().width(), 3);
-    /// assert_eq!(game.mine_field().height(), 2);
+    /// assert_eq!(game.mine_field().dimensions().width(), 3);
+    /// assert_eq!(game.mine_field().dimensions().height(), 2);
     /// assert_eq!(
     ///     game.mine_field().cell(Point::new(1, 0)).value,
     ///     CellValue::Opened(1)
@@ -206,20 +208,15 @@ impl Game {
                     ),
                 });
             }
-            let width = game.board.width();
-            let height = game.board.height();
+            let dimensions = game.board.dimensions();
             let mut updates = Vec::new();
             for (point, ch) in MineField::spec_coords(grid_spec) {
-                if point.x >= width || point.y >= height {
-                    return Err(SolverError::CoordinatesOutOfBounds {
-                        point,
-                        width,
-                        height,
-                    });
+                if !dimensions.contains(point) {
+                    return Err(SolverError::CoordinatesOutOfBounds { point, dimensions });
                 }
                 let value = match ch {
                     '+' => {
-                        let idx = cell_idx(point, width) as usize;
+                        let idx = dimensions.cell_idx(point) as usize;
                         Some(game.board.cell_at_mut(idx).into())
                     }
                     _ => MineField::try_spec_char_to_value(ch)?,
@@ -251,7 +248,7 @@ impl Game {
     /// ```
     /// # use minesweeper_solver::{CellValue, Game, Point, StartConstraint};
     /// let start = Point::new(2, 2);
-    /// let mut game = Game::random(5, 5, 3, StartConstraint::ZeroRegion(start), 1u64).unwrap();
+    /// let mut game = Game::random(minesweeper_solver::BoardConfig::new(5, 5, 3), StartConstraint::ZeroRegion(start), 1u64).unwrap();
     /// game.expand_points([start]);
     /// assert_eq!(game.into_mine_field().cell(start).value, CellValue::Opened(0));
     /// ```
@@ -260,13 +257,11 @@ impl Game {
     ///
     /// Returns the same validation errors as [`Board::random`].
     pub fn random(
-        width: u32,
-        height: u32,
-        mine_count: u32,
+        config: BoardConfig,
         start: StartConstraint,
         entropy: impl EntropySource,
     ) -> Result<Self, SolverError> {
-        Board::random(width, height, mine_count, start, entropy).map(Self::from_board)
+        Board::random(config, start, entropy).map(Self::from_board)
     }
 
     pub(crate) fn reset_board_only_with_zero_region(
@@ -588,21 +583,24 @@ impl Display for Game {
         }
         writeln!(f)?;
 
-        for y in 0..self.field.height() {
-            for x in 0..self.field.width() {
-                let cell = self.field.cell(Point::new(x, y));
-                let ch = match (cell.value, cell.inferred) {
-                    (UserCellValue::Mine, _) => '*',
-                    (UserCellValue::Wall, _) => '@',
-                    (UserCellValue::Opened(_), _) => '+',
-                    (UserCellValue::Unknown, InferredValue::None) => '.',
-                    (UserCellValue::Unknown, InferredValue::Safe(_)) => '#',
-                    (UserCellValue::Unknown, InferredValue::Mine(_)) => 'x',
-                };
-                write!(f, "{ch}")?;
+        let mut last_y = 0;
+        for pt in self.field.dimensions().points() {
+            if pt.y != last_y {
+                writeln!(f)?;
+                last_y = pt.y;
             }
-            writeln!(f)?;
+            let cell = self.field.cell(pt);
+            let ch = match (cell.value, cell.inferred) {
+                (UserCellValue::Mine, _) => '*',
+                (UserCellValue::Wall, _) => '@',
+                (UserCellValue::Opened(_), _) => '+',
+                (UserCellValue::Unknown, InferredValue::None) => '.',
+                (UserCellValue::Unknown, InferredValue::Safe(_)) => '#',
+                (UserCellValue::Unknown, InferredValue::Mine(_)) => 'x',
+            };
+            write!(f, "{ch}")?;
         }
+        writeln!(f)?;
         Ok(())
     }
 }
@@ -610,18 +608,21 @@ impl Display for Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SolveDepth;
+    use crate::cell::{FlagMask, IndexedCell};
     use crate::grid::DirectionSet;
     use crate::metrics::AggregatedMetrics;
+    use crate::{Dimensions, SolveDepth, SolveOptions};
     use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
     #[test]
     fn test_game_from_points_and_expose_cells() {
         // 3x2 board with mines at (0, 0) and (2, 1)
-        let mut game =
-            Game::from_points(3, 2, [Point { x: 0, y: 0 }, Point { x: 2, y: 1 }]).unwrap();
-        assert_eq!(game.mine_field().width(), 3);
-        assert_eq!(game.mine_field().height(), 2);
+        let mut game = Game::from_points(
+            Dimensions::new(3, 2),
+            [Point { x: 0, y: 0 }, Point { x: 2, y: 1 }],
+        )
+        .unwrap();
+        assert_eq!(game.mine_field().dimensions(), Dimensions::new(3, 2));
         assert_eq!(game.mine_field().mine_count(), Some(2));
 
         // Initially all cells on the MineField are Unknown
@@ -647,19 +648,18 @@ mod tests {
             UserCellValue::Unknown
         );
         assert_eq!(
-            Game::from_points(2, 2, [Point::new(2, 0)]).unwrap_err(),
+            Game::from_points(Dimensions::new(2, 2), [Point::new(2, 0)]).unwrap_err(),
             SolverError::CoordinatesOutOfBounds {
                 point: Point::new(2, 0),
-                width: 2,
-                height: 2,
+                dimensions: Dimensions::new(2, 2),
             }
         );
         assert_eq!(
-            Game::from_points_with_walls(2, 2, [], [Point::new(0, 2)]).unwrap_err(),
+            Game::from_points_with_walls(Dimensions::new(2, 2), [], [Point::new(0, 2)])
+                .unwrap_err(),
             SolverError::CoordinatesOutOfBounds {
                 point: Point::new(0, 2),
-                width: 2,
-                height: 2,
+                dimensions: Dimensions::new(2, 2)
             }
         );
     }
@@ -672,8 +672,7 @@ mod tests {
              *8*
              ***",
         );
-        assert_eq!(game.mine_field().width(), 3);
-        assert_eq!(game.mine_field().height(), 3);
+        assert_eq!(game.mine_field().dimensions(), Dimensions::new(3, 3));
         assert_eq!(game.mine_field().mine_count(), Some(8));
 
         game.expose_points([Point { x: 1, y: 1 }]);
@@ -750,7 +749,7 @@ mod tests {
         // leaving only (3, 2) unexposed (and inferred as Mine once the Basic solver runs!)
         game.expand_points([Point { x: 0, y: 0 }]);
         let mut field = game.into_mine_field();
-        field.solve_with_options(crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic));
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         for y in 0..3 {
             for x in 0..4 {
                 let pt = Point { x, y };
@@ -770,22 +769,28 @@ mod tests {
     #[test]
     fn test_game_random_and_zero_region() {
         let mut r = rng();
-        let random_game =
-            Game::random(6, 5, 7, StartConstraint::Unconstrained, || r.next_u64()).unwrap();
+        let random_game = Game::random(
+            BoardConfig::new(6, 5, 7),
+            StartConstraint::Unconstrained,
+            || r.next_u64(),
+        )
+        .unwrap();
         assert_eq!(random_game.board().width(), 6);
         assert_eq!(random_game.board().height(), 5);
         assert_eq!(random_game.board().mines().count(), 7);
         assert_eq!(random_game.mine_field().mine_count(), Some(7));
 
         let zero_pt = Point { x: 2, y: 2 };
-        let mut zero_game = Game::random(6, 5, 10, StartConstraint::ZeroRegion(zero_pt), || {
-            r.next_u64()
-        })
+        let mut zero_game = Game::random(
+            BoardConfig::new(6, 5, 10),
+            StartConstraint::ZeroRegion(zero_pt),
+            || r.next_u64(),
+        )
         .unwrap();
         zero_game.expand_points([zero_pt]);
         let field = zero_game.into_mine_field();
         assert_eq!(field.cell(zero_pt).value, UserCellValue::Opened(0));
-        for dir in DirectionSet::all_neighbors(zero_pt, 6, 5) {
+        for dir in DirectionSet::all_neighbors(zero_pt, Dimensions::new(6, 5)) {
             assert!(matches!(
                 field.cell(zero_pt.neighbor(dir)).value,
                 UserCellValue::Opened(_)
@@ -960,8 +965,7 @@ mod tests {
              ..*",
         );
         let field = game.mine_field();
-        assert_eq!(field.width(), 3);
-        assert_eq!(field.height(), 3);
+        assert_eq!(field.dimensions(), Dimensions::new(3, 3));
         assert_eq!(field.mine_count(), Some(3));
         for y in 0..3 {
             for x in 0..3 {
@@ -975,14 +979,10 @@ mod tests {
         validation_metrics: &mut AggregatedMetrics,
     ) {
         fn partition_after_basic(field: &mut MineField) {
-            while let Some(crate::cell::IndexedCell { idx, cell }) =
-                field.subset_queue.pop(&mut field.cells)
-            {
+            while let Some(IndexedCell { idx, cell }) = field.subset_queue.pop(&mut field.cells) {
                 if cell.value.is_opened()
                     && (!cell.neighbors.unknown().is_empty()
-                        || cell
-                            .flags
-                            .is_marked_mask(crate::cell::FlagMask::IN_PARTITION.mask()))
+                        || cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask()))
                 {
                     field.partition_dirty_queue.push(&mut field.cells, idx);
                 }
@@ -1037,7 +1037,7 @@ mod tests {
     fn test_best_guess_prefers_safest_frontier_or_exterior() {
         // 1) No exterior cells remaining: must pick best frontier cell, not row-major first
         //    unknown.
-        let mut frontier_only = MineField::with_mine_count(4, 2, 3).unwrap();
+        let mut frontier_only = MineField::with_mine_count(BoardConfig::new(4, 2, 3)).unwrap();
         frontier_only.update_with_spec(".21.\n....");
         assert!(frontier_only.calculate_probabilities());
         assert_eq!(frontier_only.exterior_cells().next(), None);
@@ -1052,35 +1052,38 @@ mod tests {
 
         // 2) Exterior beats frontier: 4x2 with `2` at (0,0) and 3 mines:
         // Frontier touching (0,0)=2 has 2/3 ≈ 0.67 probability; exterior has 1/4 = 0.25.
-        let mut ext_safer = MineField::with_mine_count(4, 2, 3).unwrap();
+        let mut ext_safer = MineField::with_mine_count(BoardConfig::new(4, 2, 3)).unwrap();
         ext_safer.update_with_spec("2");
         assert!(ext_safer.calculate_probabilities());
         assert_eq!(ext_safer.best_guess(), Some(Point::new(2, 0)));
 
         // 3) Frontier beats exterior: 4x2 with `1` at (0,0) and 4 mines:
         // Frontier has 1/3 ≈ 0.33 probability; exterior has 3/4 = 0.75.
-        let mut frontier_safer = MineField::with_mine_count(4, 2, 4).unwrap();
+        let mut frontier_safer = MineField::with_mine_count(BoardConfig::new(4, 2, 4)).unwrap();
         frontier_safer.update_with_spec("1");
         assert!(frontier_safer.calculate_probabilities());
         assert_eq!(frontier_safer.best_guess(), Some(Point::new(1, 0)));
 
         // 4) Empty frontier with exterior remaining: picks first exterior cell.
-        let mut empty_frontier = MineField::with_mine_count(3, 1, 1).unwrap();
+        let mut empty_frontier = MineField::with_mine_count(BoardConfig::new(3, 1, 1)).unwrap();
         assert!(empty_frontier.calculate_probabilities());
         assert_eq!(empty_frontier.best_guess(), Some(Point::new(0, 0)));
     }
 
     #[test]
     fn test_game_random_zero_and_max_mines() {
-        let zero_mines = Game::random(4, 4, 0, StartConstraint::Unconstrained, 1u64).unwrap();
+        let zero_mines = Game::random(
+            BoardConfig::new(4, 4, 0),
+            StartConstraint::Unconstrained,
+            1u64,
+        )
+        .unwrap();
         assert_eq!(zero_mines.board().mine_count(), 0);
         assert_eq!(zero_mines.board().mines().count(), 0);
         assert_eq!(zero_mines.mine_field().mine_count(), Some(0));
 
         let max_mines = Game::random(
-            4,
-            4,
-            16 - 9,
+            BoardConfig::new(4, 4, 16 - 9),
             StartConstraint::ZeroRegion(Point::new(1, 1)),
             2u64,
         )
@@ -1092,7 +1095,7 @@ mod tests {
     fn test_deterministic_incremental_matches_fresh_rebuild() {
         let mut validation_metrics = AggregatedMetrics::default();
         let (width, height) = (12, 10);
-        let mut game = Game::empty(width, height).unwrap();
+        let mut game = Game::empty(Dimensions::new(width, height)).unwrap();
         for seed in 0..10u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let start_pt = Point {
@@ -1103,7 +1106,7 @@ mod tests {
                 .unwrap();
             game.expand_points([start_pt]);
             game.field
-                .solve_with_options(crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic));
+                .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
             validate_incremental_field(&game.field, &mut validation_metrics);
 
             // Step through incremental playthrough, validating against rebuild_from_scratch at each
@@ -1117,9 +1120,8 @@ mod tests {
                 } else {
                     break;
                 }
-                game.field.solve_with_options(
-                    crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
-                );
+                game.field
+                    .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
                 validate_incremental_field(&game.field, &mut validation_metrics);
             }
 
@@ -1136,9 +1138,8 @@ mod tests {
                 .collect();
             if !revert_pts.is_empty() {
                 game.field.set_cells(revert_pts).unwrap();
-                game.field.solve_with_options(
-                    crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic),
-                );
+                game.field
+                    .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
                 validate_incremental_field(&game.field, &mut validation_metrics);
             }
         }
@@ -1167,7 +1168,7 @@ mod tests {
         solved_game.expose_points([Point { x: 0, y: 0 }]);
         solved_game
             .mine_field_mut()
-            .solve_with_options(crate::SolveOptions::new().with_solve_depth(SolveDepth::Basic));
+            .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         let hint = solved_game
             .hint()
             .expect("hint yields exterior cell when no frontier cells left");
@@ -1178,9 +1179,7 @@ mod tests {
     fn test_reset_random_with_zero_region_and_mine_field_reset() {
         let mut rng = StdRng::seed_from_u64(42);
         let mut game = Game::random(
-            10,
-            8,
-            15,
+            BoardConfig::new(10, 8, 15),
             StartConstraint::ZeroRegion(Point { x: 0, y: 0 }),
             || rng.next_u64(),
         )
@@ -1200,7 +1199,7 @@ mod tests {
         game.expand_points([start]);
         assert!(game.mine_field().opened_count() > 0);
 
-        let mut fresh = MineField::with_mine_count(10, 8, 20).unwrap();
+        let mut fresh = MineField::with_mine_count(BoardConfig::new(10, 8, 20)).unwrap();
         let revealed: Vec<_> = game
             .mine_field()
             .cells()
@@ -1219,7 +1218,7 @@ mod tests {
 
         game.reset_random(4, StartConstraint::Unconstrained, 11u64)
             .unwrap();
-        assert_eq!(game.mine_field().width(), 10);
+        assert_eq!(game.mine_field().dimensions().width, 10);
         assert_eq!(game.mine_field().mine_count(), Some(4));
         game.reset_random(79, StartConstraint::SafeCell(Point::new(2, 2)), 17u64)
             .unwrap();
@@ -1264,8 +1263,12 @@ mod tests {
         assert!(game.mine_field().is_won());
 
         // Clicking a wall directly in expand_points is a no-op that preserves Wall state.
-        let mut walled =
-            Game::from_points_with_walls(3, 1, [Point::new(2, 0)], [Point::new(1, 0)]).unwrap();
+        let mut walled = Game::from_points_with_walls(
+            Dimensions::new(3, 1),
+            [Point::new(2, 0)],
+            [Point::new(1, 0)],
+        )
+        .unwrap();
         walled.expand_points([Point::new(1, 0)]);
         assert_eq!(
             walled.mine_field().cell(Point::new(1, 0)).value,
@@ -1283,31 +1286,32 @@ mod tests {
         assert_eq!(game.board(), &board);
         game.expose_points([Point::new(1, 0)]);
 
-        let mut game_4x4 = Game::random(4, 4, 2, StartConstraint::Unconstrained, 1u64).unwrap();
+        let mut game_4x4 = Game::random(
+            BoardConfig::new(4, 4, 2),
+            StartConstraint::Unconstrained,
+            1u64,
+        )
+        .unwrap();
         let saved_4x4 = game_4x4.to_string();
         assert_eq!(
             game_4x4.reset_random(17, StartConstraint::Unconstrained, 1u64),
             Err(SolverError::MineCountTooLarge {
-                mine_count: 17,
-                width: 4,
-                height: 4,
+                board_config: BoardConfig::new(4, 4, 17)
             })
         );
         assert_eq!(
             game_4x4.reset_random(8, StartConstraint::ZeroRegion(Point::new(1, 1)), 1u64),
             Err(SolverError::TooManyMinesForReservedRegion {
-                mine_count: 8,
                 available: 7,
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
+                mine_count: 8,
             })
         );
         assert_eq!(
             game_4x4.reset_random(1, StartConstraint::SafeCell(Point::new(4, 0)), 1u64),
             Err(SolverError::CoordinatesOutOfBounds {
                 point: Point::new(4, 0),
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
             })
         );
         assert_eq!(game_4x4.to_string(), saved_4x4);
@@ -1336,7 +1340,7 @@ mod tests {
         assert!(std::panic::catch_unwind(|| Game::from_spec("*.\n..\n===\n..\n..\n..")).is_err());
 
         // `Game::empty` and `Game::hide_points`:
-        let mut empty_game = Game::empty(4, 3).unwrap();
+        let mut empty_game = Game::empty(Dimensions::new(4, 3)).unwrap();
         assert_eq!(empty_game.board().mine_count(), 0);
         assert_eq!(empty_game.mine_field().mine_count(), Some(0));
         assert_eq!(empty_game.mine_field().opened_count(), 0);
@@ -1344,7 +1348,10 @@ mod tests {
             empty_game.mine_field().cell(Point::new(0, 0)).value,
             UserCellValue::Unknown
         );
-        assert_eq!(Game::empty(0, 4).unwrap_err(), SolverError::AreaTooSmall);
+        assert_eq!(
+            Game::empty(Dimensions::new(0, 4)).unwrap_err(),
+            SolverError::AreaTooSmall
+        );
 
         empty_game
             .reset_random(2, StartConstraint::ZeroRegion(Point::new(0, 0)), 5u64)

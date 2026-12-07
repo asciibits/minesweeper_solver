@@ -1,6 +1,8 @@
 use std::assert_matches;
 
-use minesweeper_solver::{AggregatedMetrics, CellValue, Game, Point, StartConstraint};
+use minesweeper_solver::{
+    AggregatedMetrics, BoardConfig, CellValue, Dimensions, Game, Point, StartConstraint,
+};
 use rand::{Rng, RngExt, SeedableRng, rng, rngs::StdRng};
 
 #[derive(Clone, Copy)]
@@ -17,9 +19,7 @@ enum StartMode {
 
 #[derive(Clone, Copy)]
 struct PlaythroughConfig {
-    width: u32,
-    height: u32,
-    mine_count: u32,
+    board_config: BoardConfig,
     start_mode: StartMode,
     continue_after_loss: bool,
 }
@@ -31,9 +31,7 @@ fn main() {
     let mut validation_metrics = AggregatedMetrics::default();
 
     let config = PlaythroughConfig {
-        width: 30,
-        height: 16,
-        mine_count: 99,
+        board_config: BoardConfig::EXPERT,
         start_mode: StartMode::RandomZeroRegion,
         continue_after_loss: true,
     };
@@ -43,7 +41,7 @@ fn main() {
 
     let mut warmup_metrics = AggregatedMetrics::default();
     let mut warmup_validation = AggregatedMetrics::default();
-    let mut game = Game::empty(config.width, config.height).unwrap();
+    let mut game = Game::empty(config.board_config.dimensions).unwrap();
     for _ in 0..warmup_count {
         let seed = rng.next_u64();
         test_single_random_incremental_play_through(
@@ -83,9 +81,11 @@ fn test_single_random_incremental_play_through(
     rng: &mut impl Rng,
 ) {
     let PlaythroughConfig {
-        width,
-        height,
-        mine_count,
+        board_config:
+            BoardConfig {
+                dimensions: Dimensions { width, height },
+                mine_count,
+            },
         start_mode,
         continue_after_loss,
     } = config;

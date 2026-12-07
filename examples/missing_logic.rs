@@ -1,11 +1,11 @@
 use minesweeper_solver::{
-    Game, LevelGranularity, Point, SolveDepth, SolveOptions, StartConstraint,
+    Dimensions, Game, LevelGranularity, Point, SolveDepth, SolveOptions, StartConstraint,
 };
 use rand::{Rng, rng};
 
 fn main() {
     let pt = Point::new(5, 5);
-    let mut game = Game::empty(30, 16).unwrap();
+    let mut game = Game::empty(Dimensions::EXPERT).unwrap();
     let mut inferred = Vec::with_capacity(48);
 
     'game: loop {
