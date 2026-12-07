@@ -1228,11 +1228,38 @@ impl MineField {
     pub fn calculate_probabilities_with_options(&mut self, options: SolveOptions) -> SolveOutcome {
         let normalized_options = options.normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
+        let (complete, interrupted, skipped_too_large, has_safe_cell) =
+            self.calculate_probabilities_core(normalized_options, &mut budget);
+        budget.into_outcome(
+            normalized_options,
+            complete,
+            interrupted,
+            skipped_too_large,
+            has_safe_cell,
+        )
+    }
 
-        let prefix = self.solve_logical_prefix(SolveDepth::Pair, normalized_options, &mut budget);
+    pub(crate) fn calculate_probabilities_with_budget(
+        &mut self,
+        granularity: LevelGranularity,
+        budget: &mut SolveBudget,
+    ) -> (bool, bool) {
+        let normalized_options = SolveOptions::new()
+            .with_level_granularity(granularity)
+            .normalize();
+        let (_, interrupted, _, has_safe_cell) =
+            self.calculate_probabilities_core(normalized_options, budget);
+        (has_safe_cell, interrupted)
+    }
+
+    fn calculate_probabilities_core(
+        &mut self,
+        normalized_options: SolveOptions,
+        budget: &mut SolveBudget,
+    ) -> (bool, bool, bool, bool) {
+        let prefix = self.solve_logical_prefix(SolveDepth::Pair, normalized_options, budget);
         if prefix.interrupted {
-            return budget.into_outcome(
-                normalized_options,
+            return (
                 false,
                 true,
                 false,
@@ -1244,8 +1271,7 @@ impl MineField {
             self.cached_probabilities_summary(Some(normalized_options.fallback_density))
         {
             self.metrics.inc(Counter::ProbabilityCacheHits);
-            return budget.into_outcome(
-                normalized_options,
+            return (
                 summary.is_complete(),
                 false,
                 summary.skipped_too_large > 0,
@@ -1258,10 +1284,9 @@ impl MineField {
             normalized_options,
             true,
             false,
-            &mut budget,
+            budget,
         );
-        budget.into_outcome(
-            normalized_options,
+        (
             outcome.summary.is_complete(),
             outcome.summary.interrupted > 0,
             outcome.summary.skipped_too_large > 0,

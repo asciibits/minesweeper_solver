@@ -30,12 +30,14 @@ pub enum HuntStrategy {
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
-/// Requires the board to be completely solvable without guessing from the starting position
-/// ([`HuntCriteria::no_guess`]), and optionally enforces per-[`DifficultyLevel`] wave/inference
-/// bounds ([`HuntCriteria::with_min_waves`], [`HuntCriteria::with_max_waves`],
-/// [`HuntCriteria::with_min_inferences`], [`HuntCriteria::with_max_inferences`]) as well as
-/// [`InferenceStats::difficulty_score`] bounds ([`HuntCriteria::with_min_difficulty_score`],
-/// [`HuntCriteria::with_max_difficulty_score`]).
+/// Use [`HuntCriteria::no_guess`] to require boards that are completely solvable without guessing
+/// from the starting position (`max_guesses == 0`), or [`HuntCriteria::new`] to allow any number
+/// of guesses (`0..=u32::MAX`). Optionally enforces guess-count bounds
+/// ([`HuntCriteria::with_min_guesses`], [`HuntCriteria::with_max_guesses`]),
+/// per-[`DifficultyLevel`] wave/inference bounds ([`HuntCriteria::with_min_waves`],
+/// [`HuntCriteria::with_max_waves`], [`HuntCriteria::with_min_inferences`],
+/// [`HuntCriteria::with_max_inferences`]), and [`InferenceStats::difficulty_score`] bounds
+/// ([`HuntCriteria::with_min_difficulty_score`], [`HuntCriteria::with_max_difficulty_score`]).
 ///
 /// # Waves vs. Inferences
 ///
@@ -80,6 +82,8 @@ pub enum HuntStrategy {
 #[non_exhaustive]
 #[must_use]
 pub struct HuntCriteria {
+    min_guesses: u32,
+    max_guesses: u32,
     min_inferences: [u32; DifficultyLevel::COUNT],
     max_inferences: [u32; DifficultyLevel::COUNT],
     min_waves: [u32; DifficultyLevel::COUNT],
@@ -90,12 +94,16 @@ pub struct HuntCriteria {
 }
 
 impl HuntCriteria {
-    /// Requires the generated board to be completely solvable without guessing from the
-    /// configured starting position, with no minimum or maximum per-level inference or wave
-    /// thresholds.
+    /// Creates unbounded hunt criteria allowing any number of guesses (`0..=u32::MAX`) and
+    /// imposing no per-level inference, wave, or difficulty score thresholds.
+    ///
+    /// Use [`HuntCriteria::no_guess`] (or [`HuntCriteria::with_max_guesses`] with `0`) to require
+    /// boards that are completely solvable without guessing.
     #[inline]
-    pub const fn no_guess() -> Self {
+    pub const fn new() -> Self {
         Self {
+            min_guesses: 0,
+            max_guesses: u32::MAX,
             min_inferences: [0; DifficultyLevel::COUNT],
             max_inferences: [u32::MAX; DifficultyLevel::COUNT],
             min_waves: [0; DifficultyLevel::COUNT],
@@ -104,6 +112,47 @@ impl HuntCriteria {
             max_difficulty_score: None,
             strategy: HuntStrategy::UniformRejection,
         }
+    }
+
+    /// Requires the generated board to be completely solvable without guessing from the
+    /// configured starting position (`max_guesses == 0`), with no minimum or maximum per-level
+    /// inference or wave thresholds.
+    #[inline]
+    pub const fn no_guess() -> Self {
+        Self::new().with_max_guesses(0)
+    }
+
+    /// Requires at least `min` guesses when solving the board from the configured starting
+    /// position.
+    ///
+    /// Note that [`HuntCriteria::no_guess`] sets `max_guesses` to `0`; if starting from
+    /// `no_guess()`, also raise [`HuntCriteria::with_max_guesses`] (or start from
+    /// [`HuntCriteria::new`]).
+    #[inline]
+    pub const fn with_min_guesses(mut self, min: u32) -> Self {
+        self.min_guesses = min;
+        self
+    }
+
+    /// Allows at most `max` guesses when solving the board from the configured starting position.
+    ///
+    /// Setting `max` to `0` requires a no-guess board (equivalent to [`HuntCriteria::no_guess`]).
+    #[inline]
+    pub const fn with_max_guesses(mut self, max: u32) -> Self {
+        self.max_guesses = max;
+        self
+    }
+
+    /// Returns the configured minimum guess count required.
+    #[inline]
+    pub const fn min_guesses(&self) -> u32 {
+        self.min_guesses
+    }
+
+    /// Returns the configured maximum guess count allowed (`u32::MAX` when unbounded).
+    #[inline]
+    pub const fn max_guesses(&self) -> u32 {
+        self.max_guesses
     }
 
     /// Requires at least `min` cell inferences (safe + mine) at `level` while solving the board
@@ -323,12 +372,13 @@ impl Default for HuntCriteria {
 }
 
 /// A generated Minesweeper [`Board`] satisfying a [`BoardHunter`]'s criteria, paired with hunt
-/// metadata (`start`, `attempts`, and [`InferenceStats`]).
+/// metadata (`start`, `attempts`, `guesses`, and [`InferenceStats`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntedBoard {
     board: Board,
     start: Point,
     attempts: u64,
+    guesses: u32,
     inference_stats: InferenceStats,
 }
 
@@ -385,6 +435,13 @@ impl HuntedBoard {
     #[inline]
     pub const fn attempts(&self) -> u64 {
         self.attempts
+    }
+
+    /// Number of guesses required while solving this board from [`Self::start`] using optimal
+    /// hinted play ([`Game::hint`]).
+    #[inline]
+    pub const fn guesses(&self) -> u32 {
+        self.guesses
     }
 
     /// Per-[`DifficultyLevel`] inference statistics recorded while solving this board from
@@ -732,7 +789,7 @@ impl BoardHunter {
                 })?;
             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
-            if self.game.board().has_unavoidable_guess() {
+            if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
             self.game.reset_field_to_board()?;
@@ -746,34 +803,37 @@ impl BoardHunter {
                 &mut budget,
                 &mut entropy,
             ) {
-                CandidateEval::Qualified(fast_stats) => {
-                    let inference_stats = if criteria_granularity == LevelGranularity::Detailed {
-                        fast_stats
-                    } else {
-                        self.game.reset_field_to_board()?;
-                        match eval_candidate(
-                            &mut self.game,
-                            start,
-                            max_rounds,
-                            self.criteria,
-                            LevelGranularity::Detailed,
-                            &mut budget,
-                            &mut entropy,
-                        ) {
-                            CandidateEval::Qualified(detailed_stats) => detailed_stats,
-                            CandidateEval::Rejected => continue,
-                            CandidateEval::Interrupted => {
-                                return Ok(HuntOutcome {
-                                    board: best.map(|(_, board)| board),
-                                    attempts,
-                                    interrupted: true,
-                                    limits: budget
-                                        .remaining_options_for(normalized_options)
-                                        .limits(),
-                                });
+                CandidateEval::Qualified(fast_stats, fast_guesses) => {
+                    let (inference_stats, guesses) =
+                        if criteria_granularity == LevelGranularity::Detailed {
+                            (fast_stats, fast_guesses)
+                        } else {
+                            self.game.reset_field_to_board()?;
+                            match eval_candidate(
+                                &mut self.game,
+                                start,
+                                max_rounds,
+                                self.criteria,
+                                LevelGranularity::Detailed,
+                                &mut budget,
+                                &mut entropy,
+                            ) {
+                                CandidateEval::Qualified(detailed_stats, detailed_guesses) => {
+                                    (detailed_stats, detailed_guesses)
+                                }
+                                CandidateEval::Rejected => continue,
+                                CandidateEval::Interrupted => {
+                                    return Ok(HuntOutcome {
+                                        board: best.map(|(_, board)| board),
+                                        attempts,
+                                        interrupted: true,
+                                        limits: budget
+                                            .remaining_options_for(normalized_options)
+                                            .limits(),
+                                    });
+                                }
                             }
-                        }
-                    };
+                        };
                     let score = inference_stats.difficulty_score(playable_cells);
                     if best
                         .as_ref()
@@ -785,6 +845,7 @@ impl BoardHunter {
                                 board: self.game.board().clone(),
                                 start,
                                 attempts,
+                                guesses,
                                 inference_stats,
                             },
                         ));
@@ -820,6 +881,14 @@ impl BoardHunter {
                 required: required_inferences,
                 available: inferable_cells,
                 dimensions: self.board_config.dimensions,
+            });
+        }
+        if self.criteria.min_guesses > self.criteria.max_guesses {
+            return Err(SolverError::InvalidSpec {
+                message: format!(
+                    "Minimum guesses ({}) exceeds maximum guesses ({})",
+                    self.criteria.min_guesses, self.criteria.max_guesses
+                ),
             });
         }
         for level in DifficultyLevel::ALL {
@@ -913,7 +982,7 @@ impl BoardHunter {
             // Charge one DFS-step equivalent per candidate attempt for board reset + initial open.
             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
-            if self.game.board().has_unavoidable_guess() {
+            if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
             self.game.reset_field_to_board()?;
@@ -927,11 +996,12 @@ impl BoardHunter {
                 &mut budget,
                 &mut entropy,
             ) {
-                CandidateEval::Qualified(inference_stats) => {
+                CandidateEval::Qualified(inference_stats, guesses) => {
                     let board = HuntedBoard {
                         board: self.game.board().clone(),
                         start,
                         attempts,
+                        guesses,
                         inference_stats,
                     };
                     return Ok(HuntOutcome {
@@ -956,7 +1026,7 @@ impl BoardHunter {
 }
 
 enum CandidateEval {
-    Qualified(InferenceStats),
+    Qualified(InferenceStats, u32),
     Rejected,
     Interrupted,
 }
@@ -1026,23 +1096,67 @@ fn try_incremental_repair(game: &mut Game, start: Point, entropy: &mut impl Entr
         .is_ok()
 }
 
-/// Evaluates whether `game` is completely solvable without guessing from `start` within
-/// `max_rounds` flood-fill rounds while satisfying `criteria` and deducting work and deadline
-/// checks from `budget`.
+enum GuessStep {
+    Advanced,
+    BudgetExceeded,
+    Rejected,
+    Interrupted,
+}
+
+/// Attempts to advance a stalled [`Game`] by computing marginal probabilities and opening the
+/// safest non-mine cell via [`Game::hint`], incrementing `guesses` if a guess is made.
 ///
-/// When `criteria.strategy == HuntStrategy::GuidedRepair`, stalls after solving at least 70% of
-/// the board trigger up to `MAX_GUIDED_REPAIRS` in-place repairs via [`try_incremental_repair`],
-/// followed by a clean [`eval_candidate_no_repair`] pass if a repaired board wins.
+/// Returns `GuessStep::BudgetExceeded` immediately without calculating probabilities if
+/// `*guesses >= criteria.max_guesses`.
+fn try_apply_guess(
+    game: &mut Game,
+    criteria: HuntCriteria,
+    granularity: LevelGranularity,
+    budget: &mut SolveBudget,
+    guesses: &mut u32,
+) -> GuessStep {
+    if *guesses >= criteria.max_guesses {
+        return GuessStep::BudgetExceeded;
+    }
+    let (found_safe, interrupted) = game
+        .mine_field_mut()
+        .calculate_probabilities_with_budget(granularity, budget);
+    if interrupted {
+        return GuessStep::Interrupted;
+    }
+    if found_safe {
+        return if game.expand_inferred_safe() {
+            GuessStep::Advanced
+        } else {
+            GuessStep::Rejected
+        };
+    }
+    let Some(guess_pt) = game.hint() else {
+        return GuessStep::Rejected;
+    };
+    *guesses += 1;
+    game.expand_points([guess_pt]);
+    GuessStep::Advanced
+}
+
+/// Evaluates whether `game` is solvable from `start` within `max_rounds` flood-fill rounds while
+/// satisfying `criteria` (including guess bounds) and deducting work and deadline checks from
+/// `budget`.
+///
+/// When `criteria.strategy == HuntStrategy::GuidedRepair`, stalls that would exceed
+/// `criteria.max_guesses` after solving at least 70% of the board trigger up to
+/// `MAX_GUIDED_REPAIRS` in-place repairs via [`try_incremental_repair`], followed by a clean
+/// [`eval_candidate_no_repair`] pass if a repaired board wins.
 ///
 /// # Entry Preconditions
 /// - `game` holds a freshly reset [`Board`] with an unrevealed [`MineField`] (`opened_count == 0`).
 /// - `start` has a mine-free 3×3 neighborhood (`Opened(0)`).
 ///
 /// # Exit Postconditions
-/// - Returns `Qualified(inference_stats)` if `game` reaches `is_won()` without guessing and meets
-///   all [`HuntCriteria`] thresholds.
-/// - Returns `Rejected` if the candidate stalls (and cannot be repaired) or can no longer satisfy
-///   `criteria` before `budget` expires.
+/// - Returns `Qualified(inference_stats, guesses)` if `game` reaches `is_won()` and meets all
+///   [`HuntCriteria`] thresholds.
+/// - Returns `Rejected` if the candidate stalls beyond `criteria.max_guesses` (and cannot be
+///   repaired) or can no longer satisfy `criteria` before `budget` expires.
 /// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
 ///   immediately rather than testing more candidates).
 fn eval_candidate(
@@ -1059,12 +1173,13 @@ fn eval_candidate(
         has_min_inferences || criteria.has_min_waves() || criteria.min_difficulty_score.is_some();
     let has_max_bounds = criteria.has_max_bounds();
     let mut repairs = 0usize;
+    let mut guesses = 0u32;
     game.expand_points([start]);
     for _ in 0..max_rounds {
         let field = game.mine_field_mut();
         if field.is_won() {
             if repairs > 0 {
-                // Re-verify cleanly from `start` once for accurate `InferenceStats` and
+                // Re-verify cleanly from `start` once for accurate `InferenceStats`, `guesses`, and
                 // guaranteed end-to-end replay soundness.
                 if game.reset_field_to_board().is_err() {
                     return CandidateEval::Rejected;
@@ -1078,11 +1193,14 @@ fn eval_candidate(
                     budget,
                 );
             }
+            if guesses < criteria.min_guesses || guesses > criteria.max_guesses {
+                return CandidateEval::Rejected;
+            }
             let stats = *field.inference_stats();
             return if (!has_min_bounds && !has_max_bounds)
                 || criteria.matches(&stats, max_rounds as u32)
             {
-                CandidateEval::Qualified(stats)
+                CandidateEval::Qualified(stats, guesses)
             } else {
                 CandidateEval::Rejected
             };
@@ -1103,16 +1221,23 @@ fn eval_candidate(
                 return CandidateEval::Interrupted;
             }
             if !found_safe {
-                if criteria.strategy == HuntStrategy::GuidedRepair
-                    && repairs < MAX_GUIDED_REPAIRS
-                    && !budget.check_exhausted()
-                    && try_incremental_repair(game, start, entropy)
-                {
-                    repairs += 1;
-                    budget.consume_work(CANDIDATE_ATTEMPT_WORK);
-                    continue;
+                match try_apply_guess(game, criteria, granularity, budget, &mut guesses) {
+                    GuessStep::Advanced => continue,
+                    GuessStep::Interrupted => return CandidateEval::Interrupted,
+                    GuessStep::Rejected => return CandidateEval::Rejected,
+                    GuessStep::BudgetExceeded => {
+                        if criteria.strategy == HuntStrategy::GuidedRepair
+                            && repairs < MAX_GUIDED_REPAIRS
+                            && !budget.check_exhausted()
+                            && try_incremental_repair(game, start, entropy)
+                        {
+                            repairs += 1;
+                            budget.consume_work(CANDIDATE_ATTEMPT_WORK);
+                            continue;
+                        }
+                        return CandidateEval::Rejected;
+                    }
                 }
-                return CandidateEval::Rejected;
             }
         }
 
@@ -1137,15 +1262,19 @@ fn eval_candidate_no_repair(
     let has_min_bounds =
         has_min_inferences || criteria.has_min_waves() || criteria.min_difficulty_score.is_some();
     let has_max_bounds = criteria.has_max_bounds();
+    let mut guesses = 0u32;
     game.expand_points([start]);
     for _ in 0..max_rounds {
         let field = game.mine_field_mut();
         if field.is_won() {
+            if guesses < criteria.min_guesses || guesses > criteria.max_guesses {
+                return CandidateEval::Rejected;
+            }
             let stats = *field.inference_stats();
             return if (!has_min_bounds && !has_max_bounds)
                 || criteria.matches(&stats, max_rounds as u32)
             {
-                CandidateEval::Qualified(stats)
+                CandidateEval::Qualified(stats, guesses)
             } else {
                 CandidateEval::Rejected
             };
@@ -1164,7 +1293,13 @@ fn eval_candidate_no_repair(
                 return CandidateEval::Interrupted;
             }
             if !found_safe {
-                return CandidateEval::Rejected;
+                match try_apply_guess(game, criteria, granularity, budget, &mut guesses) {
+                    GuessStep::Advanced => continue,
+                    GuessStep::Interrupted => return CandidateEval::Interrupted,
+                    GuessStep::Rejected | GuessStep::BudgetExceeded => {
+                        return CandidateEval::Rejected;
+                    }
+                }
             }
         }
 
@@ -1695,6 +1830,81 @@ mod tests {
         assert_eq!(criteria.strategy(), HuntStrategy::GuidedRepair);
         let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
         let board = hunter.hunt(Point::new(8, 8), 42u64).unwrap();
+        assert_eq!(board.guesses(), 0);
         verify_no_guess_playable(&board);
+    }
+
+    fn verify_hinted_playable(board: &HuntedBoard) {
+        let mut game = Game::from_board(board.board().clone());
+        game.expand_points([board.start()]);
+        let mut guesses = 0u32;
+        while !game.mine_field().is_won() {
+            if !game.mine_field().has_inferred_safe_cells() && !game.mine_field_mut().solve_until_safe()
+            {
+                assert!(game.mine_field_mut().calculate_probabilities());
+                if !game.mine_field().has_inferred_safe_cells() {
+                    let guess_pt = game
+                        .hint()
+                        .expect("hunted board should always have a safe hint");
+                    guesses += 1;
+                    game.expand_points([guess_pt]);
+                    continue;
+                }
+            }
+            assert!(game.expand_inferred_safe());
+        }
+        assert_eq!(guesses, board.guesses());
+        assert_eq!(
+            game.mine_field()
+                .metrics()
+                .counter(crate::metrics::Counter::Guesses),
+            u64::from(board.guesses())
+        );
+    }
+
+    #[test]
+    fn test_hunt_criteria_guesses_bounds_and_validation() {
+        let unbounded = HuntCriteria::new();
+        assert_eq!(unbounded.min_guesses(), 0);
+        assert_eq!(unbounded.max_guesses(), u32::MAX);
+
+        let no_guess = HuntCriteria::no_guess();
+        assert_eq!(no_guess.min_guesses(), 0);
+        assert_eq!(no_guess.max_guesses(), 0);
+
+        // Invalid: min_guesses > max_guesses (including starting from no_guess without raising max).
+        for bad_criteria in [
+            HuntCriteria::no_guess().with_min_guesses(1),
+            HuntCriteria::new().with_min_guesses(3).with_max_guesses(2),
+        ] {
+            let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, bad_criteria);
+            assert!(matches!(
+                hunter.hunt(Point::new(4, 4), 0u64),
+                Err(SolverError::InvalidSpec { .. })
+            ));
+        }
+
+        // Hunt a board requiring between 1 and 2 guesses on Intermediate (16x16/40).
+        let criteria = HuntCriteria::new().with_min_guesses(1).with_max_guesses(2);
+        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
+        let board = hunter.hunt(Point::new(8, 8), 19u64).unwrap();
+        assert!(
+            (1..=2).contains(&board.guesses()),
+            "expected 1..=2 guesses, got {}",
+            board.guesses()
+        );
+        verify_hinted_playable(&board);
+    }
+
+    #[test]
+    fn test_hunt_criteria_guesses_with_guided_repair() {
+        let criteria = HuntCriteria::new()
+            .with_min_guesses(1)
+            .with_max_guesses(1)
+            .with_strategy(HuntStrategy::GuidedRepair);
+        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
+        let board = hunter.hunt(Point::new(8, 8), 77u64).unwrap();
+        assert_eq!(board.guesses(), 1);
+        verify_hinted_playable(&board);
     }
 }

@@ -1,6 +1,6 @@
 #![warn(missing_docs)]
 
-//! A Minesweeper [`Board`] representation, [`MineField`] constraint solver, and no-guess
+//! A Minesweeper [`Board`] representation, [`MineField`] constraint solver, and
 //! [`BoardHunter`].
 //!
 //! - [`Board`] stores complete ground-truth mine placements and adjacent mine counts.
