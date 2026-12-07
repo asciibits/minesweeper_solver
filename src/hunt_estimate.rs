@@ -141,7 +141,17 @@ impl Display for HuntEstimate {
     }
 }
 
+pub(crate) const DEFAULT_US_PER_CELL: f64 = 0.064;
+
 pub(crate) fn estimate_hunt(config: BoardConfig, criteria: HuntCriteria) -> HuntEstimate {
+    estimate_hunt_with_us_per_cell(config, criteria, DEFAULT_US_PER_CELL)
+}
+
+pub(crate) fn estimate_hunt_with_us_per_cell(
+    config: BoardConfig,
+    criteria: HuntCriteria,
+    us_per_cell: f64,
+) -> HuntEstimate {
     let area_u32 = config.area();
     if area_u32 == 0 || config.mine_count > area_u32 {
         return impossible_estimate();
@@ -219,7 +229,12 @@ pub(crate) fn estimate_hunt(config: BoardConfig, criteria: HuntCriteria) -> Hunt
     }
 
     let expected_attempts = (1.0 / pass_probability).max(1.0);
-    let secs_per_attempt = estimate_secs_per_attempt(area, criteria);
+    let effective_us_per_cell = if us_per_cell.is_finite() && us_per_cell > 0.0 {
+        us_per_cell
+    } else {
+        DEFAULT_US_PER_CELL
+    };
+    let secs_per_attempt = estimate_secs_per_attempt(area, criteria, effective_us_per_cell);
     let expected_secs = expected_attempts * secs_per_attempt;
     let expected_duration = if expected_secs.is_finite() && expected_secs < u64::MAX as f64 {
         Duration::try_from_secs_f64(expected_secs).ok()
@@ -635,9 +650,9 @@ fn normal_cdf(z: f64) -> f64 {
     0.5 * (1.0 + erf)
 }
 
-fn estimate_secs_per_attempt(area: f64, criteria: HuntCriteria) -> f64 {
+fn estimate_secs_per_attempt(area: f64, criteria: HuntCriteria, base_us_per_cell: f64) -> f64 {
     // Release-mode empirical attempt cost: ~5.25 µs at 81 cells, ~15 µs at 256, ~31 µs at 480.
-    let mut us_per_attempt = 0.064 * area;
+    let mut us_per_attempt = base_us_per_cell * area;
     if criteria.level_granularity() == LevelGranularity::Detailed {
         us_per_attempt *= 1.35;
     }
@@ -746,5 +761,28 @@ mod tests {
             .with_waves(DifficultyLevel::Pair, 1..)
             .estimate_for(BoardConfig::new(4, 4, 0));
         assert_eq!(zero_mines_pair.pass_probability(), 0.0);
+    }
+
+    #[test]
+    fn test_calibrate_and_custom_us_per_cell() {
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
+        let us_per_cell = hunter.calibrate();
+        assert!(us_per_cell.is_finite() && us_per_cell > 0.0);
+
+        let default_est = hunter.estimate();
+        let custom_est = hunter.estimate_with_us_per_cell(us_per_cell);
+        assert_eq!(default_est.expected_attempts(), custom_est.expected_attempts());
+        assert_eq!(default_est.pass_probability(), custom_est.pass_probability());
+        assert!(custom_est.expected_duration().is_some());
+
+        // Non-positive or NaN speed falls back to default.
+        assert_eq!(
+            hunter.estimate_with_us_per_cell(0.0).expected_duration(),
+            default_est.expected_duration()
+        );
+        assert_eq!(
+            hunter.estimate_with_us_per_cell(f64::NAN).expected_duration(),
+            default_est.expected_duration()
+        );
     }
 }

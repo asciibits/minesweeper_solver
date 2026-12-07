@@ -1932,6 +1932,20 @@ impl HuntCriteria {
             inner: self.inner.estimate_for(config.inner),
         }
     }
+
+    /// Like `estimate_for()`, using a caller-supplied `us_per_cell` speed calibration (e.g. from
+    /// `BoardHunter.calibrate()`).
+    pub fn estimate_for_with_us_per_cell(
+        &self,
+        config: &BoardConfig,
+        us_per_cell: f64,
+    ) -> HuntEstimate {
+        HuntEstimate {
+            inner: self
+                .inner
+                .estimate_for_with_us_per_cell(config.inner, us_per_cell),
+        }
+    }
 }
 
 impl Default for HuntCriteria {
@@ -2206,6 +2220,20 @@ impl BoardHunter {
         HuntEstimate {
             inner: self.inner.estimate(),
         }
+    }
+
+    /// Like `estimate()`, using a caller-supplied `us_per_cell` speed calibration (e.g. from
+    /// `calibrate()`).
+    pub fn estimate_with_us_per_cell(&self, us_per_cell: f64) -> HuntEstimate {
+        HuntEstimate {
+            inner: self.inner.estimate_with_us_per_cell(us_per_cell),
+        }
+    }
+
+    /// Runs a brief (~15 ms) benchmark on `board_config()` to measure `us_per_cell` speed for
+    /// `estimate_with_us_per_cell()`.
+    pub fn calibrate(&mut self) -> f64 {
+        self.inner.calibrate()
     }
 
     /// Searches random boards using `fill_random: (byteCount: number) => Uint8Array` until one
