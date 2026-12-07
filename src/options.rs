@@ -542,7 +542,6 @@ pub enum SolverError {
     CoordinatesOutOfBounds {
         /// Out-of-bounds cell coordinate.
         point: Point,
-        /// Board width in cells.
         /// Board dimensions.
         dimensions: Dimensions,
     },

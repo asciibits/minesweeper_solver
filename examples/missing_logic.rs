@@ -1,5 +1,6 @@
 use minesweeper_solver::{
-    Dimensions, Game, LevelGranularity, Point, SolveDepth, SolveOptions, StartConstraint,
+    BoardConfig, Dimensions, Game, LevelGranularity, Point, SolveDepth, SolveOptions,
+    StartConstraint,
 };
 use rand::{Rng, rng};
 
@@ -10,8 +11,12 @@ fn main() {
 
     'game: loop {
         let seed = rng().next_u64();
-        game.reset_random(99, StartConstraint::ZeroRegion(pt), seed)
-            .unwrap();
+        game.reset_random(
+            BoardConfig::EXPERT.mine_count(),
+            StartConstraint::ZeroRegion(pt),
+            seed,
+        )
+        .unwrap();
         game.expand_points([pt]);
         loop {
             game.mine_field_mut()

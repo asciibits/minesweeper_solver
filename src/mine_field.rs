@@ -286,23 +286,25 @@ impl MineField {
     ///
     /// # Errors
     ///
-    /// * Returns [`SolverError::AreaTooSmall`] if `width == 0` or `height == 0`.
+    /// * Returns [`SolverError::AreaTooSmall`] if `dimensions.width == 0` or `dimensions.height ==
+    ///   0`.
     /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
     ///   supported grid limit.
     pub fn new(dimensions: Dimensions) -> Result<MineField, SolverError> {
         Self::new_helper(dimensions, None)
     }
 
-    /// Creates a new [`MineField`] with the given dimensions and total `mine_count`.
+    /// Creates a new [`MineField`] with the given [`BoardConfig`] (dimensions and total mine
+    /// count).
     ///
-    /// All cells are initialized to [CellValue::Unknown`](crate::CellValue::Unknown).
+    /// All cells are initialized to [`CellValue::Unknown`](crate::CellValue::Unknown).
     ///
     /// # Errors
     ///
-    /// * Returns [`SolverError::AreaTooSmall`] if `width == 0` or `height == 0`.
+    /// * Returns [`SolverError::AreaTooSmall`] if `config.width() == 0` or `config.height() == 0`.
     /// * Returns [`SolverError::AreaTooLarge`] if the bordered cell count exceeds the solver's
     ///   supported grid limit.
-    /// * Returns [`SolverError::MineCountTooLarge`] if `mine_count > width * height`.
+    /// * Returns [`SolverError::MineCountTooLarge`] if `config.mine_count > config.area()`.
     pub fn with_mine_count(config: BoardConfig) -> Result<MineField, SolverError> {
         Self::new_helper(config.dimensions, Some(config.mine_count))
     }
@@ -2139,13 +2141,24 @@ impl MineField {
         false
     }
 
-    fn can_infer_bifurcation(&self, idx: CellIdx, target_value: CellValue) -> bool {
+    fn can_infer_bifurcation(
+        &self,
+        idx: CellIdx,
+        target_value: CellValue,
+        scratch_slot: &mut Option<MineField>,
+    ) -> bool {
         let hyp = if target_value == CellValue::CLEARED {
             CellValue::MINE
         } else {
             CellValue::CLEARED
         };
-        let mut scratch = self.clone();
+        let scratch = match scratch_slot {
+            Some(existing) => {
+                existing.clone_from(self);
+                existing
+            }
+            None => scratch_slot.insert(self.clone()),
+        };
         scratch.pair_complete = false;
         scratch.change_cell_value(idx, hyp, Some(DifficultyLevel::Basic), true);
         scratch.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
@@ -2155,18 +2168,22 @@ impl MineField {
     fn commit_partition_level_wave(
         &mut self,
         pending: &mut Vec<(CellIdx, CellValue)>,
+        matched: &mut Vec<(CellIdx, CellValue)>,
+        bifurcation_scratch: &mut Option<MineField>,
         level: DifficultyLevel,
         found_cleared: &mut bool,
         made_progress: &mut bool,
     ) -> bool {
-        let mut matched = Vec::new();
+        matched.clear();
         pending.retain(|&(idx, value)| {
             let qualifies = match level {
                 DifficultyLevel::Basic => self.can_infer_basic(idx, value),
                 DifficultyLevel::Pair => self.can_infer_pair(idx, value),
                 DifficultyLevel::TripleLinear => self.can_infer_triple_linear(idx, value),
                 DifficultyLevel::TripleCoupled => self.can_infer_triple_coupled(idx, value),
-                DifficultyLevel::Bifurcation => self.can_infer_bifurcation(idx, value),
+                DifficultyLevel::Bifurcation => {
+                    self.can_infer_bifurcation(idx, value, bifurcation_scratch)
+                }
                 DifficultyLevel::Complex => true,
                 DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount => {
                     unreachable!("Global deductions are applied via apply_global_deduction")
@@ -2183,7 +2200,7 @@ impl MineField {
             return false;
         }
         let mut committed = false;
-        for (idx, value) in matched {
+        for (idx, value) in matched.drain(..) {
             if self.change_cell_value(idx, value, Some(level), false) {
                 committed = true;
                 *made_progress = true;
@@ -2202,9 +2219,13 @@ impl MineField {
     ) -> (bool, bool) {
         let mut found_cleared = false;
         let mut made_progress = false;
+        let mut matched = Vec::with_capacity(pending.len());
+        let mut bifurcation_scratch = None;
         while !pending.is_empty() {
             if self.commit_partition_level_wave(
                 &mut pending,
+                &mut matched,
+                &mut bifurcation_scratch,
                 DifficultyLevel::Basic,
                 &mut found_cleared,
                 &mut made_progress,
@@ -2213,6 +2234,8 @@ impl MineField {
             }
             if self.commit_partition_level_wave(
                 &mut pending,
+                &mut matched,
+                &mut bifurcation_scratch,
                 DifficultyLevel::Pair,
                 &mut found_cleared,
                 &mut made_progress,
@@ -2221,6 +2244,8 @@ impl MineField {
             }
             if self.commit_partition_level_wave(
                 &mut pending,
+                &mut matched,
+                &mut bifurcation_scratch,
                 DifficultyLevel::TripleLinear,
                 &mut found_cleared,
                 &mut made_progress,
@@ -2229,6 +2254,8 @@ impl MineField {
             }
             if self.commit_partition_level_wave(
                 &mut pending,
+                &mut matched,
+                &mut bifurcation_scratch,
                 DifficultyLevel::TripleCoupled,
                 &mut found_cleared,
                 &mut made_progress,
@@ -2237,6 +2264,8 @@ impl MineField {
             }
             if self.commit_partition_level_wave(
                 &mut pending,
+                &mut matched,
+                &mut bifurcation_scratch,
                 DifficultyLevel::Bifurcation,
                 &mut found_cleared,
                 &mut made_progress,

@@ -7,7 +7,7 @@ An incremental constraint-based Minesweeper solver, probability calculator, and 
 - **`MineField`** — Incremental visible board state indexing (`set_cell`, `set_cells`, `update`) with explicit solving passes (`SolveDepth::Basic`, `Pair`, `Complete`) via `solve`, `solve_until_safe`, and `solve_with_options`, per-level difficulty attribution (`DifficultyLevel`, `LevelGranularity`, `InferenceStats`), deterministic work and timeout budgets (`SolveOptions`, `SolveOutcome`), and exact/estimated mine probability calculation (`calculate_probabilities`, `frontier_cells`, `exterior_probability`).
 - **`Board`** — Ground-truth mine and interior wall (`@`) layouts with lazy adjacent mine count computation, configurable [`StartConstraint`] / [`EntropySource`] generators, and in-place reset methods.
 - **`Game`** — Pairs a `Board` with a live `MineField` for progressive reveals, zero-region flood fills (`expand_points`), and replay testing.
-- **`BoardHunter`** — Fixed-dimension reusable hunter that searches random boards satisfying `HuntCriteria` (`HuntCriteria::no_guess()` plus optional per-`DifficultyLevel` minimum inference counts via `with_min_inferences`), reusing internal allocations and supporting `SolveOptions` work/timeout budgets.
+- **`BoardHunter`** — Fixed-dimension reusable hunter (`BoardConfig`) that searches random boards satisfying `HuntCriteria` (`HuntCriteria::no_guess()` plus optional inference, wave, and `difficulty_score` bounds), or finds the highest-scoring board within a budget via `hunt_hardest`, reusing internal allocations and supporting `SolveLimits` work/timeout budgets.
 
 ## Quick Start
 
