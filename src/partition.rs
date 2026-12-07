@@ -757,7 +757,13 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         let complete = self
             .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
             .is_continue();
-        let steps_done = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
+        let steps_done = if LIMITED
+            || cfg!(any(
+                debug_assertions,
+                test,
+                feature = "debug",
+                feature = "metrics"
+            )) {
             self.steps_done + (self.chunk_size - self.budget_until_check)
         } else {
             0
@@ -837,7 +843,13 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         self.possible_mine_last = possible_mine_last;
 
         let flow = self.solve_forced_helper::<LIMITED>(BitSet::ZERO, BitSet::ZERO);
-        let steps_done = if LIMITED || cfg!(any(debug_assertions, test, feature = "debug")) {
+        let steps_done = if LIMITED
+            || cfg!(any(
+                debug_assertions,
+                test,
+                feature = "debug",
+                feature = "metrics"
+            )) {
             self.steps_done + (self.chunk_size - self.budget_until_check)
         } else {
             0
@@ -885,7 +897,12 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                     return ForcedFlow::Interrupted;
                 }
                 self.budget_until_check -= 1;
-            } else if cfg!(any(debug_assertions, test, feature = "debug")) {
+            } else if cfg!(any(
+                debug_assertions,
+                test,
+                feature = "debug",
+                feature = "metrics"
+            )) {
                 self.steps_done += 1;
             }
 
@@ -1158,7 +1175,12 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                     return ControlFlow::Break(());
                 }
                 self.budget_until_check -= 1;
-            } else if cfg!(any(debug_assertions, test, feature = "debug")) {
+            } else if cfg!(any(
+                debug_assertions,
+                test,
+                feature = "debug",
+                feature = "metrics"
+            )) {
                 self.steps_done += 1;
             }
 

@@ -152,8 +152,8 @@ pub(crate) mod api {
         pub(crate) const COUNT: usize = 8;
         pub(crate) const ALL: [Self; Self::COUNT] = [
             Self::Basic,
-            Self::EndgameMineCount,
             Self::Pair,
+            Self::EndgameMineCount,
             Self::TripleLinear,
             Self::TripleCoupled,
             Self::Bifurcation,
