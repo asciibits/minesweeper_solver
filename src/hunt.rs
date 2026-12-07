@@ -40,16 +40,21 @@ const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 pub struct HuntCriteria {
     min_inferences: [u32; DifficultyLevel::COUNT],
     max_inferences: [u32; DifficultyLevel::COUNT],
+    min_waves: [u32; DifficultyLevel::COUNT],
+    max_waves: [u32; DifficultyLevel::COUNT],
 }
 
 impl HuntCriteria {
     /// Requires the generated board to be completely solvable without guessing from the
-    /// configured starting position, with no minimum or maximum per-level inference thresholds.
+    /// configured starting position, with no minimum or maximum per-level inference or wave
+    /// thresholds.
     #[inline]
     pub const fn no_guess() -> Self {
         Self {
             min_inferences: [0; DifficultyLevel::COUNT],
             max_inferences: [u32::MAX; DifficultyLevel::COUNT],
+            min_waves: [0; DifficultyLevel::COUNT],
+            max_waves: [u32::MAX; DifficultyLevel::COUNT],
         }
     }
 
@@ -69,6 +74,22 @@ impl HuntCriteria {
         self
     }
 
+    /// Requires at least `min` solver escalation waves at `level` while solving the board from the
+    /// configured starting position.
+    #[inline]
+    pub const fn with_min_waves(mut self, level: DifficultyLevel, min: u32) -> Self {
+        self.min_waves[level.index()] = min;
+        self
+    }
+
+    /// Requires at most `max` solver escalation waves at `level` while solving the board from the
+    /// configured starting position.
+    #[inline]
+    pub const fn with_max_waves(mut self, level: DifficultyLevel, max: u32) -> Self {
+        self.max_waves[level.index()] = max;
+        self
+    }
+
     /// Returns the configured minimum cell inference count required at `level`.
     #[inline]
     pub const fn min_inferences(&self, level: DifficultyLevel) -> u32 {
@@ -82,24 +103,58 @@ impl HuntCriteria {
         self.max_inferences[level.index()]
     }
 
+    /// Returns the configured minimum solver escalation wave count required at `level`.
     #[inline]
-    pub(crate) const fn level_granularity(&self) -> LevelGranularity {
-        if self.min_inferences[DifficultyLevel::TripleLinear.index()] > 0
-            || self.min_inferences[DifficultyLevel::TripleCoupled.index()] > 0
-            || self.max_inferences[DifficultyLevel::TripleLinear.index()] < u32::MAX
-            || self.max_inferences[DifficultyLevel::TripleCoupled.index()] < u32::MAX
-        {
-            LevelGranularity::Detailed
-        } else {
-            LevelGranularity::Fast
-        }
+    pub const fn min_waves(&self, level: DifficultyLevel) -> u32 {
+        self.min_waves[level.index()]
+    }
+
+    /// Returns the configured maximum solver escalation wave count allowed at `level` (`u32::MAX`
+    /// when unbounded).
+    #[inline]
+    pub const fn max_waves(&self, level: DifficultyLevel) -> u32 {
+        self.max_waves[level.index()]
     }
 
     #[inline]
-    const fn has_max_inferences(&self) -> bool {
+    pub(crate) const fn level_granularity(&self) -> LevelGranularity {
         let mut i = 0;
-        while i < self.max_inferences.len() {
-            if self.max_inferences[i] < u32::MAX {
+        let detailed_levels = [
+            DifficultyLevel::TripleLinear.index(),
+            DifficultyLevel::TripleCoupled.index(),
+            DifficultyLevel::Bifurcation.index(),
+        ];
+        while i < detailed_levels.len() {
+            let idx = detailed_levels[i];
+            if self.min_inferences[idx] > 0
+                || self.max_inferences[idx] < u32::MAX
+                || self.min_waves[idx] > 0
+                || self.max_waves[idx] < u32::MAX
+            {
+                return LevelGranularity::Detailed;
+            }
+            i += 1;
+        }
+        LevelGranularity::Fast
+    }
+
+    #[inline]
+    const fn has_max_bounds(&self) -> bool {
+        let mut i = 0;
+        while i < DifficultyLevel::COUNT {
+            if self.max_inferences[i] < u32::MAX || self.max_waves[i] < u32::MAX {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    const fn has_min_waves(&self) -> bool {
+        let mut i = 0;
+        while i < self.min_waves.len() {
+            if self.min_waves[i] > 0 {
                 return true;
             }
             i += 1;
@@ -121,17 +176,23 @@ impl HuntCriteria {
     #[inline]
     fn matches(&self, stats: &InferenceStats) -> bool {
         DifficultyLevel::ALL.into_iter().all(|level| {
+            let idx = level.index();
             let count = stats.count(level);
-            count >= self.min_inferences[level.index()]
-                && count <= self.max_inferences[level.index()]
+            let waves = stats.wave_count(level);
+            count >= self.min_inferences[idx]
+                && count <= self.max_inferences[idx]
+                && waves >= self.min_waves[idx]
+                && waves <= self.max_waves[idx]
         })
     }
 
     #[inline]
     fn exceeds_max(&self, stats: &InferenceStats) -> bool {
-        DifficultyLevel::ALL
-            .into_iter()
-            .any(|level| stats.count(level) > self.max_inferences[level.index()])
+        DifficultyLevel::ALL.into_iter().any(|level| {
+            let idx = level.index();
+            stats.count(level) > self.max_inferences[idx]
+                || stats.wave_count(level) > self.max_waves[idx]
+        })
     }
 
     #[inline]
@@ -510,13 +571,20 @@ impl BoardHunter {
                     ),
                 });
             }
+            let min_w = self.criteria.min_waves(level);
+            let max_w = self.criteria.max_waves(level);
+            if min_w > max_w {
+                return Err(SolverError::InvalidSpec {
+                    message: format!(
+                        "Minimum waves ({min_w}) exceeds maximum waves ({max_w}) for {level:?}"
+                    ),
+                });
+            }
         }
 
         let normalized_options = SolveOptions::from(limits).normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
         let max_rounds = (self.width * self.height) as usize;
-        let has_min_inferences = required_inferences > 0;
-        let has_max_inferences = self.criteria.has_max_inferences();
         let mut attempts = 0u64;
 
         loop {
@@ -545,8 +613,6 @@ impl BoardHunter {
                 start,
                 max_rounds,
                 self.criteria,
-                has_min_inferences,
-                has_max_inferences,
                 &mut budget,
             ) {
                 CandidateEval::Qualified(inference_stats) => {
@@ -603,17 +669,18 @@ fn eval_candidate(
     start: Point,
     max_rounds: usize,
     criteria: HuntCriteria,
-    has_min_inferences: bool,
-    has_max_inferences: bool,
     budget: &mut SolveBudget,
 ) -> CandidateEval {
     let granularity = criteria.level_granularity();
+    let has_min_inferences = criteria.min_inferences.iter().any(|&c| c > 0);
+    let has_min_bounds = has_min_inferences || criteria.has_min_waves();
+    let has_max_bounds = criteria.has_max_bounds();
     game.expand_points([start]);
     for _ in 0..max_rounds {
         let field = game.mine_field_mut();
         if field.is_won() {
             let stats = *field.inference_stats();
-            return if (!has_min_inferences && !has_max_inferences) || criteria.matches(&stats) {
+            return if (!has_min_bounds && !has_max_bounds) || criteria.matches(&stats) {
                 CandidateEval::Qualified(stats)
             } else {
                 CandidateEval::Rejected
@@ -622,7 +689,7 @@ fn eval_candidate(
         if (has_min_inferences
             && criteria.remaining_deficit(field.inference_stats())
                 > field.remaining_inferable_count())
-            || (has_max_inferences && criteria.exceeds_max(field.inference_stats()))
+            || (has_max_bounds && criteria.exceeds_max(field.inference_stats()))
         {
             return CandidateEval::Rejected;
         }
@@ -974,6 +1041,48 @@ mod tests {
             Err(SolverError::InvalidSpec { .. })
         ));
 
+        // `with_min_waves` / `with_max_waves` bound escalation wave counts and validate
+        // `min_waves > max_waves`.
+        let wave_criteria = HuntCriteria::no_guess()
+            .with_min_waves(DifficultyLevel::Pair, 1)
+            .with_max_waves(DifficultyLevel::MineCount, 0);
+        assert_eq!(wave_criteria.min_waves(DifficultyLevel::Pair), 1);
+        assert_eq!(wave_criteria.max_waves(DifficultyLevel::MineCount), 0);
+        assert_eq!(wave_criteria.max_waves(DifficultyLevel::Basic), u32::MAX);
+        assert_eq!(
+            HuntCriteria::no_guess()
+                .with_min_waves(DifficultyLevel::Bifurcation, 1)
+                .level_granularity(),
+            LevelGranularity::Detailed
+        );
+        let mut wave_hunter = BoardHunter::new(16, 16, 40, wave_criteria).unwrap();
+        let wave_board = wave_hunter.hunt(start, 11u64).unwrap();
+        assert!(
+            wave_board
+                .inference_stats()
+                .wave_count(DifficultyLevel::Pair)
+                >= 1
+        );
+        assert_eq!(
+            wave_board
+                .inference_stats()
+                .wave_count(DifficultyLevel::MineCount),
+            0
+        );
+        let mut invalid_wave_range = BoardHunter::new(
+            9,
+            9,
+            10,
+            HuntCriteria::no_guess()
+                .with_min_waves(DifficultyLevel::Pair, 2)
+                .with_max_waves(DifficultyLevel::Pair, 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            invalid_wave_range.hunt(Point::new(4, 4), 0u64),
+            Err(SolverError::InvalidSpec { .. })
+        ));
+
         // Exceeding playable cells outside the reserved 3x3 neighborhood returns
         // TooManyInferencesForReservedRegion (and handles u32 saturation cleanly).
         let mut too_high = BoardHunter::new(
@@ -1052,8 +1161,6 @@ mod tests {
                         start,
                         (w * h) as usize,
                         HuntCriteria::no_guess(),
-                        false,
-                        false,
                         &mut budget,
                     );
                     assert!(
