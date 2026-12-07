@@ -123,6 +123,34 @@ impl HuntCriteria {
         criteria
     }
 
+    /// A no_guess config that rejects boards with any difficulty levels beyond
+    /// [`DifficultyLevel::Basic`].
+    #[inline]
+    pub const fn trivial() -> Self {
+        let mut criteria = Self::no_guess();
+        let mut i = 1;
+        while i < DifficultyLevel::ALL.len() {
+            criteria.max_inferences[i] = 0;
+            criteria.max_waves[i] = 0;
+            i += 1;
+        }
+        criteria
+    }
+
+    /// A no_guess config that rejects boards with any difficulty levels beyond
+    /// [`DifficultyLevel::Pair`].
+    #[inline]
+    pub const fn easy() -> Self {
+        let mut criteria = Self::no_guess();
+        let mut i = 2;
+        while i < DifficultyLevel::ALL.len() {
+            criteria.max_inferences[i] = 0;
+            criteria.max_waves[i] = 0;
+            i += 1;
+        }
+        criteria
+    }
+
     /// Requires the number of guesses when solving the board from the configured starting position
     /// to fall within `range`.
     ///
@@ -152,11 +180,7 @@ impl HuntCriteria {
     /// Requires the number of cell inferences (safe + mine) at `level` while solving the board
     /// from the configured starting position to fall within `range`.
     #[inline]
-    pub fn with_inferences(
-        mut self,
-        level: DifficultyLevel,
-        range: impl RangeBounds<u32>,
-    ) -> Self {
+    pub fn with_inferences(mut self, level: DifficultyLevel, range: impl RangeBounds<u32>) -> Self {
         let (min, max) = resolve_u32_range(range);
         let idx = level.index();
         self.min_inferences[idx] = min;
@@ -1849,7 +1873,8 @@ mod tests {
         game.expand_points([board.start()]);
         let mut guesses = 0u32;
         while !game.mine_field().is_won() {
-            if !game.mine_field().has_inferred_safe_cells() && !game.mine_field_mut().solve_until_safe()
+            if !game.mine_field().has_inferred_safe_cells()
+                && !game.mine_field_mut().solve_until_safe()
             {
                 assert!(game.mine_field_mut().calculate_probabilities());
                 if !game.mine_field().has_inferred_safe_cells() {

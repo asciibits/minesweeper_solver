@@ -125,12 +125,12 @@ pub(crate) mod api {
     pub enum DifficultyLevel {
         /// Single-clue deductions where all remaining unknown neighbors are forced mines or safe.
         Basic = 1,
-        /// Trivial endgame `mine_count` deductions when no unsolved frontier partitions remain
-        /// (`remaining_mines == 0` or `remaining_mines == exterior_unknowns`).
-        EndgameMineCount = 2,
         /// Pairwise deductions across two overlapping opened clues sharing at least two unknown
         /// neighbors.
-        Pair = 3,
+        Pair = 2,
+        /// Trivial endgame `mine_count` deductions when no unsolved frontier partitions remain
+        /// (`remaining_mines == 0` or `remaining_mines == exterior_unknowns`).
+        EndgameMineCount = 3,
         /// Three-clue additive subset deductions (`C - S1 - S2`) hitting a boundary limit.
         TripleLinear = 4,
         /// Three-clue coupled deductions (such as 3-cycles or parity constraints) not reducible
@@ -296,8 +296,8 @@ pub(crate) mod api {
             } else {
                 playable_cells as f64
             };
-            let weighted_waves = self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.0
-                + self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
+            let weighted_waves = self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
+                + self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.5
                 + self.wave_count(DifficultyLevel::TripleLinear) as f64 * 2.5
                 + self.wave_count(DifficultyLevel::TripleCoupled) as f64 * 4.5
                 + self.wave_count(DifficultyLevel::Bifurcation) as f64 * 6.0
