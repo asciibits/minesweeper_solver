@@ -715,8 +715,9 @@ impl MineField {
         self.apply_updates();
     }
 
-    /// Applies a single [`Cell`](crate::Cell) update to the board without running solver deductions.
-    /// Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new inferences.
+    /// Applies a single [`Cell`](crate::Cell) update to the board without running solver
+    /// deductions. Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new
+    /// inferences.
     ///
     /// # Errors
     ///
@@ -729,8 +730,9 @@ impl MineField {
         self.set_cells([cell])
     }
 
-    /// Applies a batch of [`Cell`](crate::Cell) updates to the board without running solver deductions.
-    /// Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new inferences.
+    /// Applies a batch of [`Cell`](crate::Cell) updates to the board without running solver
+    /// deductions. Call [`MineField::solve`] or [`MineField::solve_until_safe`] to compute new
+    /// inferences.
     ///
     /// # Examples
     ///
@@ -3550,8 +3552,8 @@ impl MineField {
             })
     }
 
-    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`] (or `None`
-    /// for skipped `'.'`/`' '`).
+    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`]
+    /// (or `None` for skipped `'.'`/`' '`).
     pub(crate) fn try_spec_char_to_value(c: char) -> Result<Option<UserCellValue>, SolverError> {
         match c {
             '*' => Ok(Some(UserCellValue::Mine)),
@@ -3565,8 +3567,8 @@ impl MineField {
         }
     }
 
-    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`] (or `None`
-    /// for skipped `'.'`/`' '`).
+    /// Maps a single [`MineField`]/[`Board`](crate::Board) spec character to its [`UserCellValue`]
+    /// (or `None` for skipped `'.'`/`' '`).
     #[track_caller]
     pub(crate) fn spec_char_to_value(c: char) -> Option<UserCellValue> {
         Self::try_spec_char_to_value(c).unwrap_or_else(|e| panic!("{e}"))

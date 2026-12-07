@@ -509,10 +509,27 @@ impl Game {
         self
     }
 
-    /// Expands all currently inferred safe (`CLEARED`) cells on `self.field` directly from internal
-    /// indices without intermediate coordinate buffers. Returns `true` if at least one safe cell
-    /// was expanded.
-    pub(crate) fn expand_inferred_safe(&mut self) -> bool {
+    /// Reveals all currently inferred safe cells on the underlying [`MineField`] and recursively
+    /// flood-fills any revealed `0`-count cells, without allocating an intermediate coordinate
+    /// buffer.
+    ///
+    /// Returns `true` if at least one inferred safe cell was expanded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use minesweeper_solver::{Game, Point};
+    ///
+    /// let mut game = Game::from_spec(
+    ///     "*.*
+    ///      ...",
+    /// );
+    /// game.expose_points([Point::new(0, 1), Point::new(1, 1), Point::new(2, 1)]);
+    /// assert!(game.mine_field_mut().solve_until_safe());
+    /// assert!(game.expand_inferred_safe());
+    /// assert!(game.mine_field().is_won());
+    /// ```
+    pub fn expand_inferred_safe(&mut self) -> bool {
         if self.field.cleared_cells.is_empty() {
             return false;
         }

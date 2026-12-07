@@ -23,8 +23,9 @@ define_u8_idx! {
 /// Abstract work units charged per DFS recursion/pop step in [`BitSetPartitionSolver`].
 ///
 /// Calibrated so `1` work unit corresponds to roughly `2.5–3 ns` (~10–20 CPU cycles) in optimized
-/// release builds, equalizing a ~40 ns DFS step (`16` units) with [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)
-/// checks (`1` unit) and neighbor inferences (`2` units).
+/// release builds, equalizing a ~40 ns DFS step (`16` units) with
+/// [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic) checks (`1` unit) and neighbor
+/// inferences (`2` units).
 pub(crate) const WORK_PER_DFS_STEP: u64 = 16;
 
 /// Number of DFS pops batched before checking an optional wall-clock deadline (~`160 µs` on fast
@@ -191,7 +192,8 @@ impl Partition {
     /// stats and returning `(outcome, dfs_steps)`.
     ///
     /// Each DFS step charges [`WORK_PER_DFS_STEP`] (`16`) abstract work units against `budget`
-    /// (~2.5–3 ns per unit, equalized with [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)).
+    /// (~2.5–3 ns per unit, equalized with
+    /// [`DifficultyLevel::Basic`](super::DifficultyLevel::Basic)).
     ///
     /// Preconditions:
     /// - Every opened member is unreduced (`0 < remaining < unknown_count`).

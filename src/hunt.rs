@@ -31,25 +31,50 @@ pub enum HuntStrategy {
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Requires the board to be completely solvable without guessing from the starting position
-/// ([`HuntCriteria::no_guess`]), and optionally enforces per-[`DifficultyLevel`] inference/wave
-/// bounds ([`HuntCriteria::with_min_inferences`], [`HuntCriteria::with_max_inferences`],
-/// [`HuntCriteria::with_min_waves`], [`HuntCriteria::with_max_waves`]) as well as
+/// ([`HuntCriteria::no_guess`]), and optionally enforces per-[`DifficultyLevel`] wave/inference
+/// bounds ([`HuntCriteria::with_min_waves`], [`HuntCriteria::with_max_waves`],
+/// [`HuntCriteria::with_min_inferences`], [`HuntCriteria::with_max_inferences`]) as well as
 /// [`InferenceStats::difficulty_score`] bounds ([`HuntCriteria::with_min_difficulty_score`],
 /// [`HuntCriteria::with_max_difficulty_score`]).
+///
+/// # Waves vs. Inferences
+///
+/// Each bound can be expressed either in terms of **waves** (`with_min_waves` /
+/// `with_max_waves`) or **inferences** (`with_min_inferences` / `with_max_inferences`):
+///
+/// - **Waves** ([`InferenceStats::wave_count`]) count how many solver escalation passes at a given
+///   [`DifficultyLevel`] produced at least one deduction.
+/// - **Inferences** count the total number of individual cells deduced (safe or mine) at that
+///   [`DifficultyLevel`].
+///
+/// In general, prefer the **wave** bounds (`with_min_waves` / `with_max_waves`):
+///
+/// - **A single deduction step can resolve multiple cells at once.** One `Pair`, `Complex`,
+///   `EndgameMineCount`, or `MineCount` pass can deduce several cells simultaneously (for example,
+///   forcing 3 or 4 cells from one constraint). Raw inference counts treat one 4-cell deduction the
+///   same as four separate deductions, whereas wave counts measure how many distinct times a player
+///   actually has to apply reasoning at that difficulty level.
+/// - **Waves align with difficulty scoring.** [`InferenceStats::difficulty_score`] is computed from
+///   weighted escalation waves rather than raw cell counts, so wave bounds correlate much more
+///   closely with perceived puzzle difficulty and score bounds.
+///
+/// Note that for a zero upper bound (`0`), `with_max_waves(level, 0)` and
+/// `with_max_inferences(level, 0)` are equivalent—neither allows any deduction at `level`—though
+/// `with_max_waves` keeps your criteria consistent with `with_min_waves`.
 ///
 /// # Examples
 ///
 /// ```
 /// use minesweeper_solver::{DifficultyLevel, HuntCriteria};
 ///
-/// // No-guess board with at least 4 Pair inferences, at most 2 Complex inferences,
-/// // and no MineCount inferences:
+/// // No-guess board with at least 2 Pair waves, at most 1 Complex wave,
+/// // and no MineCount waves:
 /// let criteria = HuntCriteria::no_guess()
-///     .with_min_inferences(DifficultyLevel::Pair, 4)
-///     .with_max_inferences(DifficultyLevel::Complex, 2)
-///     .with_max_inferences(DifficultyLevel::MineCount, 0);
-/// assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
-/// assert_eq!(criteria.max_inferences(DifficultyLevel::Complex), 2);
+///     .with_min_waves(DifficultyLevel::Pair, 2)
+///     .with_max_waves(DifficultyLevel::Complex, 1)
+///     .with_max_waves(DifficultyLevel::MineCount, 0);
+/// assert_eq!(criteria.min_waves(DifficultyLevel::Pair), 2);
+/// assert_eq!(criteria.max_waves(DifficultyLevel::Complex), 1);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -369,10 +394,11 @@ impl HuntedBoard {
         &self.inference_stats
     }
 
-    /// Difficulty score. See [`InferenceStats::dificulty_score()`]
+    /// Difficulty score. See [`InferenceStats::difficulty_score`].
     #[inline]
     pub const fn difficulty_score(&self) -> f64 {
-        self.inference_stats.difficulty_score(self.dimensions().area())
+        self.inference_stats
+            .difficulty_score(self.dimensions().area())
     }
 
     /// Returns the ground-truth [`CellValue`] (`Mine` or `Opened(0..=8)`) at `point`.
