@@ -261,6 +261,13 @@ impl HuntCriteria {
         self.strategy
     }
 
+    /// Returns a rough heuristic estimate of how many candidate boards and how much release-mode
+    /// time will be required to satisfy these criteria on `config`.
+    #[inline]
+    pub fn estimate_for(&self, config: BoardConfig) -> crate::HuntEstimate {
+        crate::hunt_estimate::estimate_hunt(config, *self)
+    }
+
     #[inline]
     pub(crate) const fn level_granularity(&self) -> LevelGranularity {
         if self.min_difficulty_score.is_some() || self.max_difficulty_score.is_some() {
@@ -314,7 +321,7 @@ impl HuntCriteria {
     }
 
     #[inline]
-    const fn total_min_inferences(&self) -> u32 {
+    pub(crate) const fn total_min_inferences(&self) -> u32 {
         let mut sum = 0u32;
         let mut i = 0;
         while i < self.min_inferences.len() {
@@ -748,6 +755,13 @@ impl BoardHunter {
     #[inline]
     pub fn set_criteria(&mut self, criteria: HuntCriteria) {
         self.criteria = criteria;
+    }
+
+    /// Returns a rough heuristic estimate of how many candidate boards and how much release-mode
+    /// time will be required to satisfy this hunter's [`BoardConfig`] and [`HuntCriteria`].
+    #[inline]
+    pub fn estimate(&self) -> crate::HuntEstimate {
+        self.criteria.estimate_for(self.board_config)
     }
 
     /// Searches random boards using `entropy` until one qualifies from starting cell `start`.
