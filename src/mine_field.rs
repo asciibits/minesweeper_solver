@@ -2170,6 +2170,9 @@ impl MineField {
                 DifficultyLevel::TripleLinear => self.can_infer_triple_linear(idx, value),
                 DifficultyLevel::TripleCoupled => self.can_infer_triple_coupled(idx, value),
                 DifficultyLevel::Complex => true,
+                DifficultyLevel::MineCount => {
+                    unreachable!("Global deductions are applied via apply_global_deduction")
+                }
             };
             if qualifies {
                 matched.push((idx, value));
@@ -2752,7 +2755,7 @@ impl MineField {
 
     fn apply_global_deduction(&mut self, idx: CellIdx, value: CellValue) -> bool {
         if self.cells[idx].value.is_unknown()
-            && self.change_cell_value(idx, value, Some(DifficultyLevel::Complex), false)
+            && self.change_cell_value(idx, value, Some(DifficultyLevel::MineCount), false)
         {
             if self.cells[idx]
                 .flags
@@ -5482,12 +5485,12 @@ mod tests {
         assert!(f_rem1.calculate_probabilities());
         assert_eq!(
             f_rem1.cell((1, 1).into()).inferred,
-            InferredValue::Mine(DifficultyLevel::Complex)
+            InferredValue::Mine(DifficultyLevel::MineCount)
         );
         for pt in [(0, 0), (1, 0), (0, 1)] {
             assert_eq!(
                 f_rem1.cell(pt.into()).inferred,
-                InferredValue::Safe(DifficultyLevel::Complex)
+                InferredValue::Safe(DifficultyLevel::MineCount)
             );
             assert_eq!(
                 f_rem1.cell_probability(pt.into()),
@@ -5527,7 +5530,7 @@ mod tests {
         assert!(f_rem3.calculate_probabilities());
         assert_eq!(
             f_rem3.cell((1, 1).into()).inferred,
-            InferredValue::Safe(DifficultyLevel::Complex)
+            InferredValue::Safe(DifficultyLevel::MineCount)
         );
         assert_eq!(
             f_rem3.cell_probability((1, 1).into()),
@@ -5536,7 +5539,7 @@ mod tests {
         for pt in [(0, 0), (1, 0), (0, 1)] {
             assert_eq!(
                 f_rem3.cell(pt.into()).inferred,
-                InferredValue::Mine(DifficultyLevel::Complex)
+                InferredValue::Mine(DifficultyLevel::MineCount)
             );
             assert_eq!(
                 f_rem3.cell_probability(pt.into()),
@@ -5589,7 +5592,7 @@ mod tests {
         for pt in [(1, 0), (0, 1), (1, 1)] {
             assert_eq!(
                 empty.cell(pt.into()).inferred,
-                InferredValue::Safe(DifficultyLevel::Complex)
+                InferredValue::Safe(DifficultyLevel::MineCount)
             );
             assert_eq!(
                 empty.cell_probability(pt.into()),
@@ -6038,7 +6041,7 @@ mod tests {
         assert!(field.solve_until_safe());
         assert_eq!(
             field.cell(Point::new(2, 0)).inferred,
-            InferredValue::Safe(DifficultyLevel::Complex)
+            InferredValue::Safe(DifficultyLevel::MineCount)
         );
 
         field.reset(None).unwrap();
@@ -6464,20 +6467,20 @@ mod tests {
             0
         );
 
-        // Global deductions increment Complex stats and unrecord cleanly when global_inferred is
+        // Global deductions increment Global stats and unrecord cleanly when global_inferred is
         // cleared/reverted.
         let mut global = create_with_mine_count("..1\n..2\n12*", 2);
         assert!(global.solve_until_safe());
         assert_eq!(
             global
                 .inference_stats()
-                .safe_count(DifficultyLevel::Complex),
+                .safe_count(DifficultyLevel::MineCount),
             3
         );
         assert_eq!(
             global
                 .inference_stats()
-                .mine_count(DifficultyLevel::Complex),
+                .mine_count(DifficultyLevel::MineCount),
             1
         );
         global
