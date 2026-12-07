@@ -1184,8 +1184,9 @@ impl FlagMask {
     /// Queued in `subset_queue` (`Opened` cells only) for pairwise
     /// [`DifficultyLevel::Pair`] inspection.
     pub(crate) const SUBSET_QUEUE: FlagMask = FlagMask(0b1_0000_0000);
-    /// Transiently marked during [`MineField::process_desolved`](super::MineField::process_desolved)
-    /// BFS traversal; guaranteed `0` outside it.
+    /// Transiently marked during
+    /// [`MineField::process_desolved`](super::MineField::process_desolved) BFS traversal;
+    /// guaranteed `0` outside it.
     pub(crate) const DESOLVE_VISITED: FlagMask = FlagMask(0b10_0000_0000);
 
     pub(crate) const fn mask(&self) -> u16 {

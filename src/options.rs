@@ -13,8 +13,8 @@ use crate::{
 #[allow(unused_imports)]
 use crate::{DifficultyLevel, MineField};
 
-/// Deterministic work and wall-clock duration limits for bounded [`BoardHunter`](crate::BoardHunter)
-/// or [`MineField`] operations.
+/// Deterministic work and wall-clock duration limits for bounded
+/// [`BoardHunter`](crate::BoardHunter) or [`MineField`] operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[must_use]
 pub struct SolveLimits {
