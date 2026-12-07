@@ -2407,7 +2407,7 @@ impl MineField {
                         }
                     });
                     if made_progress {
-                        self.inference_stats.record_wave(DifficultyLevel::Complex);
+                        self.inference_stats.record_fast_complex_wave();
                     }
                     (found_cleared, made_progress)
                 }
@@ -2480,7 +2480,7 @@ impl MineField {
                         }
                     });
                     if made_progress {
-                        self.inference_stats.record_wave(DifficultyLevel::Complex);
+                        self.inference_stats.record_fast_complex_wave();
                     }
                     (found_cleared, made_progress)
                 }
@@ -2510,7 +2510,7 @@ impl MineField {
                         }
                     }
                     if made_progress {
-                        self.inference_stats.record_wave(DifficultyLevel::Complex);
+                        self.inference_stats.record_fast_complex_wave();
                     }
                     (found_cleared, made_progress)
                 }
