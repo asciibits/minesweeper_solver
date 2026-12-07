@@ -2612,6 +2612,7 @@ impl MineField {
                             },
                             forced_partition_cells: Vec::new(),
                             forced_exterior_value,
+                            has_variable_partitions: false,
                         })
                     } else {
                         None
@@ -2627,10 +2628,10 @@ impl MineField {
                 };
 
                 if let Some(exact) = outcome {
-                    let global_level = if self.partitions.is_empty() {
-                        DifficultyLevel::EndgameMineCount
-                    } else {
+                    let global_level = if exact.has_variable_partitions {
                         DifficultyLevel::MineCount
+                    } else {
+                        DifficultyLevel::EndgameMineCount
                     };
                     let mut wave_inferred = false;
                     for (idx, value) in exact.forced_partition_cells {
@@ -6164,7 +6165,7 @@ mod tests {
         assert!(field.solve_until_safe());
         assert_eq!(
             field.cell(Point::new(2, 0)).inferred,
-            InferredValue::Safe(DifficultyLevel::MineCount)
+            InferredValue::Safe(DifficultyLevel::EndgameMineCount)
         );
 
         field.reset(None).unwrap();

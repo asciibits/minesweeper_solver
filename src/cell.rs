@@ -128,8 +128,9 @@ pub(crate) mod api {
         /// Pairwise deductions across two overlapping opened clues sharing at least two unknown
         /// neighbors.
         Pair = 2,
-        /// Trivial endgame `mine_count` deductions when no unsolved frontier partitions remain
-        /// (`remaining_mines == 0` or `remaining_mines == exterior_unknowns`).
+        /// Trivial endgame `mine_count` deductions when no variable-mine-count frontier
+        /// partitions remain (only fixed-mine-count frontiers and/or exterior unknowns, where
+        /// `remaining_exterior_mines == 0` or `remaining_exterior_mines == exterior_unknowns`).
         EndgameMineCount = 3,
         /// Three-clue additive subset deductions (`C - S1 - S2`) hitting a boundary limit.
         TripleLinear = 4,

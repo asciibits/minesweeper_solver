@@ -530,6 +530,7 @@ pub(crate) struct ExactGlobalOutcome {
     pub(crate) exterior_probability: CellProbability,
     pub(crate) forced_partition_cells: Vec<(CellIdx, CellValue)>,
     pub(crate) forced_exterior_value: Option<CellValue>,
+    pub(crate) has_variable_partitions: bool,
 }
 
 /// Computes exact global-mine-count forced deductions and marginal probabilities across all
@@ -640,6 +641,7 @@ pub(crate) fn populate_exact_probabilities<'a>(
             },
             forced_partition_cells: Vec::new(),
             forced_exterior_value,
+            has_variable_partitions: false,
         });
     }
 
@@ -836,5 +838,6 @@ pub(crate) fn populate_exact_probabilities<'a>(
         exterior_probability: exterior_prob,
         forced_partition_cells,
         forced_exterior_value,
+        has_variable_partitions: true,
     })
 }
