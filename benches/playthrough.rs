@@ -2,20 +2,13 @@
 
 extern crate test;
 
-use minesweeper_solver::{Board, Cell, CellValue, InferredValue, MineField, Point, SolveOptions};
+use minesweeper_solver::{
+    Board, BoardConfig, Cell, CellValue, Dimensions, InferredValue, MineField, Point, SolveOptions,
+    StartConstraint,
+};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::hint::black_box;
 use test::Bencher;
-
-const EXPERT_WIDTH: u32 = 30;
-const EXPERT_HEIGHT: u32 = 16;
-const EXPERT_MINES: u32 = 99;
-
-const LARGE_WIDTH: u32 = 100;
-const LARGE_HEIGHT: u32 = 100;
-// This density yields roughly a 50% win rate, similar to the Expert board, but with a much larger
-// area and more mines.
-const LARGE_EXPERT_DENSITY_MINES: u32 = 1700;
 
 // Large enough to cover all observed practical Expert / 100x100 games while bounding pathological
 // constraint snakes.
@@ -58,8 +51,7 @@ struct PreparedBoard {
 }
 
 struct RevealScratch {
-    width: u32,
-    height: u32,
+    dimensions: Dimensions,
     visited_epoch: Vec<u32>,
     epoch: u32,
     queue: Vec<u32>,
@@ -68,11 +60,10 @@ struct RevealScratch {
 }
 
 impl RevealScratch {
-    fn new(width: u32, height: u32) -> Self {
-        let area = (width * height) as usize;
+    fn new(dimensions: Dimensions) -> Self {
+        let area = dimensions.area() as usize;
         Self {
-            width,
-            height,
+            dimensions,
             visited_epoch: vec![0; area],
             epoch: 0,
             queue: Vec::with_capacity(area),
@@ -101,8 +92,7 @@ impl RevealScratch {
     ) -> bool {
         self.batch.clear();
         self.queue.clear();
-        let width = self.width;
-        let height = self.height;
+        let Dimensions { width, height } = self.dimensions;
         let epoch = self.epoch;
 
         let initial = if from_inferred {
@@ -168,8 +158,8 @@ fn best_guess(field: &MineField) -> Option<Point> {
         .next()
         .map(|fc| (fc.point, fc.probability.value().unwrap_or(1.0)));
 
-    let width = field.width();
-    let height = field.height();
+    let width = field.dimensions().width();
+    let height = field.dimensions().height();
     for y in 0..height {
         for x in 0..width {
             let pt = Point { x, y };
@@ -215,7 +205,7 @@ fn play_board(
     scratch: &mut RevealScratch,
 ) -> GameOutcome {
     scratch.reset_game();
-    let mut remaining_safe = (scratch.width * scratch.height - mine_count) as usize;
+    let mut remaining_safe = (scratch.dimensions.area() - mine_count) as usize;
     if scratch.expand_and_reveal(
         field,
         &board.values,
@@ -270,24 +260,20 @@ fn play_board(
     }
 }
 
-fn create_prepared_board(
-    board: &mut Board,
-    seed: u64,
-    width: u32,
-    height: u32,
-    mine_count: u32,
-) -> PreparedBoard {
+fn create_prepared_board(board: &mut Board, seed: u64, board_config: BoardConfig) -> PreparedBoard {
+    let BoardConfig {
+        dimensions: Dimensions { width, height },
+        mine_count,
+    } = board_config;
     let mut rng = StdRng::seed_from_u64(seed);
     let start_pt = Point {
         x: rng.random_range(0..width),
         y: rng.random_range(0..height),
     };
     board
-        .reset_random(
-            mine_count,
-            minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
-            || rng.next_u64(),
-        )
+        .reset_random(mine_count, StartConstraint::ZeroRegion(start_pt), || {
+            rng.next_u64()
+        })
         .unwrap();
     let mut values = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
@@ -301,32 +287,35 @@ fn create_prepared_board(
     }
 }
 
-fn bench_replay(
-    b: &mut Bencher,
-    label: &str,
-    game_count: u64,
-    width: u32,
-    height: u32,
-    mine_count: u32,
-) {
-    let mut reusable_board = Board::empty(width, height).unwrap();
+fn bench_replay(b: &mut Bencher, label: &str, game_count: u64, board_config: BoardConfig) {
+    let mut reusable_board = Board::empty(board_config.dimensions).unwrap();
     let boards: Vec<PreparedBoard> = (0..game_count)
-        .map(|seed| create_prepared_board(&mut reusable_board, seed, width, height, mine_count))
+        .map(|seed| create_prepared_board(&mut reusable_board, seed, board_config))
         .collect();
-    let mut scratch = RevealScratch::new(width, height);
+    let mut scratch = RevealScratch::new(board_config.dimensions);
 
     let mut preview_stats = WinLossStats::default();
     for board in &boards {
-        let mut field = MineField::with_mine_count(width, height, mine_count).unwrap();
-        preview_stats.record(play_board(&mut field, board, mine_count, &mut scratch));
+        let mut field = MineField::with_mine_count(board_config).unwrap();
+        preview_stats.record(play_board(
+            &mut field,
+            board,
+            board_config.mine_count,
+            &mut scratch,
+        ));
     }
     preview_stats.report(label);
 
     b.iter(|| {
         let mut stats = WinLossStats::default();
         for board in &boards {
-            let mut field = MineField::with_mine_count(width, height, mine_count).unwrap();
-            stats.record(play_board(&mut field, board, mine_count, &mut scratch));
+            let mut field = MineField::with_mine_count(board_config).unwrap();
+            stats.record(play_board(
+                &mut field,
+                board,
+                board_config.mine_count,
+                &mut scratch,
+            ));
             black_box(field);
         }
         black_box(stats)
@@ -335,24 +324,10 @@ fn bench_replay(
 
 #[bench]
 fn bench_solver_incremental_replay_expert_200_games(b: &mut Bencher) {
-    bench_replay(
-        b,
-        "replay expert 30x16/99",
-        200,
-        EXPERT_WIDTH,
-        EXPERT_HEIGHT,
-        EXPERT_MINES,
-    );
+    bench_replay(b, "replay expert 30x16/99", 200, BoardConfig::EXPERT);
 }
 
 #[bench]
 fn bench_solver_incremental_replay_100x100_20_games(b: &mut Bencher) {
-    bench_replay(
-        b,
-        "replay 100x100/1700",
-        20,
-        LARGE_WIDTH,
-        LARGE_HEIGHT,
-        LARGE_EXPERT_DENSITY_MINES,
-    );
+    bench_replay(b, "replay 100x100/1700", 20, BoardConfig::LARGE);
 }

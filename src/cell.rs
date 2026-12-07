@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    Dimensions,
     bitset::BitSetIterator,
     grid::{BitBoardIdx, DirectionSet, Point},
 };
@@ -842,21 +843,21 @@ impl IndexMut<CellIdx> for [Cell] {
     }
 }
 
-pub(crate) fn create_grid_with_border(width: u32, height: u32) -> Box<[Cell]> {
+pub(crate) fn create_grid_with_border(dimensions: Dimensions) -> Box<[Cell]> {
     const {
         assert!(size_of::<Cell>() == 8 && align_of::<Cell>() == 8);
     }
-    let len = (width as usize + 1) * (height as usize + 2) + 1;
+    let len = (dimensions.width as usize + 1) * (dimensions.height as usize + 2) + 1;
     let mut cells = vec![Cell::WALL; len];
-    reset_grid_with_border(&mut cells, width, height);
+    reset_grid_with_border(&mut cells, dimensions);
     cells.into_boxed_slice()
 }
 
 /// Resets an already-allocated bordered grid for a `width` × `height` board back to its initial
 /// all-`UNKNOWN` (plus border `WALL`) state in a single sequential row-by-row pass.
-pub(crate) fn reset_grid_with_border(cells: &mut [Cell], width: u32, height: u32) {
-    let w = width as usize;
-    let h = height as usize;
+pub(crate) fn reset_grid_with_border(cells: &mut [Cell], dimensions: Dimensions) {
+    let w = dimensions.width as usize;
+    let h = dimensions.height as usize;
     let stride = w + 1;
     let len = stride * (h + 2) + 1;
     debug_assert_eq!(cells.len(), len);
@@ -1294,7 +1295,7 @@ mod tests {
     #[test]
     fn test_cell_neighbors_initialization_and_display() {
         let width = 3;
-        let mut grid = create_grid_with_border(width, 3);
+        let mut grid = create_grid_with_border(Dimensions::new(width, 3));
         let idx = Point { x: 1, y: 1 }.to_index(width + 1) as usize;
         let pc = grid[idx].neighbors;
         assert_eq!(pc.unknown, E | S | SE);
@@ -1313,7 +1314,7 @@ mod tests {
         assert_eq!(grid[idx].neighbors.mines, !!E);
         assert_eq!(grid[idx].neighbors.unknown, S | SE);
 
-        reset_grid_with_border(&mut grid, width, 3);
+        reset_grid_with_border(&mut grid, Dimensions::new(width, 3));
         assert_eq!(grid[idx].neighbors, pc);
         assert_eq!(grid[n_idx].value, CellValue::UNKNOWN);
     }

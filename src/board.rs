@@ -3,7 +3,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    EntropySource, MineField, Point, SolverError, StartConstraint,
+    BoardConfig, Dimensions, EntropySource, MineField, Point, SolverError, StartConstraint,
     cell::{CellValue, UserCell, UserCellValue, cell_idx, coordinates},
     game::Game,
     grid::DirectionSet,
@@ -74,27 +74,23 @@ impl From<MineOrCount> for UserCellValue {
 /// # Examples
 ///
 /// ```
-/// use minesweeper_solver::{Board, CellValue, Point};
+/// use minesweeper_solver::{Board, CellValue, Dimensions, Point};
 ///
-/// let board = Board::from_points(3, 2, [Point::new(1, 0)]).unwrap();
+/// let board = Board::from_points(Dimensions::new(3, 2), [Point::new(1, 0)]).unwrap();
 /// assert_eq!(board.mine_count(), 1);
 /// assert_eq!(board.cell_value(Point::new(0, 0)), CellValue::Opened(1));
 /// assert!(board.is_mine(Point::new(1, 0)));
 /// ```
 #[derive(Debug, Clone)]
 pub struct Board {
-    width: u32,
-    height: u32,
-    mine_count: u32,
+    board_config: BoardConfig,
     wall_count: u32,
     cells: Vec<MineOrCount>,
 }
 
 impl PartialEq for Board {
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && self.mine_count == other.mine_count
+        self.board_config == other.board_config
             && self.wall_count == other.wall_count
             && self
                 .cells
@@ -115,32 +111,33 @@ impl Board {
     ///
     /// Returns [`SolverError::AreaTooSmall`] or [`SolverError::AreaTooLarge`] if `width` ×
     /// `height` fails board dimension validation.
-    pub fn empty(width: u32, height: u32) -> Result<Self, SolverError> {
-        MineField::validate_config(width, height, None)?;
+    pub fn empty(dimensions: Dimensions) -> Result<Self, SolverError> {
+        let (width, height) = (dimensions.width, dimensions.height);
+        MineField::validate_config(dimensions, None)?;
         Ok(Self {
-            width,
-            height,
-            mine_count: 0,
+            board_config: BoardConfig {
+                dimensions,
+                mine_count: 0,
+            },
             wall_count: 0,
             cells: vec![MineOrCount::ZERO; width as usize * height as usize],
         })
     }
 
-    /// Creates a [`Board`] of dimensions `width` × `height` with mines placed at `mines`
+    /// Creates a [`Board`] of dimensions `dimensions` with mines placed at `mines`
     /// (duplicates are counted once).
     ///
     /// # Errors
     ///
     /// Returns [`SolverError`] if the dimensions are invalid or any point lies out of bounds.
     pub fn from_points(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mines: impl IntoIterator<Item = Point>,
     ) -> Result<Self, SolverError> {
-        Self::from_points_with_walls(width, height, mines, [])
+        Self::from_points_with_walls(dimensions, mines, [])
     }
 
-    /// Creates a [`Board`] of dimensions `width` × `height` with mines placed at `mines` and
+    /// Creates a [`Board`] of dimensions `dimensions` with mines placed at `mines` and
     /// interior walls placed at `walls`. If a coordinate appears in both iterators, `walls` takes
     /// precedence.
     ///
@@ -148,19 +145,18 @@ impl Board {
     ///
     /// Returns [`SolverError`] if the dimensions are invalid or any point lies out of bounds.
     pub fn from_points_with_walls(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mines: impl IntoIterator<Item = Point>,
         walls: impl IntoIterator<Item = Point>,
     ) -> Result<Self, SolverError> {
-        MineField::validate_config(width, height, None)?;
+        let (width, height) = (dimensions.width, dimensions.height);
+        MineField::validate_config(dimensions, None)?;
         let mut cells = vec![MineOrCount::ZERO; width as usize * height as usize];
         for p in mines {
             if p.x >= width || p.y >= height {
                 return Err(SolverError::CoordinatesOutOfBounds {
                     point: p,
-                    width,
-                    height,
+                    dimensions,
                 });
             }
             cells[cell_idx(p, width) as usize] = MineOrCount::MINE;
@@ -169,13 +165,12 @@ impl Board {
             if p.x >= width || p.y >= height {
                 return Err(SolverError::CoordinatesOutOfBounds {
                     point: p,
-                    width,
-                    height,
+                    dimensions,
                 });
             }
             cells[cell_idx(p, width) as usize] = MineOrCount::WALL;
         }
-        Ok(Self::from_vec(width, height, cells))
+        Ok(Self::from_vec(dimensions, cells))
     }
 
     /// Creates a [`Board`] from an ASCII `spec` (see the
@@ -211,25 +206,25 @@ impl Board {
     /// parsed dimensions fail [`MineField::new`] validation.
     pub fn try_from_spec(spec: &str) -> Result<Self, SolverError> {
         let (header_mines, grid_spec) = MineField::try_split_spec_mine_count(spec)?;
-        let (width, height, cell_iter) = MineField::try_cells_and_size_from_spec(grid_spec)?;
-        MineField::validate_config(width, height, None)?;
+        let (dimensions, cell_iter) = MineField::try_cells_and_size_from_spec(grid_spec)?;
+        MineField::validate_config(dimensions, None)?;
 
-        let mut cells = vec![MineOrCount::ZERO; width as usize * height as usize];
+        let mut cells = vec![MineOrCount::ZERO; dimensions.area() as usize];
         let mut user_checks = Vec::new();
         for UserCell { point, value } in cell_iter {
             match value {
                 UserCellValue::Mine => {
-                    cells[cell_idx(point, width) as usize] = MineOrCount::MINE;
+                    cells[dimensions.cell_idx(point) as usize] = MineOrCount::MINE;
                 }
                 UserCellValue::Wall => {
-                    cells[cell_idx(point, width) as usize] = MineOrCount::WALL;
+                    cells[dimensions.cell_idx(point) as usize] = MineOrCount::WALL;
                 }
                 UserCellValue::Opened(expected) => user_checks.push((point, expected)),
                 UserCellValue::Unknown => {}
             }
         }
 
-        let board = Self::from_vec(width, height, cells);
+        let board = Self::from_vec(dimensions, cells);
         if let Some(expected_mines) = header_mines
             && board.mine_count() != expected_mines
         {
@@ -241,7 +236,7 @@ impl Board {
             });
         }
         for (pt, expected) in user_checks {
-            let actual = board.cells[cell_idx(pt, width) as usize];
+            let actual = board.cells[dimensions.cell_idx(pt) as usize];
             if actual.count() != expected as i8 {
                 return Err(SolverError::InvalidSpec {
                     message: format!(
@@ -274,64 +269,59 @@ impl Board {
     /// Returns [`SolverError`] if `width`, `height`, `mine_count`, or `start` fail board
     /// validation.
     pub fn random(
-        width: u32,
-        height: u32,
-        mine_count: u32,
+        config: BoardConfig,
         start: StartConstraint,
         mut entropy: impl EntropySource,
     ) -> Result<Self, SolverError> {
+        let BoardConfig {
+            dimensions,
+            mine_count,
+        } = config;
         match start {
             StartConstraint::Unconstrained => {
-                MineField::validate_config(width, height, Some(mine_count))?;
-                Ok(Self::random_with_reserved(
-                    width,
-                    height,
-                    mine_count,
-                    &[],
-                    || entropy.next_u64(),
-                ))
+                MineField::validate_config(dimensions, Some(mine_count))?;
+                Ok(Self::random_with_reserved(config, &[], || {
+                    entropy.next_u64()
+                }))
             }
             StartConstraint::SafeCell(safe_cell) => {
-                Self::validate_point_config(width, height, mine_count, safe_cell)?;
-                Self::validate_reserved_count(width, height, mine_count, 1)?;
-                Ok(Self::random_with_reserved(
-                    width,
-                    height,
-                    mine_count,
-                    &[safe_cell],
-                    || entropy.next_u64(),
-                ))
+                Self::validate_point_config(dimensions, mine_count, safe_cell)?;
+                Self::validate_reserved_count(dimensions, mine_count, 1)?;
+                Ok(Self::random_with_reserved(config, &[safe_cell], || {
+                    entropy.next_u64()
+                }))
             }
             StartConstraint::ZeroRegion(start_pt) => {
-                let (reserved, len) =
-                    Self::validate_zero_region(width, height, mine_count, start_pt)?;
-                Ok(Self::random_with_reserved(
-                    width,
-                    height,
-                    mine_count,
-                    &reserved[..len],
-                    || entropy.next_u64(),
-                ))
+                let (reserved, len) = Self::validate_zero_region(dimensions, mine_count, start_pt)?;
+                Ok(Self::random_with_reserved(config, &reserved[..len], || {
+                    entropy.next_u64()
+                }))
             }
         }
     }
 
     /// Width of the board in cells.
     #[inline]
+    pub const fn dimensions(&self) -> Dimensions {
+        self.board_config.dimensions
+    }
+
+    /// Width of the board in cells.
+    #[inline]
     pub const fn width(&self) -> u32 {
-        self.width
+        self.board_config.width()
     }
 
     /// Height of the board in cells.
     #[inline]
     pub const fn height(&self) -> u32 {
-        self.height
+        self.board_config.height()
     }
 
     /// Total number of mines placed on this board.
     #[inline]
     pub const fn mine_count(&self) -> u32 {
-        self.mine_count
+        self.board_config.mine_count
     }
 
     /// Total number of interior wall cells on this board.
@@ -349,14 +339,13 @@ impl Board {
     #[track_caller]
     pub fn cell_value(&self, point: Point) -> crate::CellValue {
         assert!(
-            point.x < self.width && point.y < self.height,
-            "point ({}, {}) is out of bounds for {}x{}",
-            point.x,
-            point.y,
-            self.width,
-            self.height
+            self.board_config.dimensions.contains(point),
+            "point {} is out of bounds for {}",
+            point,
+            self.board_config.dimensions
         );
-        self.cell_at(cell_idx(point, self.width) as usize).into()
+        self.cell_at(self.board_config.dimensions.cell_idx(point) as usize)
+            .into()
     }
 
     /// Returns `true` if `point` contains a mine.
@@ -368,14 +357,12 @@ impl Board {
     #[inline]
     pub fn is_mine(&self, point: Point) -> bool {
         assert!(
-            point.x < self.width && point.y < self.height,
-            "point ({}, {}) is out of bounds for {}x{}",
-            point.x,
-            point.y,
-            self.width,
-            self.height
+            self.board_config.dimensions.contains(point),
+            "point {} is out of bounds for {}",
+            point,
+            self.board_config.dimensions
         );
-        self.cells[cell_idx(point, self.width) as usize].is_mine()
+        self.cells[self.board_config.dimensions.cell_idx(point) as usize].is_mine()
     }
 
     /// Returns `true` if `point` is an interior wall cell.
@@ -387,19 +374,17 @@ impl Board {
     #[inline]
     pub fn is_wall(&self, point: Point) -> bool {
         assert!(
-            point.x < self.width && point.y < self.height,
-            "point ({}, {}) is out of bounds for {}x{}",
-            point.x,
-            point.y,
-            self.width,
-            self.height
+            self.board_config.dimensions.contains(point),
+            "point {} is out of bounds for {}",
+            point,
+            self.board_config.dimensions
         );
-        self.cells[cell_idx(point, self.width) as usize].is_wall()
+        self.cells[self.board_config.dimensions.cell_idx(point) as usize].is_wall()
     }
 
     /// Iterates in row-major order over all mine [`Point`] coordinates on this board.
     pub fn mines(&self) -> impl Iterator<Item = Point> + '_ {
-        let width = self.width;
+        let width = self.width();
         self.cells
             .iter()
             .enumerate()
@@ -409,7 +394,7 @@ impl Board {
 
     /// Iterates in row-major order over all interior wall [`Point`] coordinates on this board.
     pub fn walls(&self) -> impl Iterator<Item = Point> + '_ {
-        let width = self.width;
+        let width = self.width();
         self.cells
             .iter()
             .enumerate()
@@ -430,10 +415,10 @@ impl Board {
 
     /// Returns the coordinates in `zero_cell`'s mine-free 3×3 neighborhood (up to 9 points) and
     /// the valid slice length.
-    fn zero_region_points(width: u32, height: u32, zero_cell: Point) -> ([Point; 9], usize) {
+    fn zero_region_points(dimensions: Dimensions, zero_cell: Point) -> ([Point; 9], usize) {
         let mut reserved = [zero_cell; 9];
         let mut len = 1;
-        for dir in DirectionSet::all_neighbors(zero_cell, width, height) {
+        for dir in DirectionSet::all_neighbors(zero_cell, dimensions) {
             reserved[len] = zero_cell.neighbor(dir);
             len += 1;
         }
@@ -441,66 +426,56 @@ impl Board {
     }
 
     fn validate_point_config(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mine_count: u32,
         pt: Point,
     ) -> Result<(), SolverError> {
-        MineField::validate_config(width, height, Some(mine_count))?;
-        if pt.x >= width || pt.y >= height {
+        MineField::validate_config(dimensions, Some(mine_count))?;
+        if !dimensions.contains(pt) {
             return Err(SolverError::CoordinatesOutOfBounds {
                 point: pt,
-                width,
-                height,
+                dimensions,
             });
         }
         Ok(())
     }
 
     fn validate_reserved_count(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mine_count: u32,
         reserved_len: usize,
     ) -> Result<(), SolverError> {
-        let available = width * height - reserved_len as u32;
+        let available = dimensions.area() - reserved_len as u32;
         if mine_count > available {
             return Err(SolverError::TooManyMinesForReservedRegion {
-                mine_count,
                 available,
-                width,
-                height,
+                mine_count,
+                dimensions,
             });
         }
         Ok(())
     }
 
     pub(crate) fn validate_zero_region(
-        width: u32,
-        height: u32,
+        dimensions: Dimensions,
         mine_count: u32,
         start: Point,
     ) -> Result<([Point; 9], usize), SolverError> {
-        Self::validate_point_config(width, height, mine_count, start)?;
-        let (reserved, len) = Self::zero_region_points(width, height, start);
-        Self::validate_reserved_count(width, height, mine_count, len)?;
+        Self::validate_point_config(dimensions, mine_count, start)?;
+        let (reserved, len) = Self::zero_region_points(dimensions, start);
+        Self::validate_reserved_count(dimensions, mine_count, len)?;
         Ok((reserved, len))
     }
 
     fn random_with_reserved(
-        width: u32,
-        height: u32,
-        mine_count: u32,
+        board_config: BoardConfig,
         reserved_points: &[Point],
         next_u64: impl FnMut() -> u64,
     ) -> Self {
-        let len = width as usize * height as usize;
-        let mut cells = vec![MineOrCount::UNCOMPUTED_SAFE; len];
-        Self::populate_random_mines_rng(&mut cells, width, mine_count, reserved_points, next_u64);
+        let mut cells = vec![MineOrCount::UNCOMPUTED_SAFE; board_config.area() as usize];
+        Self::populate_random_mines_rng(&mut cells, board_config, reserved_points, next_u64);
         Self {
-            width,
-            height,
-            mine_count,
+            board_config,
             wall_count: 0,
             cells,
         }
@@ -512,15 +487,14 @@ impl Board {
         reserved_points: &[Point],
         next_u64: impl FnMut() -> u64,
     ) {
+        self.board_config.mine_count = mine_count;
+        self.wall_count = 0;
         Self::populate_random_mines_rng(
             &mut self.cells,
-            self.width,
-            mine_count,
+            self.board_config,
             reserved_points,
             next_u64,
         );
-        self.mine_count = mine_count;
-        self.wall_count = 0;
     }
 
     /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines drawn
@@ -540,36 +514,35 @@ impl Board {
     ) -> Result<(), SolverError> {
         match start {
             StartConstraint::Unconstrained => {
-                MineField::validate_config(self.width, self.height, Some(mine_count))?;
+                MineField::validate_config(self.board_config.dimensions, Some(mine_count))?;
                 self.reset_with_reserved(mine_count, &[], || entropy.next_u64());
                 Ok(())
             }
             StartConstraint::SafeCell(safe_cell) => {
-                Self::validate_point_config(self.width, self.height, mine_count, safe_cell)?;
-                Self::validate_reserved_count(self.width, self.height, mine_count, 1)?;
+                Self::validate_point_config(self.board_config.dimensions, mine_count, safe_cell)?;
+                Self::validate_reserved_count(self.board_config.dimensions, mine_count, 1)?;
                 self.reset_with_reserved(mine_count, &[safe_cell], || entropy.next_u64());
                 Ok(())
             }
             StartConstraint::ZeroRegion(start_pt) => {
                 let (reserved, len) =
-                    Self::validate_zero_region(self.width, self.height, mine_count, start_pt)?;
+                    Self::validate_zero_region(self.board_config.dimensions, mine_count, start_pt)?;
                 self.reset_with_reserved(mine_count, &reserved[..len], || entropy.next_u64());
                 Ok(())
             }
         }
     }
 
-    fn from_vec(width: u32, height: u32, mut cells: Vec<MineOrCount>) -> Self {
-        assert_eq!(width as usize * height as usize, cells.len());
+    fn from_vec(dimensions: Dimensions, mut cells: Vec<MineOrCount>) -> Self {
+        assert_eq!(dimensions.area() as usize, cells.len());
         let mut mine_count = 0u32;
         let mut wall_count = 0u32;
 
-        for idx in 0..cells.len() {
+        for (idx, pt) in dimensions.points().enumerate() {
             if cells[idx].is_mine() {
                 mine_count += 1;
-                let pt = coordinates(idx as u32, width);
-                for dir in DirectionSet::all_neighbors(pt, width, height) {
-                    let n_idx = cell_idx(pt.neighbor(dir), width) as usize;
+                for dir in DirectionSet::all_neighbors(pt, dimensions) {
+                    let n_idx = dimensions.cell_idx(pt.neighbor(dir)) as usize;
                     if !cells[n_idx].is_mine() && !cells[n_idx].is_wall() {
                         cells[n_idx] = MineOrCount(cells[n_idx].count() + 1);
                     }
@@ -580,9 +553,10 @@ impl Board {
         }
 
         Self {
-            width,
-            height,
-            mine_count,
+            board_config: BoardConfig {
+                dimensions,
+                mine_count,
+            },
             wall_count,
             cells,
         }
@@ -594,11 +568,12 @@ impl Board {
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
         }
+        let Dimensions { width, height } = self.board_config.dimensions;
         let x_lo = pt.x.saturating_sub(1) as usize;
-        let x_hi = (pt.x + 1).min(self.width - 1) as usize;
+        let x_hi = (pt.x + 1).min(width - 1) as usize;
         let y_lo = pt.y.saturating_sub(1);
-        let y_hi = (pt.y + 1).min(self.height - 1);
-        let width = self.width as usize;
+        let y_hi = (pt.y + 1).min(height - 1);
+        let width = width as usize;
         let mut count = 0i8;
         let mut row_off = y_lo as usize * width;
         for _ in y_lo..=y_hi {
@@ -627,7 +602,7 @@ impl Board {
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
         }
-        let pt = coordinates(idx as u32, self.width);
+        let pt = coordinates(idx as u32, self.width());
         self.cell_at_pt(pt, idx)
     }
 
@@ -637,7 +612,7 @@ impl Board {
         if val != MineOrCount::UNCOMPUTED_SAFE {
             return val;
         }
-        let pt = coordinates(idx as u32, self.width);
+        let pt = coordinates(idx as u32, self.width());
         let computed = self.cell_at_pt(pt, idx);
         self.cells[idx] = computed;
         computed
@@ -650,8 +625,8 @@ impl Board {
     /// - 1×2 horizontal and 2×1 vertical `{*, .}` pairs whose 10 surrounding cells are all mines or
     ///   out-of-bounds.
     pub(crate) fn has_unavoidable_guess(&self) -> bool {
-        let w = self.width as usize;
-        let h = self.height as usize;
+        let w = self.width() as usize;
+        let h = self.height() as usize;
         if self.wall_count > 0 || w == 0 || w > 62 || h == 0 || h > 62 {
             return false;
         }
@@ -708,17 +683,17 @@ impl Board {
     /// Precondition: `end_shuffle == cells.len() - reserved_points.len()`.
     fn evacuate_reserved_points(
         cells: &mut [MineOrCount],
-        width: u32,
+        dimensions: Dimensions,
         end_shuffle: usize,
         reserved_points: &[Point],
     ) {
         let mut slot = end_shuffle;
         for &reserve_pt in reserved_points {
-            let idx = cell_idx(reserve_pt, width) as usize;
+            let idx = dimensions.cell_idx(reserve_pt) as usize;
             if idx < end_shuffle {
                 while reserved_points
                     .iter()
-                    .any(|&rp| cell_idx(rp, width) as usize == slot)
+                    .any(|&rp| dimensions.cell_idx(rp) as usize == slot)
                 {
                     slot += 1;
                 }
@@ -751,14 +726,13 @@ impl Board {
     /// (`MineOrCount::UNCOMPUTED_SAFE`).
     fn populate_random_mines_rng(
         cells: &mut [MineOrCount],
-        width: u32,
-        mine_count: u32,
+        board_config: BoardConfig,
         reserved_points: &[Point],
         mut next_u64: impl FnMut() -> u64,
     ) {
         let len = cells.len();
         let end_shuffle = len - reserved_points.len();
-        let m = mine_count as usize;
+        let m = board_config.mine_count as usize;
         assert!(m <= end_shuffle, "Too many mines for reserved region");
         cells[..m].fill(MineOrCount::MINE);
         cells[m..].fill(MineOrCount::UNCOMPUTED_SAFE);
@@ -777,7 +751,12 @@ impl Board {
             }
         }
 
-        Self::evacuate_reserved_points(cells, width, end_shuffle, reserved_points);
+        Self::evacuate_reserved_points(
+            cells,
+            board_config.dimensions,
+            end_shuffle,
+            reserved_points,
+        );
     }
 }
 
@@ -792,12 +771,12 @@ impl std::str::FromStr for Board {
 
 impl Display for Board {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        for y in 0..self.height {
+        for y in 0..self.height() {
             if y > 0 {
                 writeln!(f)?;
             }
-            let row_start = (y * self.width) as usize;
-            for &val in &self.cells[row_start..row_start + self.width as usize] {
+            let row_start = (y * self.width()) as usize;
+            for &val in &self.cells[row_start..row_start + self.width() as usize] {
                 if val.is_mine() {
                     write!(f, "*")?;
                 } else if val.is_wall() {
@@ -817,9 +796,11 @@ mod tests {
 
     #[test]
     fn test_board_from_points_validation_and_accessors() {
-        let board =
-            Board::from_points(3, 2, [Point::new(0, 0), Point::new(2, 1), Point::new(0, 0)])
-                .unwrap();
+        let board = Board::from_points(
+            Dimensions::new(3, 2),
+            [Point::new(0, 0), Point::new(2, 1), Point::new(0, 0)],
+        )
+        .unwrap();
         assert_eq!(board.width(), 3);
         assert_eq!(board.height(), 2);
         assert_eq!(board.mine_count(), 2);
@@ -832,21 +813,22 @@ mod tests {
             vec![Point::new(0, 0), Point::new(2, 1)]
         );
 
-        assert_eq!(Board::from_points(0, 2, []), Err(SolverError::AreaTooSmall));
         assert_eq!(
-            Board::from_points(2, 2, [Point::new(2, 0)]),
+            Board::from_points(Dimensions::new(0, 2), []),
+            Err(SolverError::AreaTooSmall)
+        );
+        assert_eq!(
+            Board::from_points(Dimensions::new(2, 2), [Point::new(2, 0)]),
             Err(SolverError::CoordinatesOutOfBounds {
                 point: Point::new(2, 0),
-                width: 2,
-                height: 2,
+                dimensions: Dimensions::new(2, 2),
             })
         );
         assert_eq!(
-            Board::from_points(2, 2, [Point::new(0, 2)]),
+            Board::from_points(Dimensions::new(2, 2), [Point::new(0, 2)]),
             Err(SolverError::CoordinatesOutOfBounds {
                 point: Point::new(0, 2),
-                width: 2,
-                height: 2,
+                dimensions: Dimensions::new(2, 2),
             })
         );
     }
@@ -875,22 +857,20 @@ mod tests {
         assert_eq!(Board::from_spec(&board.to_string()), board);
 
         let by_points = Board::from_points_with_walls(
-            3,
-            3,
+            Dimensions::new(3, 3),
             [Point::new(2, 1), Point::new(1, 0)],
             [Point::new(1, 0), Point::new(1, 1)],
         )
         .unwrap();
         assert_eq!(by_points, board);
 
-        let no_walls = Board::from_points(3, 3, [Point::new(2, 1)]).unwrap();
+        let no_walls = Board::from_points(Dimensions::new(3, 3), [Point::new(2, 1)]).unwrap();
         assert_ne!(board, no_walls);
         assert_eq!(
-            Board::from_points_with_walls(2, 2, [], [Point::new(2, 0)]),
+            Board::from_points_with_walls(Dimensions::new(2, 2), [], [Point::new(2, 0)]),
             Err(SolverError::CoordinatesOutOfBounds {
                 point: Point::new(2, 0),
-                width: 2,
-                height: 2,
+                dimensions: Dimensions::new(2, 2),
             })
         );
 
@@ -908,17 +888,13 @@ mod tests {
     #[test]
     fn test_board_random_seeded_and_validation() {
         let b1 = Board::random(
-            6,
-            5,
-            10,
+            BoardConfig::new(6, 5, 10),
             StartConstraint::ZeroRegion(Point::new(2, 2)),
             99u64,
         )
         .unwrap();
         let b2 = Board::random(
-            6,
-            5,
-            10,
+            BoardConfig::new(6, 5, 10),
             StartConstraint::ZeroRegion(Point::new(2, 2)),
             99u64,
         )
@@ -927,26 +903,36 @@ mod tests {
         assert_eq!(b1.cell_value(Point::new(2, 2)), UserCellValue::Opened(0));
         assert_eq!(b1.mines().count(), 10);
 
-        let safe =
-            Board::random(4, 4, 15, StartConstraint::SafeCell(Point::new(0, 0)), 7u64).unwrap();
+        let safe = Board::random(
+            BoardConfig::new(4, 4, 15),
+            StartConstraint::SafeCell(Point::new(0, 0)),
+            7u64,
+        )
+        .unwrap();
         assert!(!safe.is_mine(Point::new(0, 0)));
 
         assert_eq!(
-            Board::random(4, 4, 8, StartConstraint::ZeroRegion(Point::new(1, 1)), 1u64),
+            Board::random(
+                BoardConfig::new(4, 4, 8),
+                StartConstraint::ZeroRegion(Point::new(1, 1)),
+                1u64
+            ),
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 8,
                 available: 7,
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
             })
         );
         assert_eq!(
-            Board::random(4, 4, 16, StartConstraint::SafeCell(Point::new(0, 0)), 1u64),
+            Board::random(
+                BoardConfig::new(4, 4, 16),
+                StartConstraint::SafeCell(Point::new(0, 0)),
+                1u64
+            ),
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 16,
                 available: 15,
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
             })
         );
         assert_eq!(
@@ -955,7 +941,7 @@ mod tests {
             "Display output should round-trip via Board::from_spec"
         );
 
-        let empty_board = Board::empty(3, 2).unwrap();
+        let empty_board = Board::empty(Dimensions::new(3, 2)).unwrap();
         assert_eq!(empty_board.width(), 3);
         assert_eq!(empty_board.height(), 2);
         assert_eq!(empty_board.mine_count(), 0);
@@ -965,22 +951,30 @@ mod tests {
             empty_board.cell_value(Point::new(2, 1)),
             UserCellValue::Opened(0)
         );
-        assert_eq!(Board::empty(0, 5), Err(SolverError::AreaTooSmall));
+        assert_eq!(
+            Board::empty(Dimensions::new(0, 5)),
+            Err(SolverError::AreaTooSmall)
+        );
 
-        let mut reusable = Board::empty(6, 5).unwrap();
+        let mut reusable = Board::empty(Dimensions::new(6, 5)).unwrap();
         reusable
             .reset_random(12, StartConstraint::Unconstrained, 42u64)
             .unwrap();
         assert_eq!(
             reusable,
-            Board::random(6, 5, 12, StartConstraint::Unconstrained, 42u64).unwrap()
+            Board::random(
+                BoardConfig::new(6, 5, 12),
+                StartConstraint::Unconstrained,
+                42u64
+            )
+            .unwrap()
         );
         reusable
             .reset_random(10, StartConstraint::ZeroRegion(Point::new(2, 2)), 99u64)
             .unwrap();
         assert_eq!(reusable, b1);
 
-        let mut reusable_4x4 = Board::empty(4, 4).unwrap();
+        let mut reusable_4x4 = Board::empty(Dimensions::new(4, 4)).unwrap();
         reusable_4x4
             .reset_random(15, StartConstraint::SafeCell(Point::new(0, 0)), 7u64)
             .unwrap();
@@ -991,9 +985,10 @@ mod tests {
         assert_eq!(
             reusable_4x4.reset_random(17, StartConstraint::Unconstrained, 1u64),
             Err(SolverError::MineCountTooLarge {
-                mine_count: 17,
-                width: 4,
-                height: 4,
+                board_config: BoardConfig {
+                    mine_count: 17,
+                    dimensions: Dimensions::new(4, 4)
+                },
             })
         );
         assert_eq!(
@@ -1001,16 +996,14 @@ mod tests {
             Err(SolverError::TooManyMinesForReservedRegion {
                 mine_count: 8,
                 available: 7,
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
             })
         );
         assert_eq!(
             reusable_4x4.reset_random(1, StartConstraint::SafeCell(Point::new(4, 0)), 1u64),
             Err(SolverError::CoordinatesOutOfBounds {
                 point: Point::new(4, 0),
-                width: 4,
-                height: 4,
+                dimensions: Dimensions::new(4, 4),
             })
         );
         assert_eq!(reusable_4x4, before);

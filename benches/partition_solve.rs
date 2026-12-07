@@ -2,14 +2,16 @@
 
 extern crate test;
 
-use minesweeper_solver::{CellValue, Game, InferredValue, MineField, Point};
+use minesweeper_solver::{
+    CellValue, Dimensions, Game, InferredValue, MineField, Point, StartConstraint,
+};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::hint::black_box;
 use test::Bencher;
 
 fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
-    let mut builder = Game::empty(width, height).unwrap();
+    let mut builder = Game::empty(Dimensions::new(width, height)).unwrap();
     let mut seed = 0u64;
     while boards.len() < count {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -19,11 +21,9 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
             y: rng.random_range(0..height),
         };
         builder
-            .reset_random(
-                mine_count,
-                minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
-                || rng.next_u64(),
-            )
+            .reset_random(mine_count, StartConstraint::ZeroRegion(start_pt), || {
+                rng.next_u64()
+            })
             .unwrap();
         builder.expand_points([start_pt]);
         if builder.hint().is_some() {
@@ -34,8 +34,8 @@ fn create_opened_boards(count: usize, width: u32, height: u32, mine_count: u32) 
 }
 
 fn count_active_frontier_cells(field: &MineField) -> (usize, usize) {
-    let width = field.width();
-    let height = field.height();
+    let width = field.dimensions().width();
+    let height = field.dimensions().height();
     let mut opened = 0usize;
     let mut unknown = 0usize;
 
@@ -110,8 +110,7 @@ fn create_random_strip_boards(
         seed += 1;
         candidates.shuffle(&mut rng);
         let mut builder = Game::from_points(
-            width,
-            height,
+            Dimensions::new(width, height),
             candidates[..mine_count as usize].iter().copied(),
         )
         .unwrap();
@@ -136,7 +135,7 @@ fn create_midgame_dense_boards(
     min_frontier_unknowns: usize,
 ) -> Vec<MineField> {
     let mut boards = Vec::with_capacity(count);
-    let mut game = Game::empty(width, height).unwrap();
+    let mut game = Game::empty(Dimensions::new(width, height)).unwrap();
     let mut seed = 0u64;
 
     while boards.len() < count {
@@ -146,11 +145,9 @@ fn create_midgame_dense_boards(
             x: rng.random_range(0..width),
             y: rng.random_range(0..height),
         };
-        game.reset_random(
-            mine_count,
-            minesweeper_solver::StartConstraint::ZeroRegion(start_pt),
-            || rng.next_u64(),
-        )
+        game.reset_random(mine_count, StartConstraint::ZeroRegion(start_pt), || {
+            rng.next_u64()
+        })
         .unwrap();
         game.expand_points([start_pt]);
 
@@ -266,7 +263,7 @@ fn create_u128_strip_boards(count: usize, width: u32, height: u32) -> Vec<MineFi
             }
         }
 
-        let mut builder = Game::from_points(width, height, mines).unwrap();
+        let mut builder = Game::from_points(Dimensions::new(width, height), mines).unwrap();
         builder.expand_points([Point { x: 0, y: 0 }]);
         boards.push(builder.into_mine_field());
     }

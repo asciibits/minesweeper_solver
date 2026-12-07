@@ -35,7 +35,7 @@ fn print_field(field: &MineField, buf: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 /// Writes a single board row (prefixed by its starting linear cell index) and its cell values.
 fn print_row(field: &MineField, row: u32, buf: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if field.width() == 0 {
+    if field.dimensions().width() == 0 {
         return Ok(());
     }
 
@@ -205,6 +205,7 @@ fn print_footer(field: &MineField, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Dimensions;
 
     #[test]
     fn test_colored_minefield_display() {
@@ -230,7 +231,7 @@ mod tests {
         }
 
         // Empty-interior height (0 rows would fail MineField::new, so test minimum 1x1)
-        let small = MineField::new(1, 1).unwrap();
+        let small = MineField::new(Dimensions::new(1, 1)).unwrap();
         let small_colored = small.colored().to_string();
         assert!(small_colored.contains("   1 "));
     }

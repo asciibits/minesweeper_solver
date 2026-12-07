@@ -1,5 +1,5 @@
 use minesweeper_solver::BoardHunter;
 
 fn main() {
-    BoardHunter::no_guess(30, 16, 99);
+    let _ = BoardHunter::no_guess(minesweeper_solver::BoardConfig::EXPERT);
 }
