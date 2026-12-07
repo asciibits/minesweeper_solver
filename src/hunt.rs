@@ -16,35 +16,40 @@ const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Requires the board to be completely solvable without guessing from the starting position
-/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum per-[`DifficultyLevel`] cell
-/// inference counts via [`HuntCriteria::with_min_inferences`].
+/// ([`HuntCriteria::no_guess`]), and optionally enforces minimum and maximum
+/// per-[`DifficultyLevel`] cell inference counts via [`HuntCriteria::with_min_inferences`] and
+/// [`HuntCriteria::with_max_inferences`].
 ///
 /// # Examples
 ///
 /// ```
 /// use minesweeper_solver::{DifficultyLevel, HuntCriteria};
 ///
-/// // No-guess board with at least 4 Pair inferences and 2 Complex inferences:
+/// // No-guess board with at least 4 Pair inferences, at most 2 Complex inferences,
+/// // and no MineCount inferences:
 /// let criteria = HuntCriteria::no_guess()
 ///     .with_min_inferences(DifficultyLevel::Pair, 4)
-///     .with_min_inferences(DifficultyLevel::Complex, 2);
+///     .with_max_inferences(DifficultyLevel::Complex, 2)
+///     .with_max_inferences(DifficultyLevel::MineCount, 0);
 /// assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
-/// assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 2);
+/// assert_eq!(criteria.max_inferences(DifficultyLevel::Complex), 2);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use]
 pub struct HuntCriteria {
     min_inferences: [u32; DifficultyLevel::COUNT],
+    max_inferences: [u32; DifficultyLevel::COUNT],
 }
 
 impl HuntCriteria {
     /// Requires the generated board to be completely solvable without guessing from the
-    /// configured starting position, with no minimum per-level inference thresholds.
+    /// configured starting position, with no minimum or maximum per-level inference thresholds.
     #[inline]
     pub const fn no_guess() -> Self {
         Self {
             min_inferences: [0; DifficultyLevel::COUNT],
+            max_inferences: [u32::MAX; DifficultyLevel::COUNT],
         }
     }
 
@@ -56,21 +61,50 @@ impl HuntCriteria {
         self
     }
 
+    /// Requires at most `max` cell inferences (safe + mine) at `level` while solving the board
+    /// from the configured starting position.
+    #[inline]
+    pub const fn with_max_inferences(mut self, level: DifficultyLevel, max: u32) -> Self {
+        self.max_inferences[level.index()] = max;
+        self
+    }
+
     /// Returns the configured minimum cell inference count required at `level`.
     #[inline]
     pub const fn min_inferences(&self, level: DifficultyLevel) -> u32 {
         self.min_inferences[level.index()]
     }
 
+    /// Returns the configured maximum cell inference count allowed at `level` (`u32::MAX` when
+    /// unbounded).
+    #[inline]
+    pub const fn max_inferences(&self, level: DifficultyLevel) -> u32 {
+        self.max_inferences[level.index()]
+    }
+
     #[inline]
     pub(crate) const fn level_granularity(&self) -> LevelGranularity {
         if self.min_inferences[DifficultyLevel::TripleLinear.index()] > 0
             || self.min_inferences[DifficultyLevel::TripleCoupled.index()] > 0
+            || self.max_inferences[DifficultyLevel::TripleLinear.index()] < u32::MAX
+            || self.max_inferences[DifficultyLevel::TripleCoupled.index()] < u32::MAX
         {
             LevelGranularity::Detailed
         } else {
             LevelGranularity::Fast
         }
+    }
+
+    #[inline]
+    const fn has_max_inferences(&self) -> bool {
+        let mut i = 0;
+        while i < self.max_inferences.len() {
+            if self.max_inferences[i] < u32::MAX {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[inline]
@@ -86,9 +120,18 @@ impl HuntCriteria {
 
     #[inline]
     fn matches(&self, stats: &InferenceStats) -> bool {
+        DifficultyLevel::ALL.into_iter().all(|level| {
+            let count = stats.count(level);
+            count >= self.min_inferences[level.index()]
+                && count <= self.max_inferences[level.index()]
+        })
+    }
+
+    #[inline]
+    fn exceeds_max(&self, stats: &InferenceStats) -> bool {
         DifficultyLevel::ALL
             .into_iter()
-            .all(|level| stats.count(level) >= self.min_inferences[level.index()])
+            .any(|level| stats.count(level) > self.max_inferences[level.index()])
     }
 
     #[inline]
@@ -457,10 +500,23 @@ impl BoardHunter {
             });
         }
 
+        for level in DifficultyLevel::ALL {
+            let min = self.criteria.min_inferences(level);
+            let max = self.criteria.max_inferences(level);
+            if min > max {
+                return Err(SolverError::InvalidSpec {
+                    message: format!(
+                        "Minimum inferences ({min}) exceeds maximum inferences ({max}) for {level:?}"
+                    ),
+                });
+            }
+        }
+
         let normalized_options = SolveOptions::from(limits).normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
         let max_rounds = (self.width * self.height) as usize;
         let has_min_inferences = required_inferences > 0;
+        let has_max_inferences = self.criteria.has_max_inferences();
         let mut attempts = 0u64;
 
         loop {
@@ -490,6 +546,7 @@ impl BoardHunter {
                 max_rounds,
                 self.criteria,
                 has_min_inferences,
+                has_max_inferences,
                 &mut budget,
             ) {
                 CandidateEval::Qualified(inference_stats) => {
@@ -547,6 +604,7 @@ fn eval_candidate(
     max_rounds: usize,
     criteria: HuntCriteria,
     has_min_inferences: bool,
+    has_max_inferences: bool,
     budget: &mut SolveBudget,
 ) -> CandidateEval {
     let granularity = criteria.level_granularity();
@@ -555,15 +613,16 @@ fn eval_candidate(
         let field = game.mine_field_mut();
         if field.is_won() {
             let stats = *field.inference_stats();
-            return if !has_min_inferences || criteria.matches(&stats) {
+            return if (!has_min_inferences && !has_max_inferences) || criteria.matches(&stats) {
                 CandidateEval::Qualified(stats)
             } else {
                 CandidateEval::Rejected
             };
         }
-        if has_min_inferences
+        if (has_min_inferences
             && criteria.remaining_deficit(field.inference_stats())
-                > field.remaining_inferable_count()
+                > field.remaining_inferable_count())
+            || (has_max_inferences && criteria.exceeds_max(field.inference_stats()))
         {
             return CandidateEval::Rejected;
         }
@@ -865,6 +924,56 @@ mod tests {
         let board_c = relaxed.hunt(start, 42u64).unwrap();
         assert_eq!(board_c, board_a);
 
+        // `with_max_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
+        // and triggers Detailed granularity when bounding TripleLinear / TripleCoupled.
+        let capped_criteria = HuntCriteria::no_guess()
+            .with_max_inferences(DifficultyLevel::MineCount, 0)
+            .with_max_inferences(DifficultyLevel::Complex, 4);
+        assert_eq!(
+            capped_criteria.max_inferences(DifficultyLevel::MineCount),
+            0
+        );
+        assert_eq!(
+            capped_criteria.max_inferences(DifficultyLevel::Basic),
+            u32::MAX
+        );
+        assert_eq!(
+            HuntCriteria::no_guess()
+                .with_max_inferences(DifficultyLevel::TripleCoupled, 0)
+                .level_granularity(),
+            LevelGranularity::Detailed
+        );
+        let mut capped_hunter = BoardHunter::new(16, 16, 40, capped_criteria).unwrap();
+        let capped_board = capped_hunter.hunt(start, 11u64).unwrap();
+        assert_eq!(
+            capped_board
+                .inference_stats()
+                .count(DifficultyLevel::MineCount),
+            0
+        );
+        assert!(
+            capped_board
+                .inference_stats()
+                .count(DifficultyLevel::Complex)
+                <= 4
+        );
+        verify_no_guess_playable(&capped_board);
+
+        // `min > max` returns `SolverError::InvalidSpec` instead of looping forever.
+        let mut invalid_range = BoardHunter::new(
+            9,
+            9,
+            10,
+            HuntCriteria::no_guess()
+                .with_min_inferences(DifficultyLevel::Pair, 3)
+                .with_max_inferences(DifficultyLevel::Pair, 2),
+        )
+        .unwrap();
+        assert!(matches!(
+            invalid_range.hunt(Point::new(4, 4), 0u64),
+            Err(SolverError::InvalidSpec { .. })
+        ));
+
         // Exceeding playable cells outside the reserved 3x3 neighborhood returns
         // TooManyInferencesForReservedRegion (and handles u32 saturation cleanly).
         let mut too_high = BoardHunter::new(
@@ -943,6 +1052,7 @@ mod tests {
                         start,
                         (w * h) as usize,
                         HuntCriteria::no_guess(),
+                        false,
                         false,
                         &mut budget,
                     );
