@@ -313,6 +313,17 @@ impl HuntCriteria {
         hunt_estimate::estimate_hunt(config, *self)
     }
 
+    /// Like [`HuntCriteria::estimate_for`], using a caller-supplied `us_per_cell` speed
+    /// calibration (e.g., from [`BoardHunter::calibrate`]).
+    #[inline]
+    pub fn estimate_for_with_us_per_cell(
+        &self,
+        config: BoardConfig,
+        us_per_cell: f64,
+    ) -> crate::HuntEstimate {
+        crate::hunt_estimate::estimate_hunt_with_us_per_cell(config, *self, us_per_cell)
+    }
+
     #[inline]
     pub(crate) const fn level_granularity(&self) -> LevelGranularity {
         if self.min_difficulty_score.is_some() || self.max_difficulty_score.is_some() {
@@ -838,6 +849,47 @@ impl BoardHunter {
     #[inline]
     pub fn estimate(&self) -> HuntEstimate {
         self.criteria.estimate_for(self.board_config)
+    }
+
+    /// Like [`BoardHunter::estimate`], using a caller-supplied `us_per_cell` speed calibration
+    /// (e.g., from [`BoardHunter::calibrate`]).
+    #[inline]
+    pub fn estimate_with_us_per_cell(&self, us_per_cell: f64) -> crate::HuntEstimate {
+        self.criteria
+            .estimate_for_with_us_per_cell(self.board_config, us_per_cell)
+    }
+
+    /// Runs a brief (~15ms) native benchmark on `self.board_config` to measure host `us_per_cell`
+    /// speed for [`BoardHunter::estimate_with_us_per_cell`].
+    pub fn calibrate(&mut self) -> f64 {
+        let area = self.board_config.area() as f64;
+        if area == 0.0 {
+            return crate::hunt_estimate::DEFAULT_US_PER_CELL;
+        }
+        let start = Point::new(self.width() / 2, self.height() / 2);
+        let mut bench_hunter = Self::new(
+            self.board_config,
+            HuntCriteria::no_guess().with_start_constraint(StartConstraint::ZeroRegion(start)),
+        );
+        let t0 = crate::time::Instant::now();
+        let mut total_attempts = 0u64;
+        for i in 0..200u64 {
+            if t0.elapsed() >= Duration::from_millis(15) {
+                break;
+            }
+            if let Ok(outcome) = bench_hunter.hunt_with_limits(
+                SolveLimits::new().with_max_duration(Duration::from_millis(15)),
+                0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1),
+            ) {
+                total_attempts += outcome.attempts();
+            }
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        if total_attempts == 0 || elapsed_us <= 0.0 {
+            crate::hunt_estimate::DEFAULT_US_PER_CELL
+        } else {
+            elapsed_us / (total_attempts as f64 * area)
+        }
     }
 
     /// Searches random boards using `entropy` until one qualifies from starting cell `start`.
