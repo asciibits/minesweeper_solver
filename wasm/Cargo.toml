@@ -1,0 +1,13 @@
+[package]
+name = "minesweeper_solver_wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+minesweeper_solver = { path = ".." }
+wasm-bindgen = "0.2"
