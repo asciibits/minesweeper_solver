@@ -96,6 +96,131 @@ impl<F: FnMut() -> u64> EntropySource for F {
     }
 }
 
+/// Fast 256-bit state PRNG (`xoshiro256++`).
+#[derive(Debug, Clone)]
+struct Xoshiro256PlusPlus {
+    state: [u64; 4],
+}
+
+impl Xoshiro256PlusPlus {
+    #[inline]
+    fn from_seed(seed: [u64; 4]) -> Self {
+        let state = if seed == [0; 4] {
+            let mut s = 0x9E37_79B9_7F4A_7C15;
+            [
+                splitmix64(&mut s),
+                splitmix64(&mut s),
+                splitmix64(&mut s),
+                splitmix64(&mut s),
+            ]
+        } else {
+            seed
+        };
+        Self { state }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = (self.state[0].wrapping_add(self.state[3]))
+            .rotate_left(23)
+            .wrapping_add(self.state[0]);
+
+        let t = self.state[1] << 17;
+
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+
+        self.state[2] ^= t;
+        self.state[3] = self.state[3].rotate_left(45);
+
+        result
+    }
+}
+
+/// A buffered [`EntropySource`] that fetches bulk chunks of random `u64`s from an external
+/// provider (such as JS `crypto.getRandomValues` in WASM or a remote entropy API) and uses
+/// 256-bit chunks (4 `u64`s) to periodically reseed a fast `xoshiro256++` PRNG.
+///
+/// This keeps expensive host/network crossings rare while giving each reseed full 256-bit state
+/// space coverage.
+#[derive(Debug, Clone)]
+pub struct BufferedEntropySource<F> {
+    refill: F,
+    buffer: Vec<u64>,
+    cursor: usize,
+    rng: Xoshiro256PlusPlus,
+    reseed_interval: u64,
+    pulls_remaining: u64,
+}
+
+impl<F: FnMut(&mut [u64])> BufferedEntropySource<F> {
+    /// Default number of `u64` words fetched per refill (`512` words = `4 KiB`).
+    pub const DEFAULT_CHUNK_SIZE: usize = 512;
+    /// Default number of `next_u64()` draws between 256-bit PRNG reseeds.
+    pub const DEFAULT_RESEED_INTERVAL: u64 = 256;
+
+    /// Creates a [`BufferedEntropySource`] using [`Self::DEFAULT_CHUNK_SIZE`] and
+    /// [`Self::DEFAULT_RESEED_INTERVAL`].
+    pub fn with_defaults(refill: F) -> Self {
+        Self::new(
+            Self::DEFAULT_CHUNK_SIZE,
+            Self::DEFAULT_RESEED_INTERVAL,
+            refill,
+        )
+    }
+
+    /// Creates a [`BufferedEntropySource`] that refills `chunk_size` `u64` words at a time
+    /// (clamped to at least `4` words) and reseeds the internal 256-bit PRNG every
+    /// `reseed_interval` draws (clamped to at least `1`).
+    pub fn new(chunk_size: usize, reseed_interval: u64, refill: F) -> Self {
+        let chunk_size = chunk_size.max(4);
+        Self {
+            refill,
+            buffer: vec![0; chunk_size],
+            cursor: chunk_size,
+            rng: Xoshiro256PlusPlus::from_seed([0; 4]),
+            reseed_interval: reseed_interval.max(1),
+            pulls_remaining: 0,
+        }
+    }
+
+    fn reseed_from_buffer(&mut self) {
+        if self.cursor + 4 > self.buffer.len() {
+            (self.refill)(&mut self.buffer);
+            self.cursor = 0;
+        }
+        let seed = [
+            self.buffer[self.cursor],
+            self.buffer[self.cursor + 1],
+            self.buffer[self.cursor + 2],
+            self.buffer[self.cursor + 3],
+        ];
+        self.cursor += 4;
+        self.rng = Xoshiro256PlusPlus::from_seed(seed);
+        self.pulls_remaining = self.reseed_interval;
+    }
+}
+
+impl<F: FnMut(&mut [u64])> EntropySource for BufferedEntropySource<F> {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        if self.pulls_remaining == 0 {
+            self.reseed_from_buffer();
+        }
+        self.pulls_remaining -= 1;
+        self.rng.next_u64()
+    }
+}
+
+impl<F: FnMut(&mut [u64])> EntropySource for &mut BufferedEntropySource<F> {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        (**self).next_u64()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +281,50 @@ mod tests {
             prev = Some(a);
         }
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn test_buffered_entropy_source_refill_and_reseed() {
+        let refills = std::cell::Cell::new(0usize);
+        let mut seed_state = 12345u64;
+        let mut source = BufferedEntropySource::new(8, 3, |buf| {
+            refills.set(refills.get() + 1);
+            for slot in buf.iter_mut() {
+                *slot = splitmix64(&mut seed_state);
+            }
+        });
+
+        // First 3 draws use the first 4-word seed (1 refill of 8 words).
+        let a0 = source.next_u64();
+        let a1 = source.next_u64();
+        let a2 = source.next_u64();
+        assert_eq!(refills.get(), 1);
+        assert_ne!(a0, a1);
+        assert_ne!(a1, a2);
+
+        // Next 3 draws reseed from the remaining 4 words in the buffer (no new refill yet).
+        let _ = source.next_u64();
+        let _ = source.next_u64();
+        let _ = source.next_u64();
+        assert_eq!(refills.get(), 1);
+
+        // 7th draw exhausts the buffer and triggers the second refill.
+        let _ = source.next_u64();
+        assert_eq!(refills.get(), 2);
+    }
+
+    #[test]
+    fn test_buffered_entropy_source_handles_all_zero_seed_and_board_hunt() {
+        let mut source = BufferedEntropySource::with_defaults(|buf| {
+            buf.fill(0);
+        });
+        let v1 = source.next_u64();
+        let v2 = source.next_u64();
+        assert_ne!(v1, 0);
+        assert_ne!(v1, v2);
+
+        let mut hunter = crate::BoardHunter::no_guess(crate::BoardConfig::BEGINNER);
+        let hunted = hunter.hunt(&mut source).unwrap();
+        assert_eq!(hunted.mines().count(), 10);
     }
 }
