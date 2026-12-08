@@ -2,11 +2,10 @@
 
 extern crate test;
 
-use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy, Point};
+use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy};
 use std::hint::black_box;
 use test::Bencher;
 
-const EXPERT_START: Point = Point::new(15, 8);
 const HUNT_SEED: u64 = 0;
 
 fn hunt_no_guess_boards(
@@ -20,9 +19,7 @@ fn hunt_no_guess_boards(
 
     for _ in 0..target_boards {
         state = state.wrapping_add(1);
-        let board = hunter
-            .hunt(EXPERT_START, state)
-            .expect("valid expert hunt start");
+        let board = hunter.hunt(state).expect("valid expert hunt");
         total_attempts += board.attempts();
         black_box(board);
     }

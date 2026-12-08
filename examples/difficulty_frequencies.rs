@@ -1,6 +1,8 @@
 use std::time::Instant;
 
-use minesweeper_solver::{BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria, Point};
+use minesweeper_solver::{
+    BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria, Point, StartConstraint,
+};
 
 const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("Basic", DifficultyLevel::Basic),
@@ -16,7 +18,9 @@ const LEVELS: [(&str, DifficultyLevel); 8] = [
 fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: usize) {
     // Setting a trivial difficulty_score range enables `LevelGranularity::Detailed`
     // while accepting all no-guess boards.
-    let criteria = HuntCriteria::no_guess().with_difficulty_score(0.0..);
+    let criteria = HuntCriteria::no_guess()
+        .with_difficulty_score(0.0..)
+        .with_start_constraint(StartConstraint::ZeroRegion(start));
     let mut hunter = BoardHunter::new(config, criteria);
 
     let mut boards_with_wave = [0usize; LEVELS.len()];
@@ -28,7 +32,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
     let t0 = Instant::now();
     for i in 0..target_boards {
         let seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i as u64) + 1);
-        let hunted = hunter.hunt(start, seed).unwrap();
+        let hunted = hunter.hunt(seed).unwrap();
         total_attempts += hunted.attempts();
         scores.push(hunted.difficulty_score());
 

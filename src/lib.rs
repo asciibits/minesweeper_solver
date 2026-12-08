@@ -12,16 +12,19 @@
 //! # Quick Start
 //!
 //! ```
-//! use minesweeper_solver::{BoardConfig, BoardHunter, Point};
+//! use minesweeper_solver::BoardConfig;
+//! use minesweeper_solver::BoardHunter;
 //!
-//! // Hunt a deterministic 9x9 no-guess board opened at (4, 4):
+//! // Hunt a deterministic 9x9 no-guess board:
 //! let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
-//! let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
+//! let hunted = hunter.hunt(42u64).unwrap();
 //!
 //! // Replay it on a fresh MineField until won:
 //! let start = hunted.start();
 //! let mut game = hunted.into_game();
-//! game.expand_points([start]);
+//! if let Some(start) = start {
+//!     game.expand_points([start]);
+//! }
 //! while !game.mine_field().is_won() {
 //!     assert!(game.mine_field_mut().solve_until_safe());
 //!     let safe: Vec<_> = game.mine_field().inferred_safe_cells().collect();
@@ -78,7 +81,7 @@ pub use cell::api::{
 };
 pub use game::Game;
 pub use grid::{BoardConfig, Dimensions, Point};
-pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntStrategy, HuntedBoard};
+pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntStart, HuntStrategy, HuntedBoard};
 pub use hunt_estimate::HuntEstimate;
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;

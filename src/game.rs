@@ -313,14 +313,13 @@ impl Game {
         &mut self.board
     }
 
-    pub(crate) fn reset_board_only_with_zero_region(
+    pub(crate) fn reset_board_only(
         &mut self,
         mine_count: u32,
-        start: Point,
+        start: StartConstraint,
         next_u64: impl FnMut() -> u64,
     ) -> Result<(), SolverError> {
-        self.board
-            .reset_random(mine_count, StartConstraint::ZeroRegion(start), next_u64)
+        self.board.reset_random(mine_count, start, next_u64)
     }
 
     pub(crate) fn reset_field_to_board(&mut self) -> Result<(), SolverError> {
