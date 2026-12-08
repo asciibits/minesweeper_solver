@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>minesweeper_solver WASM Demo</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 720px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      button {
+        padding: 0.5rem 1rem;
+        margin-right: 0.5rem;
+        cursor: pointer;
+      }
+      pre {
+        background: #111;
+        color: #eee;
+        padding: 1rem;
+        border-radius: 6px;
+        overflow-x: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>minesweeper_solver WASM Demo</h1>
+    <p>Serve this directory over HTTP (e.g. <code>python3 -m http.server</code> from <code>wasm/</code>).</p>
+
+    <div>
+      <button id="hunt-btn">Hunt No-Guess Board (16x16, 40)</button>
+      <button id="solve-btn">Solve Sample Field</button>
+    </div>
+
+    <pre id="output">Loading WASM...</pre>
+
+    <script type="module">
+      import init, { WasmBoardHunter, WasmMineField } from "./pkg/minesweeper_solver_wasm.js";
+
+      const output = document.getElementById("output");
+      const log = (msg) => {
+        output.textContent += `\n${msg}`;
+      };
+
+      const fillRandomBytes = (byteCount) => {
+        const buf = new Uint8Array(byteCount);
+        crypto.getRandomValues(buf);
+        return buf;
+      };
+
+      await init();
+      output.textContent = "WASM ready.";
+
+      document.getElementById("hunt-btn").addEventListener("click", () => {
+        output.textContent = "Hunting 16x16 (40 mines) no-guess board...";
+        const hunter = new WasmBoardHunter(16, 16, 40, true, true);
+        const hunted = hunter.hunt(fillRandomBytes, undefined, (attempts, _best, workUsed) => {
+          log(`Progress: attempts=${attempts}, workUsed=${workUsed}`);
+          return true;
+        });
+
+        if (!hunted) {
+          log("Hunt canceled.");
+          return;
+        }
+
+        const start = hunted.start();
+        log(
+          `Found in ${hunted.attempts()} attempts | score=${hunted.difficulty_score().toFixed(2)} | start=(${start?.x}, ${start?.y})`
+        );
+        log(hunted.to_spec());
+      });
+
+      document.getElementById("solve-btn").addEventListener("click", () => {
+        const field = WasmMineField.from_spec("mines: 2\n....\n...1");
+        const guess = field.best_guess();
+        output.textContent = "Sample field:\n" + field.to_spec();
+        if (guess) {
+          const prob = field.cell_probability(guess.x, guess.y);
+          log(`\nBest guess: (${guess.x}, ${guess.y}), p_mine=${prob}`);
+        }
+      });
+    </script>
+  </body>
+</html>
