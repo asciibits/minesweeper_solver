@@ -2,7 +2,7 @@
 
 use std::{
     fmt::{self, Display, Formatter},
-    ops::{Bound, RangeBounds},
+    ops::{Bound, ControlFlow, RangeBounds},
     time::Duration,
 };
 
@@ -16,6 +16,10 @@ use crate::{
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
+/// Work-unit cadence between `on_progress` callbacks (~15–40 ms native / ~40–100 ms WASM on
+/// Expert), keeping JS/WASM boundary crossings rare while staying well within a ~100 ms
+/// human-perception window for UI updates and cancellation.
+const PROGRESS_WORK_INTERVAL: u64 = 65_536;
 const MAX_GUIDED_REPAIRS: usize = 3;
 
 /// Strategy used by [`BoardHunter`] when a candidate board stalls on a guess.
@@ -606,6 +610,37 @@ impl Display for HuntedBoard {
     }
 }
 
+/// Progress snapshot passed to [`BoardHunter::hunt_with_progress`] and
+/// [`BoardHunter::hunt_hardest_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuntProgress {
+    attempts: u64,
+    best_score: Option<f64>,
+    work_used: u64,
+}
+
+impl HuntProgress {
+    /// Number of candidate boards evaluated so far.
+    #[inline]
+    pub const fn attempts(&self) -> u64 {
+        self.attempts
+    }
+
+    /// Highest [`InferenceStats::difficulty_score`] found so far in
+    /// [`BoardHunter::hunt_hardest_with_progress`], or `None` if no qualifying board has been
+    /// found yet (always `None` in [`BoardHunter::hunt_with_progress`]).
+    #[inline]
+    pub const fn best_score(&self) -> Option<f64> {
+        self.best_score
+    }
+
+    /// Total solver work units consumed so far.
+    #[inline]
+    pub const fn work_used(&self) -> u64 {
+        self.work_used
+    }
+}
+
 /// Summary and remaining budget returned by [`BoardHunter::hunt_with_limits`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntOutcome {
@@ -846,7 +881,25 @@ impl BoardHunter {
     pub fn hunt_hardest_with_limits(
         &mut self,
         limits: SolveLimits,
+        entropy: impl EntropySource,
+    ) -> Result<HuntOutcome, SolverError> {
+        self.hunt_hardest_with_progress(limits, entropy, |_| ControlFlow::Continue(()))
+    }
+
+    /// Searches random boards using `entropy` until `limits` (`max_work` / `max_duration`)
+    /// expire or `on_progress` returns [`ControlFlow::Break`], returning the highest-scoring
+    /// qualifying [`HuntedBoard`] found.
+    ///
+    /// `on_progress` is invoked periodically (roughly every 65,536 work units).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if the configured [`HuntStart`] or [`HuntCriteria`] is invalid.
+    pub fn hunt_hardest_with_progress(
+        &mut self,
+        limits: SolveLimits,
         mut entropy: impl EntropySource,
+        mut on_progress: impl FnMut(&HuntProgress) -> ControlFlow<()>,
     ) -> Result<HuntOutcome, SolverError> {
         self.validate_hunt_inputs()?;
 
@@ -855,6 +908,7 @@ impl BoardHunter {
         let playable_cells = self.board_config.area();
         let max_rounds = playable_cells as usize;
         let mut attempts = 0u64;
+        let mut next_progress_work = PROGRESS_WORK_INTERVAL;
         let mut best: Option<(f64, HuntedBoard)> = None;
 
         let criteria_granularity = self.criteria.level_granularity();
@@ -866,6 +920,23 @@ impl BoardHunter {
                     interrupted: true,
                     limits: budget.remaining_options_for(normalized_options).limits(),
                 });
+            }
+            let work_used = budget.work_used();
+            if work_used >= next_progress_work {
+                next_progress_work = work_used.saturating_add(PROGRESS_WORK_INTERVAL);
+                let progress = HuntProgress {
+                    attempts,
+                    best_score: best.as_ref().map(|(score, _)| *score),
+                    work_used,
+                };
+                if on_progress(&progress).is_break() {
+                    return Ok(HuntOutcome {
+                        board: best.map(|(_, board)| board),
+                        attempts,
+                        interrupted: true,
+                        limits: budget.remaining_options_for(normalized_options).limits(),
+                    });
+                }
             }
             attempts += 1;
 
@@ -1093,7 +1164,24 @@ impl BoardHunter {
     pub fn hunt_with_limits(
         &mut self,
         limits: SolveLimits,
+        entropy: impl EntropySource,
+    ) -> Result<HuntOutcome, SolverError> {
+        self.hunt_with_progress(limits, entropy, |_| ControlFlow::Continue(()))
+    }
+
+    /// Searches random boards using `entropy` until a qualifying board is found, `limits`
+    /// (`max_work` / `max_duration`) expire, or `on_progress` returns [`ControlFlow::Break`].
+    ///
+    /// `on_progress` is invoked periodically (roughly every 65,536 work units).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError`] if the configured [`HuntStart`] or [`HuntCriteria`] is invalid.
+    pub fn hunt_with_progress(
+        &mut self,
+        limits: SolveLimits,
         mut entropy: impl EntropySource,
+        mut on_progress: impl FnMut(&HuntProgress) -> ControlFlow<()>,
     ) -> Result<HuntOutcome, SolverError> {
         self.validate_hunt_inputs()?;
 
@@ -1101,6 +1189,7 @@ impl BoardHunter {
         let mut budget = SolveBudget::from_options(normalized_options);
         let max_rounds = (self.width() * self.height()) as usize;
         let mut attempts = 0u64;
+        let mut next_progress_work = PROGRESS_WORK_INTERVAL;
 
         loop {
             if budget.check_exhausted() {
@@ -1110,6 +1199,23 @@ impl BoardHunter {
                     interrupted: true,
                     limits: budget.remaining_options_for(normalized_options).limits(),
                 });
+            }
+            let work_used = budget.work_used();
+            if work_used >= next_progress_work {
+                next_progress_work = work_used.saturating_add(PROGRESS_WORK_INTERVAL);
+                let progress = HuntProgress {
+                    attempts,
+                    best_score: None,
+                    work_used,
+                };
+                if on_progress(&progress).is_break() {
+                    return Ok(HuntOutcome {
+                        board: None,
+                        attempts,
+                        interrupted: true,
+                        limits: budget.remaining_options_for(normalized_options).limits(),
+                    });
+                }
             }
             attempts += 1;
 
@@ -2055,5 +2161,47 @@ mod tests {
         let board = hunter.hunt(77u64).unwrap();
         assert_eq!(board.guesses(), 1);
         verify_hinted_playable(&board);
+    }
+
+    #[test]
+    fn test_hunt_with_progress_reports_and_cancels() {
+        // Hardest search on Beginner: expect progress reports with a best_score, then cancel.
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
+        let mut calls = 0usize;
+        let mut last_work = 0u64;
+        let outcome = hunter
+            .hunt_hardest_with_progress(SolveLimits::new(), 42u64, |progress| {
+                calls += 1;
+                assert!(progress.attempts() > 0);
+                assert!(progress.work_used() >= PROGRESS_WORK_INTERVAL);
+                assert!(progress.work_used() > last_work);
+                last_work = progress.work_used();
+                if calls >= 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert!(outcome.was_interrupted());
+        assert!(outcome.board().is_some());
+
+        // Impossible criteria in `hunt_with_progress` cancels cleanly on first Break.
+        let mut impossible = BoardHunter::new(
+            BoardConfig::BEGINNER,
+            HuntCriteria::no_guess().with_inferences(DifficultyLevel::Complex, 10..),
+        );
+        let mut hunt_calls = 0usize;
+        let canceled = impossible
+            .hunt_with_progress(SolveLimits::new(), 7u64, |progress| {
+                hunt_calls += 1;
+                assert_eq!(progress.best_score(), None);
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(hunt_calls, 1);
+        assert!(canceled.was_interrupted());
+        assert!(canceled.board().is_none());
     }
 }

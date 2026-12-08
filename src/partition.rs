@@ -1,8 +1,9 @@
 use std::{
     fmt::{self, Display, Formatter},
     ops::{Add, AddAssign, ControlFlow, Index, IndexMut, Mul, Range},
-    time::Instant,
 };
+
+use crate::time::Instant;
 
 use crate::{
     CellProbability,
