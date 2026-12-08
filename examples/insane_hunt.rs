@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy, Point};
+use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy};
 
 fn main() {
     let hunt_criteria = HuntCriteria::no_guess().with_strategy(HuntStrategy::GuidedRepair);
@@ -8,7 +8,6 @@ fn main() {
 
     let hard = board_hunter
         .hunt_hardest(
-            Point::new(14, 7),
             Duration::new(5, 0),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

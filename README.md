@@ -16,14 +16,16 @@ Rust Docs: https://asciibits.github.io/minesweeper_solver/
 ## Quick Start
 
 ```rust
-use minesweeper_solver::{BoardConfig, BoardHunter, Point};
+use minesweeper_solver::{BoardConfig, BoardHunter};
 
 let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
-let hunted = hunter.hunt(Point::new(4, 4), 42u64).unwrap();
+let hunted = hunter.hunt(42u64).unwrap();
 
 let start = hunted.start();
 let mut game = hunted.into_game();
-game.expand_points([start]);
+if let Some(start) = start {
+    game.expand_points([start]);
+}
 while !game.mine_field().is_won() {
     assert!(game.mine_field_mut().solve_until_safe());
     let safe: Vec<_> = game.mine_field().inferred_safe_cells().collect();

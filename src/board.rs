@@ -561,7 +561,7 @@ impl Board {
         (reserved, len)
     }
 
-    fn validate_point_config(
+    pub(crate) fn validate_point_config(
         dimensions: Dimensions,
         mine_count: u32,
         pt: Point,
@@ -576,7 +576,7 @@ impl Board {
         Ok(())
     }
 
-    fn validate_reserved_count(
+    pub(crate) fn validate_reserved_count(
         dimensions: Dimensions,
         mine_count: u32,
         reserved_len: usize,
