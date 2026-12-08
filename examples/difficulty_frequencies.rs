@@ -31,8 +31,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
 
     let t0 = Instant::now();
     for i in 0..target_boards {
-        let seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i as u64) + 1);
-        let hunted = hunter.hunt(seed).unwrap();
+        let hunted = hunter.hunt(i as u64).unwrap();
         total_attempts += hunted.attempts();
         scores.push(hunted.difficulty_score());
 
