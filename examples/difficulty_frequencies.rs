@@ -1,8 +1,6 @@
 use std::time::Instant;
 
-use minesweeper_solver::{
-    BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria, Point, StartConstraint,
-};
+use minesweeper_solver::{BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria, HuntStart};
 
 const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("Basic", DifficultyLevel::Basic),
@@ -15,12 +13,12 @@ const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("Complex", DifficultyLevel::Complex),
 ];
 
-fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: usize) {
+fn sample_config(label: &str, config: BoardConfig, target_boards: usize) {
     // Setting a trivial difficulty_score range enables `LevelGranularity::Detailed`
     // while accepting all no-guess boards.
     let criteria = HuntCriteria::no_guess()
         .with_difficulty_score(0.0..)
-        .with_start_constraint(StartConstraint::ZeroRegion(start));
+        .with_start(HuntStart::RandomZeroRegion);
     let mut hunter = BoardHunter::new(config, criteria);
 
     let mut boards_with_wave = [0usize; LEVELS.len()];
@@ -59,7 +57,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
     let p99 = scores[(target_boards * 99) / 100];
     let score_max = scores[target_boards - 1];
     println!(
-        "\n=== {label} ({config}, start {start}): {target_boards} no-guess boards in {total_attempts} attempts ({ng_rate:.2}% no-guess, {elapsed:.2?}) ==="
+        "\n=== {label} ({config}): {target_boards} no-guess boards in {total_attempts} attempts ({ng_rate:.2}% no-guess, {elapsed:.2?}) ==="
     );
     println!(
         "Score: mean {score_mean:.2}, median {p50:.2}, p90 {p90:.2}, p99 {p99:.2}, max {score_max:.2}"
@@ -99,12 +97,7 @@ fn sample_config(label: &str, config: BoardConfig, start: Point, target_boards: 
 }
 
 fn main() {
-    sample_config("Beginner", BoardConfig::BEGINNER, Point::new(4, 4), 10_000);
-    sample_config(
-        "Intermediate",
-        BoardConfig::INTERMEDIATE,
-        Point::new(8, 8),
-        5_000,
-    );
-    sample_config("Expert", BoardConfig::EXPERT, Point::new(15, 7), 2_000);
+    sample_config("Beginner", BoardConfig::BEGINNER, 10_000);
+    sample_config("Intermediate", BoardConfig::INTERMEDIATE, 5_000);
+    sample_config("Expert", BoardConfig::EXPERT, 2_000);
 }
