@@ -95,7 +95,9 @@ pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
 pub use probability::{CellProbability, FrontierCell};
-pub use utils::{BufferedEntropySource, EntropySource, OsRandom, StartConstraint};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use utils::OsRandom;
+pub use utils::{BufferedEntropySource, EntropySource, StartConstraint};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

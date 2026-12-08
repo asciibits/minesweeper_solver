@@ -362,17 +362,8 @@ impl SolveBudget {
     }
 
     #[inline]
-    pub(crate) fn check_exhausted(&mut self) -> bool {
-        if self.work_exhausted || self.timed_out {
-            return true;
-        }
-        if let Some(deadline) = self.deadline
-            && Instant::now() >= deadline
-        {
-            self.timed_out = true;
-            return true;
-        }
-        false
+    pub(crate) fn check_exhausted(&self) -> bool {
+        self.work_exhausted || self.timed_out
     }
 
     #[inline]

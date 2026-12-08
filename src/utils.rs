@@ -56,6 +56,7 @@ pub enum StartConstraint {
     ZeroRegion(crate::Point),
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Unit marker selecting OS-backed random entropy (`getrandom`) for board generation and hunting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct OsRandom;
@@ -79,6 +80,7 @@ impl EntropySource for u64 {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl EntropySource for OsRandom {
     #[inline]
     fn next_u64(&mut self) -> u64 {
