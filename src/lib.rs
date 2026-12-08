@@ -87,7 +87,7 @@ pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
 pub use probability::{CellProbability, FrontierCell};
-pub use utils::{EntropySource, OsRandom, StartConstraint};
+pub use utils::{BufferedEntropySource, EntropySource, OsRandom, StartConstraint};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
