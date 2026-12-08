@@ -726,7 +726,7 @@ mod tests {
 
         // Invalid and zero-mine / impossible cases.
         let invalid_range = HuntCriteria::new()
-            .with_guesses(3..=2)
+            .with_guesses(3..3)
             .estimate_for(BoardConfig::BEGINNER);
         assert_eq!(invalid_range.pass_probability(), 0.0);
         assert!(invalid_range.expected_attempts().is_infinite());

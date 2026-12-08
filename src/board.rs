@@ -389,8 +389,8 @@ impl Board {
     /// number of left-clicks required to reveal all safe cells without flagging or chording.
     ///
     /// Each 8-connected component of `Opened(0)` cells counts as 1 click (revealing the zero-region
-    /// and all adjacent non-mine, non-wall cells), and each remaining unrevealed safe cell counts as
-    /// 1 click. Interior walls (`@`) are neither safe cells nor mines and block flood-fill.
+    /// and all adjacent non-mine, non-wall cells), and each remaining unrevealed safe cell counts
+    /// as 1 click. Interior walls (`@`) are neither safe cells nor mines and block flood-fill.
     ///
     /// # Examples
     ///

@@ -1681,7 +1681,7 @@ mod tests {
         // `min > max` returns `SolverError::InvalidSpec` instead of looping forever.
         let mut invalid_range = BoardHunter::new(
             BoardConfig::BEGINNER,
-            HuntCriteria::no_guess().with_inferences(DifficultyLevel::Pair, 3..=2),
+            HuntCriteria::no_guess().with_inferences(DifficultyLevel::Pair, 3..3),
         );
         assert!(matches!(
             invalid_range.hunt(Point::new(4, 4), 0u64),
@@ -1717,7 +1717,7 @@ mod tests {
         );
         let mut invalid_wave_range = BoardHunter::new(
             BoardConfig::BEGINNER,
-            HuntCriteria::no_guess().with_waves(DifficultyLevel::Pair, 2..=1),
+            HuntCriteria::no_guess().with_waves(DifficultyLevel::Pair, 2..2),
         );
         assert!(matches!(
             invalid_wave_range.hunt(Point::new(4, 4), 0u64),
@@ -1924,7 +1924,7 @@ mod tests {
         // Invalid: min_guesses > max_guesses (including empty exclusive range `0..0`).
         for bad_criteria in [
             HuntCriteria::new().with_guesses(0..0),
-            HuntCriteria::new().with_guesses(3..=2),
+            HuntCriteria::new().with_guesses(3..3),
         ] {
             let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, bad_criteria);
             assert!(matches!(
