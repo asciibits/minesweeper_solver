@@ -123,14 +123,10 @@ fn test_single_random_incremental_play_through(
                 .with_return_early(true)
                 .with_level_granularity(LevelGranularity::Detailed),
         );
-        #[cfg(feature = "debug-playthrough")]
-        {
-            // DetailMineField::eprintln(&builder.field);
-            eprintln!("{}", game.mine_field().colored());
-        }
         if !game.expand_inferred_safe() {
             has_guess = true;
-            if let Some(mut pt) = game.mine_field().best_guess() {
+            game.mine_field_mut().calculate_probabilities();
+            if let Some(mut pt) = game.mine_field_mut().best_guess() {
                 if game.cell_value(pt) == CellValue::Mine {
                     lost = true;
                     if !continue_after_loss {

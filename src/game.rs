@@ -622,13 +622,12 @@ impl Game {
         }
     }
 
-    /// Returns the safest unknown, non-mine cell on the board (using
-    /// [`MineField::best_guess_with_predicate`]), or `None` if no non-mine unknown cells remain.
-    /// Returns the safest unknown, non-mine cell on the board (using
-    /// [`MineField::best_guess_with_predicate`]), or `None` if no non-mine unknown cells remain.
+    /// Returns the safest unknown, non-mine cell on the board using already-available
+    /// probabilities and inferences (via [`MineField::best_guess_fast_with_predicate`]), or
+    /// `None` if no non-mine unknown cells remain.
     pub fn hint(&self) -> Option<Point> {
         self.field
-            .best_guess_with_predicate(|fc| !self.board.is_mine(fc))
+            .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
     }
 }
 
@@ -1112,6 +1111,7 @@ mod tests {
             frontier_only.best_guess(),
             frontier_only.frontier_cells().next().map(|f| f.point)
         );
+        assert_eq!(frontier_only.best_guess_fast(), frontier_only.best_guess());
 
         // 2) Exterior beats frontier: 4x2 with `2` at (0,0) and 3 mines:
         // Frontier touching (0,0)=2 has 2/3 ≈ 0.67 probability; exterior has 1/4 = 0.25.

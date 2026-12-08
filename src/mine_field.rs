@@ -431,9 +431,7 @@ impl MineField {
         }
 
         reset_grid_with_border(&mut self.cells, dimensions);
-        if self.next_partition_id > PartitionId::ONE {
-            self.partition_ids.fill(PartitionId::ZERO);
-        }
+        self.partition_ids.fill(PartitionId::ZERO);
         self.mine_count = mine_count;
         self.opened_count = 0;
         self.unknown_count = dimensions.area();
@@ -587,15 +585,35 @@ impl MineField {
         self.metrics
     }
 
-    /// Returns the unknown cell with the lowest mine probability (preferring frontier cells over
-    /// exterior cells on ties), or `None` if no unknown cells remain.
-    pub fn best_guess(&self) -> Option<Point> {
+    /// Ensures probabilities are calculated via [`MineField::calculate_probabilities`] and returns
+    /// the unknown cell with the lowest mine probability (preferring frontier cells over exterior
+    /// cells on ties), or `None` if no unknown cells remain.
+    pub fn best_guess(&mut self) -> Option<Point> {
         self.best_guess_with_predicate(|_| true)
     }
 
-    /// Returns the unknown cell satisfying `predicate` with the lowest mine probability (preferring
+    /// Ensures probabilities are calculated via [`MineField::calculate_probabilities`] and returns
+    /// the unknown cell satisfying `predicate` with the lowest mine probability (preferring
     /// frontier cells over exterior cells on ties), or `None` if no matching unknown cells remain.
     pub fn best_guess_with_predicate(
+        &mut self,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<Point> {
+        self.calculate_probabilities();
+        self.best_guess_fast_with_predicate(predicate)
+    }
+
+    /// Returns the best unknown cell using only whatever probabilities and inferences are already
+    /// available on this [`MineField`] without computing probabilities, or `None` if no unknown
+    /// cells remain.
+    pub fn best_guess_fast(&self) -> Option<Point> {
+        self.best_guess_fast_with_predicate(|_| true)
+    }
+
+    /// Returns the best unknown cell satisfying `predicate` using only whatever probabilities and
+    /// inferences are already available on this [`MineField`] without computing probabilities, or
+    /// `None` if no matching unknown cells remain.
+    pub fn best_guess_fast_with_predicate(
         &self,
         mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<Point> {
@@ -3492,7 +3510,11 @@ impl MineField {
                 self.metrics
                     .add(Counter::NeighborVisits, u64::from(unknown.len()));
                 for n_idx in idx.neighbor_iter(&offsets, unknown) {
-                    if self.partition_id(n_idx) != next_pid {
+                    let pid = self.partition_id(n_idx);
+                    if pid != next_pid {
+                        if pid != PartitionId::ZERO {
+                            self.dissolve_partition(pid);
+                        }
                         self.set_partition_id(n_idx, next_pid);
                         unknown_buf.push(n_idx);
                     }
@@ -3508,7 +3530,7 @@ impl MineField {
                     let pid = self.partition_id(n_idx);
                     if pid != next_pid {
                         if pid != PartitionId::ZERO {
-                            self.partitions.remove(&pid);
+                            self.dissolve_partition(pid);
                         }
                         self.set_partition_id(n_idx, next_pid);
                         opened_buf.push(n_idx);
@@ -7467,22 +7489,24 @@ mod tests {
              ...
              ..1",
         );
-        field.calculate_probabilities();
+
+        // Before calculate_probabilities(), best_guess_fast() falls back to row-major frontier.
+        assert_eq!(field.best_guess_fast(), Some(Point { x: 1, y: 0 }));
 
         // The cells around the 1 have a 1/3 chance of being a mine, the exterior cells have a 1/2;
-        // the hint should yield the upper-left cell neighboring the exposed 1
+        // best_guess() auto-calculates probabilities and picks the safer frontier cell.
         let best = field.best_guess().expect("a cell to be hinted");
         assert_eq!(best, Point { x: 1, y: 0 });
+        assert_eq!(field.best_guess_fast(), Some(best));
 
         let mut field = MineField::from_spec(
             "mines: 2
              ....
              ...1",
         );
-        field.calculate_probabilities();
 
-        // Now with 4 exterior cells, they have a 1/4 chance of being a mine. making them the safer
-        // option
+        // Now with 4 exterior cells, they have a 1/4 chance of being a mine, making them the safer
+        // option (without needing an explicit calculate_probabilities() call).
         let best = field.best_guess().expect("a cell to be hinted");
         assert_eq!(best, Point { x: 0, y: 0 });
     }
