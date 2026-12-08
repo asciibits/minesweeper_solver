@@ -243,7 +243,7 @@ impl Display for GameOutcome {
 #[allow(dead_code)]
 mod imp {
     use super::*;
-    use std::time::Instant;
+    use crate::time::Instant;
 
     /// Non-borrowing timing token returned by `Metrics::start_timer`.
     ///

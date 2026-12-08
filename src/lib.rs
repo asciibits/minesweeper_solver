@@ -73,6 +73,12 @@ mod options;
 mod partition;
 mod priority_queue;
 mod probability;
+mod time {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) use std::time::Instant;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) use web_time::Instant;
+}
 mod utils;
 
 pub use board::Board;
@@ -81,7 +87,9 @@ pub use cell::api::{
 };
 pub use game::Game;
 pub use grid::{BoardConfig, Dimensions, Point};
-pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntStart, HuntStrategy, HuntedBoard};
+pub use hunt::{
+    BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntStrategy, HuntedBoard,
+};
 pub use hunt_estimate::HuntEstimate;
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::MineField;

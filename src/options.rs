@@ -1,10 +1,8 @@
 //! Solver depth, execution options, resource budgets, and error types.
 
-use std::{
-    error::Error,
-    fmt,
-    time::{Duration, Instant},
-};
+use std::{error::Error, fmt, time::Duration};
+
+use crate::time::Instant;
 
 use crate::{
     BoardConfig, Dimensions, LevelGranularity, Point,
@@ -293,6 +291,7 @@ impl SolveOutcome {
 pub(crate) struct SolveBudget {
     max_work: Option<u64>,
     remaining_work: u64,
+    work_used: u64,
     max_duration: Option<Duration>,
     start: Option<Instant>,
     pub(crate) deadline: Option<Instant>,
@@ -310,6 +309,7 @@ impl SolveBudget {
         Self {
             max_work: None,
             remaining_work: u64::MAX,
+            work_used: 0,
             max_duration: None,
             start: None,
             deadline: None,
@@ -336,6 +336,7 @@ impl SolveBudget {
         Self {
             max_work,
             remaining_work,
+            work_used: 0,
             max_duration: options.max_duration,
             start,
             deadline,
@@ -375,7 +376,13 @@ impl SolveBudget {
     }
 
     #[inline]
+    pub(crate) const fn work_used(&self) -> u64 {
+        self.work_used
+    }
+
+    #[inline]
     pub(crate) fn consume_work_only(&mut self, work: u64) {
+        self.work_used = self.work_used.saturating_add(work);
         if self.max_work.is_some() {
             self.remaining_work = self.remaining_work.saturating_sub(work);
             if self.remaining_work == 0 {
