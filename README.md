@@ -73,7 +73,7 @@ way - it looks like a real minesweeper game! On the terminal!), was learning as 
 about how canonical Rust is supposed to look, and just generally doing some good old fashioned
 hacking.
 
-### Getting tires
+### Getting tired
 
 It was at this point that I started leaning on the AI coder a bit more. You see, typically with
 these projects, I start out with a cool idea, but as soon as that is out of my system, my interest
