@@ -94,7 +94,7 @@ cool idea: The AI had a super clever way to optimize sorting prospective mine lo
 
 ### Quick aside on optimization
 
-Ok, feel free to skip this paragraph, but: My brute-force mine enumeration algorithm is optimized
+Ok, feel free to skip this section, but: My brute-force mine enumeration algorithm is optimized
 to try and get to a failed solution quickly. So, rather than really searching all possible mine
 placements, I abandon a failed path as early as possible, pruning off as many search branches as
 possible. To do this, I sorted all the clue cells - the ones with a number showing their mine_count
@@ -103,8 +103,8 @@ possible. To do this, I sorted all the clue cells - the ones with a number showi
 mine, and 5 free spaces around it, has "5 choose 3" (aka: 5C3) ways to arrange its mines. In this
 case, that's 10 ways.
 
-I started by throwing all the cells into a sorted Set which worked but wasn't super speedy.
-I eventually moved on to a Vec, and just kept it sorted as I popped and pushed elements. The AI
+I started by throwing all the cells into a sorted Set; that worked but wasn't super speedy.
+I eventually moved on to a Vec that I had to keep sorted as I popped and pushed elements. The AI
 recognized that really, we were just working with a small set of possible solutions. The max
 unknown-cell-count was 8, so you only need to work with the solution counts: 0C0, 1C0, 1C1, 2C0,
 2C1, ... 8C7, 8C8. Nice, so tally those all up, and you get 45 different combinations.
