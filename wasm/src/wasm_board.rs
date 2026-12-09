@@ -1,0 +1,229 @@
+use js_sys::Function;
+use minesweeper_solver::{
+    Board as CoreBoard, Point as CorePoint, StartConstraint as CoreStartConstraint,
+};
+use wasm_bindgen::prelude::*;
+
+use crate::{
+    wasm_game::Game,
+    wasm_grid::{BoardConfig, Dimensions, Point},
+    wasm_utils::{buffered_entropy_from_js, to_js_err},
+};
+
+/// Generates `#[wasm_bindgen]` `Board` read methods on `$ty`.
+macro_rules! impl_board_read_methods {
+    ($ty:ty, $accessor:ident) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Width of the board in cells.
+            pub fn width(&self) -> u32 {
+                self.$accessor().width()
+            }
+
+            /// Height of the board in cells.
+            pub fn height(&self) -> u32 {
+                self.$accessor().height()
+            }
+
+            /// Computes the standard 3BV (Bechtel's Board Benchmark Value) for the underlying
+            /// board.
+            pub fn bbbv(&self) -> u32 {
+                self.$accessor().bbbv()
+            }
+
+            /// Returns the ground-truth [`CellValue`] (`Mine`, `Wall`, or `Opened(0..=8)`) at
+            /// `point` on the underlying [`Board`].
+            ///
+            /// Unlike `MineField.cell(point)` / `Game.cell(point)` which return the
+            /// player-visible and solver-inferred `BoardCell`, `board_cell(point)` always reads
+            /// the hidden ground-truth layout.
+            pub fn board_cell(
+                &self,
+                point: &Point,
+            ) -> Result<$crate::wasm_cell::CellValue, JsError> {
+                let pt = ::minesweeper_solver::Point::from(point);
+                let dims = self.$accessor().dimensions();
+                if !dims.contains(pt) {
+                    return Err(JsError::new(&format!(
+                        "Coordinates {pt} are outside the board ({dims})"
+                    )));
+                }
+                Ok(self.$accessor().cell_value(pt).into())
+            }
+
+            /// Returns `true` if `point` contains a mine on the underlying [`Board`].
+            pub fn is_mine(&self, point: &Point) -> Result<bool, JsError> {
+                let pt = ::minesweeper_solver::Point::from(point);
+                let dims = self.$accessor().dimensions();
+                if !dims.contains(pt) {
+                    return Err(JsError::new(&format!(
+                        "Coordinates {pt} are outside the board ({dims})"
+                    )));
+                }
+                Ok(self.$accessor().is_mine(pt))
+            }
+
+            /// Returns `true` if `point` is an interior wall on the underlying [`Board`].
+            pub fn is_wall(&self, point: &Point) -> Result<bool, JsError> {
+                let pt = ::minesweeper_solver::Point::from(point);
+                let dims = self.$accessor().dimensions();
+                if !dims.contains(pt) {
+                    return Err(JsError::new(&format!(
+                        "Coordinates {pt} are outside the board ({dims})"
+                    )));
+                }
+                Ok(self.$accessor().is_wall(pt))
+            }
+
+            /// Returns all mine [`Point`] coordinates in row-major order.
+            pub fn mines(&self) -> Vec<Point> {
+                self.$accessor().mines().map(Into::into).collect()
+            }
+
+            /// Returns all interior wall [`Point`] coordinates in row-major order.
+            pub fn walls(&self) -> Vec<Point> {
+                self.$accessor().walls().map(Into::into).collect()
+            }
+        }
+    };
+}
+
+pub(crate) use impl_board_read_methods;
+
+/// Complete ground-truth mine placements, interior walls, and adjacent mine counts.
+#[wasm_bindgen]
+pub struct Board {
+    pub(crate) inner: CoreBoard,
+}
+
+impl Board {
+    fn board_ref(&self) -> &CoreBoard {
+        &self.inner
+    }
+}
+
+#[wasm_bindgen]
+impl Board {
+    /// Creates an empty [`Board`] of `dimensions` with zero mines and zero walls.
+    pub fn empty(dimensions: &Dimensions) -> Result<Board, JsError> {
+        CoreBoard::try_empty(dimensions.into())
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Creates a [`Board`] of `dimensions` with mines placed at `mines`.
+    pub fn from_points(dimensions: &Dimensions, mines: Vec<Point>) -> Result<Board, JsError> {
+        CoreBoard::try_from_points(dimensions.into(), mines.into_iter().map(CorePoint::from))
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Creates a [`Board`] of `dimensions` with mines at `mines` and interior walls at `walls`.
+    pub fn from_points_with_walls(
+        dimensions: &Dimensions,
+        mines: Vec<Point>,
+        walls: Vec<Point>,
+    ) -> Result<Board, JsError> {
+        CoreBoard::try_from_points_with_walls(
+            dimensions.into(),
+            mines.into_iter().map(CorePoint::from),
+            walls.into_iter().map(CorePoint::from),
+        )
+        .map(|inner| Self { inner })
+        .map_err(to_js_err)
+    }
+
+    /// Generates a random [`Board`] with a mine-free 3×3 neighborhood around `start`.
+    pub fn random_zero_region(
+        config: &BoardConfig,
+        start: &Point,
+        fill_random: Function,
+    ) -> Result<Board, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreBoard::try_random(
+            config.inner,
+            CoreStartConstraint::ZeroRegion(start.into()),
+            entropy,
+        )
+        .map(|inner| Self { inner })
+        .map_err(to_js_err)
+    }
+
+    /// Generates a random [`Board`] deterministically from `seed` with a mine-free 3×3 region.
+    pub fn random_zero_region_seeded(
+        config: &BoardConfig,
+        start: &Point,
+        seed: u32,
+    ) -> Result<Board, JsError> {
+        CoreBoard::try_random(
+            config.inner,
+            CoreStartConstraint::ZeroRegion(start.into()),
+            seed as u64,
+        )
+        .map(|inner| Self { inner })
+        .map_err(to_js_err)
+    }
+
+    /// Generates a random [`Board`] guaranteeing `start` is mine-free.
+    pub fn random_safe_cell(
+        config: &BoardConfig,
+        start: &Point,
+        fill_random: Function,
+    ) -> Result<Board, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreBoard::try_random(
+            config.inner,
+            CoreStartConstraint::SafeCell(start.into()),
+            entropy,
+        )
+        .map(|inner| Self { inner })
+        .map_err(to_js_err)
+    }
+
+    /// Generates a random [`Board`] with unconstrained mine placement.
+    pub fn random_unconstrained(
+        config: &BoardConfig,
+        fill_random: Function,
+    ) -> Result<Board, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreBoard::try_random(config.inner, CoreStartConstraint::Unconstrained, entropy)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Grid dimensions.
+    pub fn dimensions(&self) -> Dimensions {
+        self.inner.dimensions().into()
+    }
+
+    /// Total number of mines on the board.
+    pub fn mine_count(&self) -> u32 {
+        self.inner.mine_count()
+    }
+
+    /// Total number of interior wall cells on the board.
+    pub fn wall_count(&self) -> u32 {
+        self.inner.wall_count()
+    }
+
+    /// Creates a playable [`Game`] from a clone of this board.
+    pub fn to_game(&self) -> Game {
+        Game {
+            inner: self.inner.to_game(),
+        }
+    }
+
+    /// Consumes this [`Board`] into a playable [`Game`] without cloning.
+    pub fn into_game(self) -> Game {
+        Game {
+            inner: self.inner.into_game(),
+        }
+    }
+
+    /// Formats the ground-truth board as an ASCII spec string.
+    pub fn to_spec(&self) -> String {
+        self.inner.to_string()
+    }
+}
+
+impl_board_read_methods!(Board, board_ref);

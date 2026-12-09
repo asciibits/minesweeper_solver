@@ -771,8 +771,14 @@ mod tests {
 
         let default_est = hunter.estimate();
         let custom_est = hunter.estimate_with_us_per_cell(us_per_cell);
-        assert_eq!(default_est.expected_attempts(), custom_est.expected_attempts());
-        assert_eq!(default_est.pass_probability(), custom_est.pass_probability());
+        assert_eq!(
+            default_est.expected_attempts(),
+            custom_est.expected_attempts()
+        );
+        assert_eq!(
+            default_est.pass_probability(),
+            custom_est.pass_probability()
+        );
         assert!(custom_est.expected_duration().is_some());
 
         // Non-positive or NaN speed falls back to default.
@@ -781,7 +787,9 @@ mod tests {
             default_est.expected_duration()
         );
         assert_eq!(
-            hunter.estimate_with_us_per_cell(f64::NAN).expected_duration(),
+            hunter
+                .estimate_with_us_per_cell(f64::NAN)
+                .expected_duration(),
             default_est.expected_duration()
         );
     }

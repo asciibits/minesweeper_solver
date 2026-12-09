@@ -1,0 +1,285 @@
+use minesweeper_solver::{
+    BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, MineField as CoreMineField,
+    Point as CorePoint,
+};
+use wasm_bindgen::prelude::*;
+
+use crate::{
+    wasm_cell::{BoardCell, Cell, InferenceStats},
+    wasm_grid::{Dimensions, Point},
+    wasm_options::{SolveOptions, SolveOutcome},
+    wasm_probability::{CellProbability, FrontierCell},
+    wasm_utils::{duration_from_ms, to_js_err},
+};
+
+/// Generates `#[wasm_bindgen]` `MineField` forwarding methods on `$ty`.
+macro_rules! impl_mine_field_methods {
+    ($ty:ty, $accessor:ident, $mut_accessor:ident) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Returns the grid dimensions.
+            pub fn dimensions(&self) -> Dimensions {
+                self.$accessor().dimensions().into()
+            }
+
+            /// Returns the total mine count, if configured.
+            pub fn mine_count(&self) -> Option<u32> {
+                self.$accessor().mine_count()
+            }
+
+            /// Returns the number of currently opened cells.
+            pub fn opened_count(&self) -> u32 {
+                self.$accessor().opened_count()
+            }
+
+            /// Returns the number of remaining unresolved `Unknown` cells (excluding inferred
+            /// cells).
+            pub fn unknown_count(&self) -> u32 {
+                self.$accessor().unknown_count()
+            }
+
+            /// Returns the number of interior wall cells (`@`).
+            pub fn wall_count(&self) -> u32 {
+                self.$accessor().wall_count()
+            }
+
+            /// Returns `true` when all non-mine cells have been revealed without contradictions.
+            pub fn is_won(&self) -> bool {
+                self.$accessor().is_won()
+            }
+
+            /// Returns the visible + solver-inferred [`BoardCell`] at `point` on the [`MineField`].
+            pub fn cell(&self, point: &Point) -> Result<BoardCell, JsError> {
+                let pt = CorePoint::from(point);
+                let dims = self.$accessor().dimensions();
+                if !dims.contains(pt) {
+                    return Err(JsError::new(&format!(
+                        "Coordinates {pt} are outside the mine field ({dims})"
+                    )));
+                }
+                Ok(self.$accessor().cell(pt).into())
+            }
+
+            /// Returns every [`BoardCell`] in row-major order.
+            pub fn cells(&self) -> Vec<BoardCell> {
+                self.$accessor().cells().map(Into::into).collect()
+            }
+
+            /// Returns cumulative per-[`DifficultyLevel`](crate::DifficultyLevel) inference
+            /// accounting for the [`MineField`].
+            pub fn inference_stats(&self) -> InferenceStats {
+                (*self.$accessor().inference_stats()).into()
+            }
+
+            /// Applies a single [`Cell`] update without running solver deductions.
+            pub fn set_cell(&mut self, cell: &Cell) -> Result<(), JsError> {
+                self.$mut_accessor()
+                    .set_cell((*cell).into())
+                    .map_err(to_js_err)
+            }
+
+            /// Applies a batch of [`Cell`] updates without running solver deductions.
+            pub fn set_cells(&mut self, cells: Vec<Cell>) -> Result<(), JsError> {
+                self.$mut_accessor()
+                    .set_cells(cells.into_iter().map(::minesweeper_solver::Cell::from))
+                    .map_err(to_js_err)
+            }
+
+            /// Returns `true` if any unknown cell is currently deduced as safe.
+            pub fn has_inferred_safe_cells(&self) -> bool {
+                self.$accessor().has_inferred_safe_cells()
+            }
+
+            /// Returns all unknown [`Point`] coordinates currently deduced as safe.
+            pub fn inferred_safe_cells(&self) -> Vec<Point> {
+                self.$accessor()
+                    .inferred_safe_cells()
+                    .map(Into::into)
+                    .collect()
+            }
+
+            /// Returns `true` if any unknown cell is currently deduced as a mine.
+            pub fn has_inferred_mine_cells(&self) -> bool {
+                self.$accessor().has_inferred_mine_cells()
+            }
+
+            /// Returns all unknown [`Point`] coordinates currently deduced as mines.
+            pub fn inferred_mine_cells(&self) -> Vec<Point> {
+                self.$accessor()
+                    .inferred_mine_cells()
+                    .map(Into::into)
+                    .collect()
+            }
+
+            /// Returns `true` if any unknown cell is deduced as either safe or a mine.
+            pub fn has_inferred_cells(&self) -> bool {
+                self.$accessor().has_inferred_cells()
+            }
+
+            /// Returns all contradictory opened cell [`Point`] coordinates.
+            pub fn invalid_cells(&self) -> Vec<Point> {
+                self.$accessor().invalid_cells().map(Into::into).collect()
+            }
+
+            /// Returns the calculated or trivial [`CellProbability`] for `point`.
+            pub fn cell_probability(&self, point: &Point) -> Result<CellProbability, JsError> {
+                let pt = CorePoint::from(point);
+                let dims = self.$accessor().dimensions();
+                if !dims.contains(pt) {
+                    return Err(JsError::new(&format!(
+                        "Coordinates {pt} are outside the mine field ({dims})"
+                    )));
+                }
+                Ok(self.$accessor().cell_probability(pt).into())
+            }
+
+            /// Returns the common [`CellProbability`] for un-inferred `Unknown` exterior cells.
+            pub fn exterior_probability(&self) -> CellProbability {
+                self.$accessor().exterior_probability().into()
+            }
+
+            /// Returns all currently `Unknown` exterior cell coordinates.
+            pub fn exterior_cells(&self) -> Vec<Point> {
+                self.$accessor().exterior_cells().map(Into::into).collect()
+            }
+
+            /// Returns all currently `Unknown` frontier cells paired with their
+            /// [`CellProbability`] (sorted safest-first when probabilities have been calculated).
+            pub fn frontier_cells(&self) -> Vec<FrontierCell> {
+                self.$accessor().frontier_cells().map(Into::into).collect()
+            }
+
+            /// Progressively runs solver deductions until at least one safe cell is deduced.
+            pub fn solve_until_safe(&mut self) -> bool {
+                self.$mut_accessor().solve_until_safe()
+            }
+
+            /// Like `solve_until_safe()`, bounded to `timeout_ms` milliseconds.
+            pub fn solve_until_safe_with_timeout(
+                &mut self,
+                timeout_ms: f64,
+            ) -> Result<bool, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self.$mut_accessor().solve_until_safe_with_timeout(dur))
+            }
+
+            /// Runs exhaustive logical solver deductions without calculating marginal
+            /// probabilities.
+            pub fn solve(&mut self) -> bool {
+                self.$mut_accessor().solve()
+            }
+
+            /// Like `solve()`, bounded to `timeout_ms` milliseconds.
+            pub fn solve_with_timeout(&mut self, timeout_ms: f64) -> Result<bool, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self.$mut_accessor().solve_with_timeout(dur))
+            }
+
+            /// Runs logical deductions governed by `options`, returning a [`SolveOutcome`].
+            pub fn solve_with_options(&mut self, options: &SolveOptions) -> SolveOutcome {
+                SolveOutcome {
+                    inner: self.$mut_accessor().solve_with_options(options.inner),
+                }
+            }
+
+            /// Computes marginal mine probabilities across all unresolved frontier and exterior
+            /// cells.
+            pub fn calculate_probabilities(&mut self) -> bool {
+                self.$mut_accessor().calculate_probabilities()
+            }
+
+            /// Like `calculate_probabilities()`, bounded to `timeout_ms` milliseconds.
+            pub fn calculate_probabilities_with_timeout(
+                &mut self,
+                timeout_ms: f64,
+            ) -> Result<bool, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self
+                    .$mut_accessor()
+                    .calculate_probabilities_with_timeout(dur))
+            }
+
+            /// Like `calculate_probabilities()`, governed by `options` and returning
+            /// [`SolveOutcome`].
+            pub fn calculate_probabilities_with_options(
+                &mut self,
+                options: &SolveOptions,
+            ) -> SolveOutcome {
+                SolveOutcome {
+                    inner: self
+                        .$mut_accessor()
+                        .calculate_probabilities_with_options(options.inner),
+                }
+            }
+
+            /// Calculates probabilities if needed and returns the safest unknown cell coordinate.
+            pub fn best_guess(&mut self) -> Option<Point> {
+                self.$mut_accessor().best_guess().map(Into::into)
+            }
+
+            /// Returns the safest unknown cell using only already-available
+            /// probabilities/inferences.
+            pub fn best_guess_fast(&self) -> Option<Point> {
+                self.$accessor().best_guess_fast().map(Into::into)
+            }
+        }
+    };
+}
+
+pub(crate) use impl_mine_field_methods;
+
+/// Standalone Minesweeper probability/logic solver backed by [`CoreMineField`].
+#[wasm_bindgen]
+pub struct MineField {
+    pub(crate) inner: CoreMineField,
+}
+
+impl MineField {
+    fn field(&self) -> &CoreMineField {
+        &self.inner
+    }
+
+    fn field_mut(&mut self) -> &mut CoreMineField {
+        &mut self.inner
+    }
+}
+
+#[wasm_bindgen]
+impl MineField {
+    /// Creates an empty [`MineField`] of `dimensions` with optional `mine_count`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(dimensions: &Dimensions, mine_count: Option<u32>) -> Result<MineField, JsError> {
+        let dims = CoreDimensions::from(dimensions);
+        let field = match mine_count {
+            Some(mines) => {
+                CoreMineField::try_with_mine_count(CoreBoardConfig::from_dimensions(dims, mines))
+            }
+            None => CoreMineField::try_new(dims),
+        };
+        field.map(|inner| Self { inner }).map_err(to_js_err)
+    }
+
+    /// Creates a [`MineField`] of `dimensions` with optional `mine_count` and initial `cells`
+    /// mapping coordinates to [`CellValue`](crate::CellValue)s.
+    pub fn from_cells(
+        dimensions: &Dimensions,
+        mine_count: Option<u32>,
+        cells: Vec<Cell>,
+    ) -> Result<MineField, JsError> {
+        let mut field = Self::new(dimensions, mine_count)?;
+        field.set_cells(cells)?;
+        Ok(field)
+    }
+
+    /// Resets the field to all `Unknown` cells, optionally updating `mine_count`.
+    pub fn reset(&mut self, mine_count: Option<u32>) -> Result<(), JsError> {
+        self.inner.reset(mine_count).map_err(to_js_err)
+    }
+
+    /// Formats the field state as an ASCII spec string.
+    pub fn to_spec(&self) -> String {
+        self.inner.to_string()
+    }
+}
+
+impl_mine_field_methods!(MineField, field, field_mut);
