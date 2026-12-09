@@ -87,11 +87,10 @@ quick and easy!), and most importantly, it helped me track down and iteratively 
 bottlenecks. It was the AI that suggested maybe SIMD wasn't the fastest way to do neighbor updates
 (it hurt to delete the first bit of SIMD code I ever wrote, but the benchmarks don't lie). It was
 the AI that helped me get rid of all heap allocations on the hot path. It was the AI that conviced
-me that yes, it really is faster to use a const 4k lookup table just to save a handful of single-
-cpu cycle operations. The AI helped me migrate the Vec and HashSet brute force algorithm into one
-that uses a 64-bit or 128-bit bitset to make set operations super fast. And one really cool idea:
-The AI had a super clever way to optimize sorting prospective mine locations by their neighbor's
-solution count.
+me that yes, it really is faster to use a const 4k lookup table just to save a handful of
+single-cpu cycle operations. The AI helped me migrate the Vec and HashSet brute force algorithm
+into one that uses a 64-bit or 128-bit bitset to make set operations super fast. And one really
+cool idea: The AI had a super clever way to optimize sorting prospective mine locations.
 
 ### Quick aside on optimization
 
@@ -102,16 +101,20 @@ possible. To do this, I sorted all the clue cells - the ones with a number showi
 \- by how many possible solutions they have. I.e. the binomial coefficient of
 \#neighboring-unknowns-cells vs \#remaining-mines. So, for example, a "4" with one neighboring
 mine, and 5 free spaces around it, has "5 choose 3" (aka: 5C3) ways to arrange its mines. In this
-case, that's 10 ways. I started by throwing all the cells into a BTreeMap which worked but was
-kinda slow. Then I moved on to a Vec, and just kept it sorted. The AI recognized that really, we
-were just working with a small set of possible solutions. The max unknown-cell-count was 8, so you
-only need to work with the solution counts: 0C0, 1C0, 1C1, 2C0, 2C1, ... 8C7, 8C8. Nice, so add
-those all up, and you get 45 different combinations. But wait, there's more! If you actually work
-those out, there's a lot of duplication. (ex: 1C0, 1C1, 2C0, 2C2, 3C0, 3C3, ... 8C0, 8C8 - those
-all have the same solution count: 1). If you actually work out all the values of those
-combinations, there are only 16 distinct solution counts for all cells. That small number
-of values opens the door to a Bucketed priority queue where all operations (insert, query, and
-removal) all happen in O(1) time. That cut the brute-force path time in half.
+case, that's 10 ways.
+
+I started by throwing all the cells into a sorted Set which worked but wasn't super speedy.
+I eventually moved on to a Vec, and just kept it sorted as I popped and pushed elements. The AI
+recognized that really, we were just working with a small set of possible solutions. The max
+unknown-cell-count was 8, so you only need to work with the solution counts: 0C0, 1C0, 1C1, 2C0,
+2C1, ... 8C7, 8C8. Nice, so tally those all up, and you get 45 different combinations.
+
+But wait, there's more! If you actually work those values out, there's a lot of duplication.
+(ex: 1C0, 1C1, 2C0, 2C2, 3C0, 3C3, ... 8C0, 8C8 - those all have the same solution count: 1). If
+you actually work out all the values of those combinations, there are only 16 distinct solution
+counts that any single minesweeper cell can have. That small number of values opens the door to a
+Bucketed priority queue where all operations (insert, query, and removal) all happen in O(1) time.
+That cut the brute-force path time in half.
 
 ### In conclusion
 
