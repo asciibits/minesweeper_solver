@@ -57,6 +57,8 @@ started with (what I thought was) a clever idea on how to index neighboring cell
 board using 8-bit bit masks. And how to keep them updated super fast using SIMD vectors. And I
 wanted to learn Rust.
 
+### How it started
+
 So, with that, I set out to accomplish all of those things, and in the beginning I used AI as a
 very good code reviewer (and documentor. And test writer). I implemented my really cool indexing
 strategy, then I implemented the basic solve pass. Next up was the partitioning logic (breaking up
@@ -70,6 +72,8 @@ using println debugging to dig into bugs (creating a really neat colored console
 way - it looks like a real minesweeper game! On the terminal!), was learning as much as I could
 about how canonical Rust is supposed to look, and just generally doing some good old fashioned
 hacking.
+
+### Getting tires
 
 It was at this point that I started leaning on the AI coder a bit more. You see, typically with
 these projects, I start out with a cool idea, but as soon as that is out of my system, my interest
@@ -89,7 +93,9 @@ that uses a 64-bit or 128-bit bitset to make set operations super fast. And one 
 The AI had a super clever way to optimize sorting prospective mine locations by their neighbor's
 solution count.
 
-(Ok, feel free to skip this paragraph, but: My brute-force mine enumeration algorithm is optimized
+### Quick aside on optimization
+
+Ok, feel free to skip this paragraph, but: My brute-force mine enumeration algorithm is optimized
 to try and get to a failed solution quickly. So, rather than really searching all possible mine
 placements, I abandon a failed path as early as possible, pruning off as many search branches as
 possible. To do this, I sorted all the clue cells - the ones with a number showing their mine_count
@@ -105,7 +111,9 @@ those out, there's a lot of duplication. (ex: 1C0, 1C1, 2C0, 2C2, 3C0, 3C3, ... 
 all have the same solution count: 1). If you actually work out all the values of those
 combinations, there are only 16 distinct solution counts for all cells. That small number
 of values opens the door to a Bucketed priority queue where all operations (insert, query, and
-removal) all happen in O(1) time. That cut the brute-force path time in half.)
+removal) all happen in O(1) time. That cut the brute-force path time in half.
+
+### In conclusion
 
 Anyway, my point is: Yes, I used AI. But that does not take away from the real work I did, or the
 (IMO) fantastic results I got. I truly believe this is the fastest minesweeper solver ever created.
