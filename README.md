@@ -2,13 +2,22 @@
 
 An incremental constraint-based Minesweeper solver, probability calculator, and board generator written in Rust with zero runtime dependencies.
 
-GitHub project page: https://github.com/asciibits/minesweeper_solver
+The primary focus of this project is raw speed.
 
-Rust Docs: https://asciibits.github.io/minesweeper_solver/
+GitHub project page: <https://github.com/asciibits/minesweeper_solver>
+
+Rust Docs: <https://asciibits.github.io/minesweeper_solver/>
+
+Benchmarks: <https://github.com/asciibits/minesweeper_benchmarks>
 
 ## Features
 
-- **`MineField`** — Incremental visible board state indexing (`set_cell`, `set_cells`, `update`) with explicit solving passes (`SolveDepth::Basic`, `Pair`, `Complete`) via `solve`, `solve_until_safe`, and `solve_with_options`, per-level difficulty attribution (`DifficultyLevel`, `LevelGranularity`, `InferenceStats`), deterministic work and timeout budgets (`SolveOptions`, `SolveOutcome`), and exact/estimated mine probability calculation (`calculate_probabilities`, `frontier_cells`, `exterior_probability`).
+- **`MineField`** — Incremental visible board state indexing (`set_cell`, `set_cells`, `update`)
+with explicit solving passes (`SolveDepth::Basic`, `Pair`, `Complete`) via `solve`,
+`solve_until_safe`, and `solve_with_options`, per-level difficulty attribution (`DifficultyLevel`,
+`LevelGranularity`, `InferenceStats`), deterministic work and timeout budgets (`SolveOptions`,
+`SolveOutcome`), and exact/estimated mine probability calculation (`calculate_probabilities`,
+`frontier_cells`, `exterior_probability`).
 - **`Board`** — Ground-truth mine and interior wall (`@`) layouts with lazy adjacent mine count computation, configurable [`StartConstraint`] / [`EntropySource`] generators, and in-place reset methods.
 - **`Game`** — Pairs a `Board` with a live `MineField` for progressive reveals, zero-region flood fills (`expand_points`), and replay testing.
 - **`BoardHunter`** — Fixed-dimension reusable hunter (`BoardConfig`) that searches random boards satisfying `HuntCriteria` (guess-count bounds such as `HuntCriteria::no_guess()`, plus optional inference, wave, and `difficulty_score` bounds), or finds the highest-scoring board within a budget via `hunt_hardest`, reusing internal allocations and supporting `SolveLimits` work/timeout budgets.
@@ -40,6 +49,77 @@ cargo test
 cargo doc --no-deps --open
 cargo bench --bench board_hunt
 ```
+
+## AI usage
+
+You may be wondering: Is this project a bunch of AI slop? The short answer is: some of it, yeah. I
+started with (what I thought was) a clever idea on how to index neighboring cells on a minesweeper
+board using 8-bit bit masks. And how to keep them updated super fast using SIMD vectors. And I
+wanted to learn Rust.
+
+So, with that, I set out to accomplish all of those things, and in the beginning I used AI as a
+very good code reviewer (and documentor. And test writer). I implemented my really cool indexing
+strategy, then I implemented the basic solve pass. Next up was the partitioning logic (breaking up
+remaining cells into smaller groups to be solved independently), and then I implemented the
+brute-force mine enumeration that is the heart of the probability engine. After that I finished
+up the pair-wise constraint solver (the one that handles all the 1-2 patterns logically rather
+than relying on the brute-force approach).
+
+The whole time, I was fighting Rust's borrow checker (as all Rust noobs are supposed to do), I was
+using println debugging to dig into bugs (creating a really neat colored console printer along the
+way - it looks like a real minesweeper game! On the terminal!), was learning as much as I could
+about how canonical Rust is supposed to look, and just generally doing some good old fashioned
+hacking.
+
+It was at this point that I started leaning on the AI coder a bit more. You see, typically with
+these projects, I start out with a cool idea, but as soon as that is out of my system, my interest
+fades as I stare at the mountain of gruntwork needed to finish the project off. Enter stage left:
+My AI coding assistant! (I happened to use Gemini for this. Claude was considered better during
+most of the coding, but Google pays my salary, so I figured I'd stick with the hand that feeds me)
+
+The AI managed most of the Difficulty Level evaluation, all of the probability convolution (it
+didn't even occur to me to work out all the probabilities in Log space - damn did that make things
+quick and easy!), and most importantly, it helped me track down and iteratively improve performance
+bottlenecks. It was the AI that suggested maybe SIMD wasn't the fastest way to do neighbor updates
+(it hurt to delete the first bit of SIMD code I ever wrote, but the benchmarks don't lie). It was
+the AI that helped me get rid of all heap allocations on the hot path. It was the AI that conviced
+me that yes, it really is faster to use a const 4k lookup table just to save a handful of single-
+cpu cycle operations. The AI helped me migrate the Vec and HashSet brute force algorithm into one
+that uses a 64-bit or 128-bit bitset to make set operations super fast. And one really cool idea:
+The AI had a super clever way to optimize sorting prospective mine locations by their neighbor's
+solution count.
+
+(Ok, feel free to skip this paragraph, but: My brute-force mine enumeration algorithm is optimized
+to try and get to a failed solution quickly. So, rather than really searching all possible mine
+placements, I abandon a failed path as early as possible, pruning off as many search branches as
+possible. To do this, I sorted all the clue cells - the ones with a number showing their mine_count
+\- by how many possible solutions they have. I.e. the binomial coefficient of
+\#neighboring-unknowns-cells vs \#remaining-mines. So, for example, a "4" with one neighboring
+mine, and 5 free spaces around it, has "5 choose 3" (aka: 5C3) ways to arrange its mines. In this
+case, that's 10 ways. I started by throwing all the cells into a BTreeMap which worked but was
+kinda slow. Then I moved on to a Vec, and just kept it sorted. The AI recognized that really, we
+were just working with a small set of possible solutions. The max unknown-cell-count was 8, so you
+only need to work with the solution counts: 0C0, 1C0, 1C1, 2C0, 2C1, ... 8C7, 8C8. Nice, so add
+those all up, and you get 45 different combinations. But wait, there's more! If you actually work
+those out, there's a lot of duplication. (ex: 1C0, 1C1, 2C0, 2C2, 3C0, 3C3, ... 8C0, 8C8 - those
+all have the same solution count: 1). If you actually work out all the values of those
+combinations, there are only 16 distinct solution counts for all cells. That small number
+of values opens the door to a Bucketed priority queue where all operations (insert, query, and
+removal) all happen in O(1) time. That cut the brute-force path time in half.)
+
+Anyway, my point is: Yes, I used AI. But that does not take away from the real work I did, or the
+(IMO) fantastic results I got. I truly believe this is the fastest minesweeper solver ever created.
+(I asked my AI assistant if it was, but it kept saying "There's no way to know!" I say fooey, until
+proven otherwise, I will claim that mountain!) Some evidence supporting that is in the `Benchmarks`
+link above. I also think it's the most comprehensive... it handles invalid cell placements, inline
+board adjustments, exact probability calculations, an extensive "Board Hunting" capability for
+finding random boards that meet your specifications. And though it doesn't have the highest
+win-rate of all the open source solvers (hats off to
+[DavidNHill/Minesweeper](https://github.com/DavidNHill/Minesweeper)), I am really close and
+catching up fast.
+
+This project has been a ton of fun, and really the AI let me offload the less fun parts. So, yeah -
+there's some slop in this code base. And I think that's ok!
 
 ## References & Acknowledgments
 
