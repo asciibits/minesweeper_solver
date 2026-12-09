@@ -37,7 +37,17 @@
     <pre id="output">Loading WASM...</pre>
 
     <script type="module">
-      import init, { WasmBoardHunter, WasmMineField } from "./pkg/minesweeper_solver_wasm.js";
+      import init, {
+        BoardConfig,
+        BoardHunter,
+        Cell,
+        Dimensions,
+        HuntCriteria,
+        HuntStrategy,
+        MineField,
+        Point,
+        SolveLimits,
+      } from "./pkg/minesweeper_solver_wasm.js";
 
       const output = document.getElementById("output");
       const log = (msg) => {
@@ -54,15 +64,23 @@
       output.textContent = "WASM ready.";
 
       document.getElementById("hunt-btn").addEventListener("click", () => {
-        output.textContent = "Hunting 16x16 (40 mines) no-guess board...";
-        const hunter = new WasmBoardHunter(16, 16, 40, true, true);
-        const hunted = hunter.hunt(fillRandomBytes, undefined, (attempts, _best, workUsed) => {
-          log(`Progress: attempts=${attempts}, workUsed=${workUsed}`);
+        output.textContent = "Hunting Expert no-guess board...";
+        const config = BoardConfig.expert();
+        const criteria = HuntCriteria.no_guess();
+        criteria.with_strategy(HuntStrategy.GuidedRepair);
+
+        const limits = new SolveLimits();
+        limits.with_max_duration_ms(100);
+
+        const hunter = new BoardHunter(config, criteria);
+        const outcome = hunter.hunt_with_progress(limits, fillRandomBytes, (progress) => {
+          log(`Progress: attempts=${progress.attempts}, workUsed=${progress.work_used}`);
           return true;
         });
 
+        const hunted = outcome.into_board();
         if (!hunted) {
-          log("Hunt canceled.");
+          log(`Hunt stopped (interrupted=${outcome.was_interrupted()}, attempts=${outcome.attempts()}).`);
           return;
         }
 
@@ -74,11 +92,14 @@
       });
 
       document.getElementById("solve-btn").addEventListener("click", () => {
-        const field = WasmMineField.from_spec("mines: 2\n....\n...1");
+        const field = MineField.from_cells(new Dimensions(4, 2), 2, [
+          Cell.opened(new Point(3, 1), 1),
+        ]);
+        field.solve();
         const guess = field.best_guess();
         output.textContent = "Sample field:\n" + field.to_spec();
         if (guess) {
-          const prob = field.cell_probability(guess.x, guess.y);
+          const prob = field.cell_probability(guess).value();
           log(`\nBest guess: (${guess.x}, ${guess.y}), p_mine=${prob}`);
         }
       });
