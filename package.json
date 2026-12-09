@@ -1,4 +1,8 @@
 {
+  "scripts": {
+    "build:wasm:release": "cargo build -p minesweeper_solver_wasm --target wasm32-unknown-unknown --release && wasm-pack build wasm --target web",
+    "build:wasm": "cargo build -p minesweeper_solver_wasm --target wasm32-unknown-unknown && wasm-pack build wasm --target web --dev"
+  },
   "devDependencies": {
     "typescript": "^7.0.2"
   }
