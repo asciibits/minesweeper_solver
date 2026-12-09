@@ -8,7 +8,7 @@ GitHub project page: <https://github.com/asciibits/minesweeper_solver>
 
 Rust Docs: <https://asciibits.github.io/minesweeper_solver/>
 
-Benchmarks: <https://github.com/asciibits/minesweeper_benchmarks>
+Benchmarks: <https://asciibits.github.io/minesweeper_benchmarks/>
 
 ## Features
 
