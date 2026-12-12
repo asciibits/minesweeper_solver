@@ -191,6 +191,11 @@ impl Game {
         Ok(())
     }
 
+    /// Reveals `(x, y)` and recursively flood-fills any revealed `0`-count region.
+    pub fn expand_point(&mut self, x: u32, y: u32) -> Result<(), JsError> {
+        self.expand_points(vec![Point::new(x, y)])
+    }
+
     /// Expands all currently inferred safe cells (flood-filling zeros) and returns `true` if any
     /// were opened.
     pub fn expand_inferred_safe(&mut self) -> bool {

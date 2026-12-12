@@ -84,6 +84,21 @@ macro_rules! impl_board_read_methods {
             pub fn walls(&self) -> Vec<Point> {
                 self.$accessor().walls().map(Into::into).collect()
             }
+
+            /// Returns `true` if `(x, y)` contains a mine on the underlying [`Board`].
+            pub fn is_mine_at(&self, x: u32, y: u32) -> Result<bool, JsError> {
+                self.is_mine(&Point::new(x, y))
+            }
+
+            /// Returns a flat row-major `Uint8Array` (`1` = mine, `0` = not mine).
+            pub fn mine_map(&self) -> Vec<u8> {
+                let board = self.$accessor();
+                board
+                    .dimensions()
+                    .points()
+                    .map(|pt| u8::from(board.is_mine(pt)))
+                    .collect()
+            }
         }
     };
 }
