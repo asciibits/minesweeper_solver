@@ -87,10 +87,17 @@ mod tests {
         assert!(!field.cells().is_empty());
 
         let board = Board::from_points(&Dimensions::new(3, 2), vec![Point::new(0, 0)]).unwrap();
-        let game = Game::from_board_with_exposed(board, vec![Point::new(1, 0)]).unwrap();
+        assert_eq!(board.mine_map(), vec![1, 0, 0, 0, 0, 0]);
+        assert!(board.is_mine_at(0, 0).unwrap());
+        assert!(!board.is_mine_at(1, 0).unwrap());
+
+        let mut game = Game::from_board_with_exposed(board, vec![Point::new(1, 0)]).unwrap();
         assert_eq!(
             game.cell(&Point::new(1, 0)).unwrap().value().opened_count(),
             Some(1)
         );
+        assert_eq!(game.visible_cells(), vec![-1, 1, -1, -1, -1, -1]);
+        game.expand_point(2, 0).unwrap();
+        assert_eq!(game.visible_cells(), vec![-1, 1, 0, -1, 1, 0]);
     }
 }

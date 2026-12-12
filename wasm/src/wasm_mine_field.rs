@@ -65,6 +65,20 @@ macro_rules! impl_mine_field_methods {
                 self.$accessor().cells().map(Into::into).collect()
             }
 
+            /// Returns a flat row-major `Int8Array` of visible cell states:
+            /// `-1 = Unknown`, `-2 = Mine`, `-3 = Wall`, `0..=8 = Opened(n)`.
+            pub fn visible_cells(&self) -> Vec<i8> {
+                self.$accessor()
+                    .cells()
+                    .map(|c| match c.value {
+                        ::minesweeper_solver::CellValue::Unknown => -1,
+                        ::minesweeper_solver::CellValue::Mine => -2,
+                        ::minesweeper_solver::CellValue::Wall => -3,
+                        ::minesweeper_solver::CellValue::Opened(n) => n as i8,
+                    })
+                    .collect()
+            }
+
             /// Returns cumulative per-[`DifficultyLevel`](crate::DifficultyLevel) inference
             /// accounting for the [`MineField`].
             pub fn inference_stats(&self) -> InferenceStats {
