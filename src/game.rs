@@ -5,7 +5,8 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    BoardConfig, Dimensions, EntropySource, InferredValue, MineField, Point, StartConstraint,
+    BoardConfig, Dimensions, EasiestHint, EntropySource, InferredValue, MineField, Point,
+    StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
     options::SolverError,
@@ -642,7 +643,7 @@ impl Game {
     /// highlight the lowest-level unlocking move across cascades). Prefer [`Game::hint`] when
     /// performance is important, as `easiest_hint` clones visible state and runs level-capped
     /// iterative deepening from scratch.
-    pub fn easiest_hint(&self) -> Option<crate::EasiestHint> {
+    pub fn easiest_hint(&self) -> Option<EasiestHint> {
         self.field
             .easiest_hint_with_predicate(|pt| !self.board.is_mine(pt))
     }

@@ -1387,7 +1387,8 @@ mod tests {
 
     #[test]
     fn test_metrics_difficulty_level_and_score_sync() {
-        let mut field = crate::MineField::from_spec("1.1\n...\n@1@");
+        use crate::MineField;
+        let mut field = MineField::from_spec("1.1\n...\n@1@");
         assert_eq!(field.metrics().peak_difficulty_level(), None);
         assert_eq!(field.metrics().difficulty_score(), 0.0);
 

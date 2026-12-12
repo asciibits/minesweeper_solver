@@ -7,6 +7,7 @@ use crate::time::Instant;
 use crate::{
     BoardConfig, Dimensions, LevelGranularity, Point,
     mine_field::{DEFAULT_MINE_DENSITY, MAX_SIZE, normalize_fallback_density},
+    partition,
 };
 #[allow(unused_imports)]
 use crate::{DifficultyLevel, MineField};
@@ -302,7 +303,7 @@ pub(crate) struct SolveBudget {
 
 impl SolveBudget {
     const CLOCK_CHECK_WORK_INTERVAL: u32 =
-        (crate::partition::DFS_CLOCK_CHECK_INTERVAL * crate::partition::WORK_PER_DFS_STEP) as u32;
+        (partition::DFS_CLOCK_CHECK_INTERVAL * partition::WORK_PER_DFS_STEP) as u32;
 
     #[cfg(test)]
     pub(crate) fn unlimited() -> Self {

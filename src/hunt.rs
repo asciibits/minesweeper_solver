@@ -7,12 +7,15 @@ use std::{
 };
 
 use crate::{
-    BoardConfig, CellValue, Dimensions, HuntEstimate, StartConstraint, grid::DirectionSet,
-    hunt_estimate,
-};
-use crate::{
-    EntropySource, InferenceStats, LevelGranularity, MineField, Point, SolveLimits, SolveOptions,
-    SolverError, board::Board, cell::DifficultyLevel, game::Game, options::SolveBudget,
+    BoardConfig, CellValue, Dimensions, EntropySource, HuntEstimate, InferenceStats,
+    LevelGranularity, MineField, Point, SolveLimits, SolveOptions, SolverError, StartConstraint,
+    board::Board,
+    cell::DifficultyLevel,
+    game::Game,
+    grid::DirectionSet,
+    hunt_estimate::{self, estimate_hunt_with_us_per_cell},
+    options::SolveBudget,
+    time::Instant,
 };
 
 const CANDIDATE_ATTEMPT_WORK: u64 = 16;
@@ -355,8 +358,8 @@ impl HuntCriteria {
         &self,
         config: BoardConfig,
         us_per_cell: f64,
-    ) -> crate::HuntEstimate {
-        crate::hunt_estimate::estimate_hunt_with_us_per_cell(config, *self, us_per_cell)
+    ) -> HuntEstimate {
+        estimate_hunt_with_us_per_cell(config, *self, us_per_cell)
     }
 
     #[inline]
@@ -889,7 +892,7 @@ impl BoardHunter {
     /// Like [`BoardHunter::estimate`], using a caller-supplied `us_per_cell` speed calibration
     /// (e.g., from [`BoardHunter::calibrate`]).
     #[inline]
-    pub fn estimate_with_us_per_cell(&self, us_per_cell: f64) -> crate::HuntEstimate {
+    pub fn estimate_with_us_per_cell(&self, us_per_cell: f64) -> HuntEstimate {
         self.criteria
             .estimate_for_with_us_per_cell(self.board_config, us_per_cell)
     }
@@ -899,14 +902,14 @@ impl BoardHunter {
     pub fn calibrate(&mut self) -> f64 {
         let area = self.board_config.area() as f64;
         if area == 0.0 {
-            return crate::hunt_estimate::DEFAULT_US_PER_CELL;
+            return hunt_estimate::DEFAULT_US_PER_CELL;
         }
         let start = Point::new(self.width() / 2, self.height() / 2);
         let mut bench_hunter = Self::new(
             self.board_config,
             HuntCriteria::no_guess().with_start_constraint(StartConstraint::ZeroRegion(start)),
         );
-        let t0 = crate::time::Instant::now();
+        let t0 = Instant::now();
         let mut total_attempts = 0u64;
         for i in 0..200u64 {
             if t0.elapsed() >= Duration::from_millis(15) {
@@ -921,7 +924,7 @@ impl BoardHunter {
         }
         let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
         if total_attempts == 0 || elapsed_us <= 0.0 {
-            crate::hunt_estimate::DEFAULT_US_PER_CELL
+            hunt_estimate::DEFAULT_US_PER_CELL
         } else {
             elapsed_us / (total_attempts as f64 * area)
         }

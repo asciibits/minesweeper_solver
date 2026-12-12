@@ -1,5 +1,7 @@
 //! Combinatorial utilities for computing solution counts on cell neighborhoods.
 
+use crate::Point;
+
 /// Returns the binomial coefficient `C(n, k)` ("`n` choose `k`") for up to `n, k = 8`.
 ///
 /// Returns `0` if `k > n` within bounds.
@@ -50,10 +52,10 @@ pub enum StartConstraint {
     #[default]
     Unconstrained,
     /// The given cell is guaranteed not to contain a mine.
-    SafeCell(crate::Point),
+    SafeCell(Point),
     /// The given cell and all of its playable neighbors are guaranteed not to contain mines
     /// (opening a `0`-clue region when possible).
-    ZeroRegion(crate::Point),
+    ZeroRegion(Point),
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -317,6 +319,7 @@ mod tests {
 
     #[test]
     fn test_buffered_entropy_source_handles_all_zero_seed_and_board_hunt() {
+        use crate::{BoardConfig, BoardHunter};
         let mut source = BufferedEntropySource::with_defaults(|buf| {
             buf.fill(0);
         });
@@ -325,7 +328,7 @@ mod tests {
         assert_ne!(v1, 0);
         assert_ne!(v1, v2);
 
-        let mut hunter = crate::BoardHunter::no_guess(crate::BoardConfig::BEGINNER);
+        let mut hunter = BoardHunter::no_guess(BoardConfig::BEGINNER);
         let hunted = hunter.hunt(&mut source).unwrap();
         assert_eq!(hunted.mines().count(), 10);
     }

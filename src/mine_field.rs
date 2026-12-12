@@ -666,10 +666,9 @@ impl MineField {
         mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<EasiestHint> {
         let mut scratch = match self.mine_count {
-            Some(mines) => MineField::with_mine_count(crate::BoardConfig::from_dimensions(
-                self.dimensions(),
-                mines,
-            )),
+            Some(mines) => {
+                MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
+            }
             None => MineField::new(self.dimensions()),
         };
         let visible_cells = self.dimensions().points().filter_map(|point| {

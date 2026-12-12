@@ -1820,7 +1820,12 @@ impl Display for PartitionId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MineField, Point, partition::PartitionId};
+    use crate::{
+        CellValue, MineField, Point, SolveDepth, SolveOptions,
+        cell::{CellIdx, FlagMask, IndexedCell},
+        options::SolveBudget,
+        partition::PartitionId,
+    };
 
     #[test]
     fn test_partition_id_ops() {
@@ -1845,9 +1850,7 @@ mod tests {
                     .....
                     1...1";
         let mut field = MineField::from_spec(spec);
-        field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Pair),
-        );
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Pair));
         field.partition();
         assert!(!field.partitions.is_empty());
         let orig_partition_count = field.partitions.len();
@@ -1856,7 +1859,7 @@ mod tests {
         field.next_partition_id = PartitionId::MAX;
         // Inject an obsolete cell partition_id that is NOT in field.partitions
         field.set_partition_id(
-            crate::cell::CellIdx::from(9),
+            CellIdx::from(9),
             PartitionId(PartitionId::COMPACT_THRESHOLD.0 + 155),
         );
 
@@ -1875,7 +1878,7 @@ mod tests {
         // Sparse slots exceeding the gap-ratio threshold also trigger compaction cleanly.
         field.partitions.insert(
             PartitionId(600),
-            super::Partition::new([crate::cell::CellIdx::from(0)], []),
+            super::Partition::new([CellIdx::from(0)], []),
         );
         assert!(field.partitions.remove(&PartitionId(600)).is_some());
         assert!(field.partitions.slots_len() > 512);
@@ -1888,12 +1891,10 @@ mod tests {
         field
             .set_cell(crate::Cell {
                 point: Point { x: 0, y: 1 },
-                value: crate::CellValue::Opened(2),
+                value: CellValue::Opened(2),
             })
             .unwrap();
-        field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Basic),
-        );
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         build_partitions_after_basic(&mut field);
 
         assert_eq!(field.next_partition_id.0, orig_partition_count as u16 + 2);
@@ -1903,12 +1904,9 @@ mod tests {
     /// `(mine_count -> (n, cell_mine_tally))` keyed by `CellIdx`.
     fn oracle_solve_partition(
         field: &MineField,
-        opened_members: &[crate::cell::CellIdx],
-        unknown_members: &[crate::cell::CellIdx],
-    ) -> std::collections::BTreeMap<
-        u16,
-        (u128, std::collections::HashMap<crate::cell::CellIdx, u128>),
-    > {
+        opened_members: &[CellIdx],
+        unknown_members: &[CellIdx],
+    ) -> std::collections::BTreeMap<u16, (u128, std::collections::HashMap<CellIdx, u128>)> {
         use std::collections::{BTreeMap, HashMap};
 
         let u = unknown_members.len();
@@ -1934,8 +1932,7 @@ mod tests {
             })
             .collect();
 
-        let mut expected: BTreeMap<u16, (u128, HashMap<crate::cell::CellIdx, u128>)> =
-            BTreeMap::new();
+        let mut expected: BTreeMap<u16, (u128, HashMap<CellIdx, u128>)> = BTreeMap::new();
         for assign in 0u32..(1u32 << u) {
             if constraints
                 .iter()
@@ -1959,17 +1956,11 @@ mod tests {
     /// Materializes `Basic`-reduced partitions without running `Pair` so `BitSetPartitionSolver`
     /// tests can exercise partition patterns that `Pair` would otherwise solve beforehand.
     fn build_partitions_after_basic(field: &mut MineField) {
-        field.solve_with_options(
-            crate::SolveOptions::new().with_solve_depth(crate::SolveDepth::Basic),
-        );
-        while let Some(crate::cell::IndexedCell { idx, cell }) =
-            field.subset_queue.pop(&mut field.cells)
-        {
+        field.solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
+        while let Some(IndexedCell { idx, cell }) = field.subset_queue.pop(&mut field.cells) {
             if cell.value.is_opened()
                 && (!cell.neighbors.unknown().is_empty()
-                    || cell
-                        .flags
-                        .is_marked_mask(crate::cell::FlagMask::IN_PARTITION.mask()))
+                    || cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask()))
             {
                 field.partition_dirty_queue.push(&mut field.cells, idx);
             }
@@ -1993,7 +1984,7 @@ mod tests {
             let expected = oracle_solve_partition(field, &opened, &unknown);
 
             let mut forced_only_clone = partition.clone();
-            let mut forced_budget = crate::options::SolveBudget::unlimited();
+            let mut forced_budget = SolveBudget::unlimited();
             let (super::PartitionForcedOutcome::SolvedForced(forced_slice), _) = forced_only_clone
                 .solve_forced_with_budget(
                     &field.cells,

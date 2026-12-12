@@ -1299,7 +1299,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::grid::{E, N, NE, NW, S, SE};
+    use crate::grid::{E, N, NE, NW, S, SE, W};
 
     #[test]
     fn test_cell_value_is_known_and_display() {
@@ -1709,7 +1709,7 @@ mod tests {
         .normalized(4);
         let c = IndexedNeighbors {
             idx: CellIdx(9),
-            neighbors: N | crate::grid::W,
+            neighbors: N | W,
         }
         .normalized(4);
         let expected = IndexedNeighbors {
