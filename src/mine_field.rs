@@ -585,38 +585,47 @@ impl MineField {
         self.metrics
     }
 
-    /// Ensures probabilities are calculated via [`MineField::calculate_probabilities`] and returns
-    /// the unknown cell with the lowest mine probability (preferring frontier cells over exterior
-    /// cells on ties), or `None` if no unknown cells remain.
+    /// Returns an already-inferred safe cell if one exists; otherwise ensures probabilities are
+    /// calculated via [`MineField::calculate_probabilities`] and returns the unknown cell with the
+    /// lowest mine probability (preferring frontier cells over exterior cells on ties), or `None`
+    /// if no unknown cells remain.
     pub fn best_guess(&mut self) -> Option<Point> {
         self.best_guess_with_predicate(|_| true)
     }
 
-    /// Ensures probabilities are calculated via [`MineField::calculate_probabilities`] and returns
+    /// Returns an already-inferred safe cell satisfying `predicate` if one exists; otherwise
+    /// ensures probabilities are calculated via [`MineField::calculate_probabilities`] and returns
     /// the unknown cell satisfying `predicate` with the lowest mine probability (preferring
     /// frontier cells over exterior cells on ties), or `None` if no matching unknown cells remain.
     pub fn best_guess_with_predicate(
         &mut self,
-        predicate: impl FnMut(Point) -> bool,
+        mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<Point> {
+        if let Some(safe) = self.inferred_safe_cells().find(|&pt| predicate(pt)) {
+            return Some(safe);
+        }
         self.calculate_probabilities();
         self.best_guess_fast_with_predicate(predicate)
     }
 
-    /// Returns the best unknown cell using only whatever probabilities and inferences are already
-    /// available on this [`MineField`] without computing probabilities, or `None` if no unknown
-    /// cells remain.
+    /// Returns an already-inferred safe cell if one exists, or the best unknown cell using only
+    /// whatever probabilities and inferences are already available on this [`MineField`] without
+    /// computing probabilities, or `None` if no unknown cells remain.
     pub fn best_guess_fast(&self) -> Option<Point> {
         self.best_guess_fast_with_predicate(|_| true)
     }
 
-    /// Returns the best unknown cell satisfying `predicate` using only whatever probabilities and
-    /// inferences are already available on this [`MineField`] without computing probabilities, or
-    /// `None` if no matching unknown cells remain.
+    /// Returns an already-inferred safe cell satisfying `predicate` if one exists, or the best
+    /// unknown cell satisfying `predicate` using only whatever probabilities and inferences are
+    /// already available on this [`MineField`] without computing probabilities, or `None` if no
+    /// matching unknown cells remain.
     pub fn best_guess_fast_with_predicate(
         &self,
         mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<Point> {
+        if let Some(safe) = self.inferred_safe_cells().find(|&pt| predicate(pt)) {
+            return Some(safe);
+        }
         let best_frontier = self
             .frontier_cells()
             .find(|fc| predicate(fc.point))
@@ -7509,5 +7518,21 @@ mod tests {
         // option (without needing an explicit calculate_probabilities() call).
         let best = field.best_guess().expect("a cell to be hinted");
         assert_eq!(best, Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn test_best_guess_returns_inferred_safe_cell_first() {
+        let mut field = MineField::from_spec(
+            "mines: 1
+             0...",
+        );
+        assert!(field.solve_until_safe());
+        assert_eq!(field.best_guess_fast(), Some(Point { x: 1, y: 0 }));
+        assert_eq!(field.best_guess(), Some(Point { x: 1, y: 0 }));
+        // Predicate filtering still skips non-matching inferred-safe cells.
+        assert_eq!(
+            field.best_guess_fast_with_predicate(|pt| pt.x > 1),
+            Some(Point { x: 2, y: 0 })
+        );
     }
 }

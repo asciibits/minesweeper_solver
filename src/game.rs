@@ -621,9 +621,10 @@ impl Game {
         }
     }
 
-    /// Returns the safest unknown, non-mine cell on the board using already-available
-    /// probabilities and inferences (via [`MineField::best_guess_fast_with_predicate`]), or
-    /// `None` if no non-mine unknown cells remain.
+    /// Returns an already-inferred safe cell if one exists, or the safest unknown, non-mine cell on
+    /// the board using already-available probabilities and inferences (via
+    /// [`MineField::best_guess_fast_with_predicate`]), or `None` if no non-mine unknown cells
+    /// remain.
     pub fn hint(&self) -> Option<Point> {
         self.field
             .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
@@ -1096,8 +1097,7 @@ mod tests {
 
     #[test]
     fn test_best_guess_prefers_safest_frontier_or_exterior() {
-        // 1) No exterior cells remaining: must pick best frontier cell, not row-major first
-        //    unknown.
+        // 1) Inferred-safe cell takes precedence over unresolved frontier/exterior cells.
         let mut frontier_only = MineField::with_mine_count(BoardConfig::new(4, 2, 3));
         frontier_only.update_with_spec(".21.\n....");
         assert!(frontier_only.calculate_probabilities());
@@ -1106,10 +1106,7 @@ mod tests {
             frontier_only.frontier_cells().next().map(|f| f.point),
             Some(Point::new(0, 0))
         );
-        assert_eq!(
-            frontier_only.best_guess(),
-            frontier_only.frontier_cells().next().map(|f| f.point)
-        );
+        assert_eq!(frontier_only.best_guess(), Some(Point::new(1, 1)));
         assert_eq!(frontier_only.best_guess_fast(), frontier_only.best_guess());
 
         // 2) Exterior beats frontier: 4x2 with `2` at (0,0) and 3 mines:
@@ -1222,8 +1219,7 @@ mod tests {
         assert!(field.frontier_cells().next().is_some());
         assert_eq!(field.cell(hint).value, UserCellValue::Unknown);
 
-        // Once Basic solve infers all adjacent unknowns and no partitions remain,
-        // safe_frontier_hint returns None
+        // Once Basic solve infers (1, 0) as safe, hint() returns the inferred-safe cell first.
         let mut solved_game = Game::from_spec("...");
         solved_game.expose_points([Point { x: 0, y: 0 }]);
         solved_game
@@ -1231,8 +1227,8 @@ mod tests {
             .solve_with_options(SolveOptions::new().with_solve_depth(SolveDepth::Basic));
         let hint = solved_game
             .hint()
-            .expect("hint yields exterior cell when no frontier cells left");
-        assert_eq!(hint, Point { x: 2, y: 0 });
+            .expect("hint yields inferred-safe cell first");
+        assert_eq!(hint, Point { x: 1, y: 0 });
     }
 
     #[test]
