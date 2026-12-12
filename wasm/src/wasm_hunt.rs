@@ -198,6 +198,21 @@ impl HuntCriteria {
         self.inner.max_difficulty_score()
     }
 
+    /// Sets inclusive `[min, max]` 3BV bounds (`undefined` = unbounded).
+    pub fn with_bbbv(&mut self, min: Option<u32>, max: Option<u32>) {
+        self.inner = self.inner.with_bbbv(u32_range(min, max));
+    }
+
+    /// Returns the configured minimum 3BV bound.
+    pub fn min_bbbv(&self) -> u32 {
+        self.inner.min_bbbv()
+    }
+
+    /// Returns the configured maximum 3BV bound (`u32::MAX` when unbounded).
+    pub fn max_bbbv(&self) -> u32 {
+        self.inner.max_bbbv()
+    }
+
     /// Configures the [`HuntStrategy`] used when a candidate stalls on a guess.
     pub fn with_strategy(&mut self, strategy: HuntStrategy) {
         self.inner = self.inner.with_strategy(strategy.into());

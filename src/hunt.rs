@@ -110,6 +110,8 @@ pub struct HuntCriteria {
     max_waves: [u32; DifficultyLevel::COUNT],
     min_difficulty_score: Option<f64>,
     max_difficulty_score: Option<f64>,
+    min_bbbv: u32,
+    max_bbbv: u32,
     strategy: HuntStrategy,
     start: HuntStart,
 }
@@ -131,6 +133,8 @@ impl HuntCriteria {
             max_waves: [u32::MAX; DifficultyLevel::COUNT],
             min_difficulty_score: None,
             max_difficulty_score: None,
+            min_bbbv: 0,
+            max_bbbv: u32::MAX,
             strategy: HuntStrategy::UniformRejection,
             start: HuntStart::RandomZeroRegion,
         }
@@ -291,6 +295,37 @@ impl HuntCriteria {
     #[inline]
     pub const fn max_difficulty_score(&self) -> Option<f64> {
         self.max_difficulty_score
+    }
+
+    /// Requires the board's 3BV ([`Board::bbbv`](crate::Board::bbbv)) to fall within `range`.
+    #[inline]
+    pub fn with_bbbv(mut self, range: impl RangeBounds<u32>) -> Self {
+        let (min, max) = resolve_u32_range(range);
+        self.min_bbbv = min;
+        self.max_bbbv = max;
+        self
+    }
+
+    /// Returns the configured minimum 3BV bound.
+    #[inline]
+    pub const fn min_bbbv(&self) -> u32 {
+        self.min_bbbv
+    }
+
+    /// Returns the configured maximum 3BV bound (`u32::MAX` when unbounded).
+    #[inline]
+    pub const fn max_bbbv(&self) -> u32 {
+        self.max_bbbv
+    }
+
+    #[inline]
+    const fn has_bbbv_bounds(&self) -> bool {
+        self.min_bbbv > 0 || self.max_bbbv < u32::MAX
+    }
+
+    #[inline]
+    const fn matches_bbbv(&self, bbbv: u32) -> bool {
+        bbbv >= self.min_bbbv && bbbv <= self.max_bbbv
     }
 
     /// Configures the [`HuntStrategy`] used when a candidate board stalls on a guess.
@@ -1004,6 +1039,12 @@ impl BoardHunter {
             if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
+            if self.criteria.strategy == HuntStrategy::UniformRejection
+                && self.criteria.has_bbbv_bounds()
+                && !self.criteria.matches_bbbv(self.game.board().bbbv())
+            {
+                continue;
+            }
             self.game.reset_field_to_board()?;
 
             match eval_candidate(
@@ -1016,6 +1057,12 @@ impl BoardHunter {
                 &mut entropy,
             ) {
                 CandidateEval::Qualified(fast_stats, fast_guesses) => {
+                    if self.criteria.strategy == HuntStrategy::GuidedRepair
+                        && self.criteria.has_bbbv_bounds()
+                        && !self.criteria.matches_bbbv(self.game.board().bbbv())
+                    {
+                        continue;
+                    }
                     let (inference_stats, guesses) =
                         if criteria_granularity == LevelGranularity::Detailed {
                             (fast_stats, fast_guesses)
@@ -1173,6 +1220,14 @@ impl BoardHunter {
                 });
             }
         }
+        if self.criteria.min_bbbv > self.criteria.max_bbbv {
+            return Err(SolverError::InvalidSpec {
+                message: format!(
+                    "Minimum 3BV ({}) exceeds maximum 3BV ({})",
+                    self.criteria.min_bbbv, self.criteria.max_bbbv
+                ),
+            });
+        }
         if let Some(min_score) = self.criteria.min_difficulty_score
             && min_score.is_nan()
         {
@@ -1284,6 +1339,12 @@ impl BoardHunter {
             if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
+            if self.criteria.strategy == HuntStrategy::UniformRejection
+                && self.criteria.has_bbbv_bounds()
+                && !self.criteria.matches_bbbv(self.game.board().bbbv())
+            {
+                continue;
+            }
             self.game.reset_field_to_board()?;
 
             match eval_candidate(
@@ -1296,6 +1357,12 @@ impl BoardHunter {
                 &mut entropy,
             ) {
                 CandidateEval::Qualified(inference_stats, guesses) => {
+                    if self.criteria.strategy == HuntStrategy::GuidedRepair
+                        && self.criteria.has_bbbv_bounds()
+                        && !self.criteria.matches_bbbv(self.game.board().bbbv())
+                    {
+                        continue;
+                    }
                     let board = HuntedBoard {
                         board: self.game.board().clone(),
                         start,
@@ -2255,5 +2322,27 @@ mod tests {
         assert_eq!(hunt_calls, 1);
         assert!(canceled.was_interrupted());
         assert!(canceled.board().is_none());
+    }
+
+    #[test]
+    fn test_hunt_criteria_bbbv_bounds_and_validation() {
+        let criteria = HuntCriteria::no_guess().with_bbbv(5..=25);
+        assert_eq!(criteria.min_bbbv(), 5);
+        assert_eq!(criteria.max_bbbv(), 25);
+
+        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, criteria);
+        let board = hunter.hunt(7u64).unwrap();
+        let bbbv = board.board().bbbv();
+        assert!((5..=25).contains(&bbbv), "unexpected bbbv: {bbbv}");
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let mut invalid = BoardHunter::new(
+            BoardConfig::BEGINNER,
+            HuntCriteria::no_guess().with_bbbv(20..=10),
+        );
+        assert!(matches!(
+            invalid.hunt(0u64),
+            Err(SolverError::InvalidSpec { .. })
+        ));
     }
 }
