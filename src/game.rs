@@ -625,9 +625,33 @@ impl Game {
     /// the board using already-available probabilities and inferences (via
     /// [`MineField::best_guess_fast_with_predicate`]), or `None` if no non-mine unknown cells
     /// remain.
+    ///
+    /// Prefer [`Game::hint`] over [`Game::easiest_hint`] / [`Game::hint_easiest`] when performance
+    /// is important, as it performs no extra scratch solving; use [`Game::easiest_hint`] /
+    /// [`Game::hint_easiest`] when you want to emulate real human deduction solving by surfacing
+    /// the lowest-difficulty unlocking cell.
     pub fn hint(&self) -> Option<Point> {
         self.field
             .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
+    }
+
+    /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`](crate::DifficultyLevel)
+    /// bottleneck from the currently visible board), or `None` if a guess is required.
+    ///
+    /// Use this when emulating real human deduction solving (e.g., interactive UI hints that should
+    /// highlight the lowest-level unlocking move across cascades). Prefer [`Game::hint`] when
+    /// performance is important, as `easiest_hint` clones visible state and runs level-capped
+    /// iterative deepening from scratch.
+    pub fn easiest_hint(&self) -> Option<crate::EasiestHint> {
+        self.field
+            .easiest_hint_with_predicate(|pt| !self.board.is_mine(pt))
+    }
+
+    /// Returns the easiest logical safe cell if one exists (to emulate human deduction solving), or
+    /// falls back to [`Game::hint`] when a guess is required. Prefer [`Game::hint`] when
+    /// performance is important.
+    pub fn hint_easiest(&self) -> Option<Point> {
+        self.easiest_hint().map(|h| h.point).or_else(|| self.hint())
     }
 }
 

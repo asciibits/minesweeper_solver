@@ -1,16 +1,43 @@
 use minesweeper_solver::{
-    BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, MineField as CoreMineField,
-    Point as CorePoint,
+    BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, EasiestHint as CoreEasiestHint,
+    MineField as CoreMineField, Point as CorePoint,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    wasm_cell::{BoardCell, Cell, InferenceStats},
+    wasm_cell::{BoardCell, Cell, DifficultyLevel, InferenceStats},
     wasm_grid::{Dimensions, Point},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
     wasm_utils::{duration_from_ms, to_js_err},
 };
+
+/// Safest-to-find logical deduction returned by `MineField.easiest_hint()` and
+/// `Game.easiest_hint()`.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EasiestHint {
+    inner: CoreEasiestHint,
+}
+
+#[wasm_bindgen]
+impl EasiestHint {
+    /// Coordinate of the deduced safe cell to open.
+    pub fn point(&self) -> Point {
+        self.inner.point.into()
+    }
+
+    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell.
+    pub fn level(&self) -> DifficultyLevel {
+        self.inner.level.into()
+    }
+}
+
+impl From<CoreEasiestHint> for EasiestHint {
+    fn from(inner: CoreEasiestHint) -> Self {
+        Self { inner }
+    }
+}
 
 /// Generates `#[wasm_bindgen]` `MineField` forwarding methods on `$ty`.
 macro_rules! impl_mine_field_methods {
@@ -235,6 +262,13 @@ macro_rules! impl_mine_field_methods {
             /// probabilities/inferences.
             pub fn best_guess_fast(&self) -> Option<Point> {
                 self.$accessor().best_guess_fast().map(Into::into)
+            }
+
+            /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`] bottleneck)
+            /// to emulate real human deduction solving, or `undefined` if a guess is required.
+            /// Prefer `Game.hint()` / `best_guess_fast()` when performance is important.
+            pub fn easiest_hint(&self) -> Option<EasiestHint> {
+                self.$accessor().easiest_hint().map(Into::into)
             }
         }
     };

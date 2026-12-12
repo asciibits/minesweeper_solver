@@ -22,7 +22,7 @@ pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
     BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntStrategy, HuntedBoard,
 };
-pub use wasm_mine_field::MineField;
+pub use wasm_mine_field::{EasiestHint, MineField};
 pub use wasm_options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome};
 pub use wasm_probability::{CellProbability, FrontierCell};
 

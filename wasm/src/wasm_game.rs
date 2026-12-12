@@ -9,7 +9,7 @@ use crate::{
     wasm_board::{Board, impl_board_read_methods},
     wasm_cell::{BoardCell, Cell, InferenceStats},
     wasm_grid::{BoardConfig, Dimensions, Point},
-    wasm_mine_field::{MineField, impl_mine_field_methods},
+    wasm_mine_field::{EasiestHint, MineField, impl_mine_field_methods},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
@@ -203,8 +203,15 @@ impl Game {
     }
 
     /// Returns the safest unknown, non-mine cell using already-available probabilities/inferences.
+    /// Prefer this over `hint_easiest()` / `easiest_hint()` when performance is important.
     pub fn hint(&self) -> Option<Point> {
         self.inner.hint().map(Into::into)
+    }
+
+    /// Returns the easiest logical safe cell if one exists (to emulate real human deduction
+    /// solving), or falls back to `hint()`. Prefer `hint()` when performance is important.
+    pub fn hint_easiest(&self) -> Option<Point> {
+        self.inner.hint_easiest().map(Into::into)
     }
 
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.

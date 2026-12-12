@@ -646,6 +646,156 @@ impl MineField {
         }
     }
 
+    /// Finds an unknown safe cell requiring the lowest [`DifficultyLevel`] bottleneck from the
+    /// currently visible board (stripping any cached inferences on a scratch copy so cascades and
+    /// parallel partitions are ranked by the unlocking deduction level).
+    ///
+    /// Use this when emulating real human deduction solving (e.g., interactive UI hints). Prefer
+    /// [`MineField::best_guess_fast`] / [`Game::hint`](crate::Game::hint) when performance is
+    /// important, as `easiest_hint` clones visible state and runs level-capped iterative deepening
+    /// from scratch.
+    ///
+    /// Returns `None` if no logical safe deduction exists (a guess is required).
+    pub fn easiest_hint(&self) -> Option<EasiestHint> {
+        self.easiest_hint_with_predicate(|_| true)
+    }
+
+    /// Like [`MineField::easiest_hint`], restricted to safe cells satisfying `predicate`.
+    pub fn easiest_hint_with_predicate(
+        &self,
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHint> {
+        let mut scratch = match self.mine_count {
+            Some(mines) => MineField::with_mine_count(crate::BoardConfig::from_dimensions(
+                self.dimensions(),
+                mines,
+            )),
+            None => MineField::new(self.dimensions()),
+        };
+        let visible_cells = self.dimensions().points().filter_map(|point| {
+            let cell = self.cells[self.cell_idx(point)];
+            if cell.value.is_opened() {
+                Some(crate::Cell {
+                    point,
+                    value: UserCellValue::Opened(cell.value.mine_count()),
+                })
+            } else if cell.value == CellValue::MINE {
+                Some(crate::Cell::mine(point))
+            } else if cell.value.is_wall() {
+                Some(crate::Cell {
+                    point,
+                    value: UserCellValue::Wall,
+                })
+            } else {
+                None
+            }
+        });
+        let _ = scratch.set_cells(visible_cells);
+
+        let basic_opts = SolveOptions::new()
+            .with_solve_depth(SolveDepth::Basic)
+            .with_return_early(true);
+        scratch.solve_with_options(basic_opts);
+        if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
+            return Some(EasiestHint {
+                point,
+                level: DifficultyLevel::Basic,
+            });
+        }
+
+        let pair_opts = SolveOptions::new()
+            .with_solve_depth(SolveDepth::Pair)
+            .with_return_early(true);
+        scratch.solve_with_options(pair_opts);
+        if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
+            return Some(EasiestHint {
+                point,
+                level: DifficultyLevel::Pair,
+            });
+        }
+
+        let mut budget = SolveBudget::from_options(SolveOptions::new());
+        for level in [
+            DifficultyLevel::EndgameMineCount,
+            DifficultyLevel::TripleLinear,
+            DifficultyLevel::TripleCoupled,
+            DifficultyLevel::Bifurcation,
+            DifficultyLevel::MineCount,
+            DifficultyLevel::Complex,
+        ] {
+            loop {
+                let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, &mut budget);
+                if prefix.found_safe
+                    && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
+                {
+                    return Some(EasiestHint { point, level });
+                }
+                let (found_cleared, made_progress) =
+                    scratch.solve_complete_up_to_level(level, &mut budget);
+                if found_cleared
+                    && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
+                {
+                    return Some(EasiestHint { point, level });
+                }
+                if !made_progress {
+                    break;
+                }
+            }
+        }
+
+        None
+    }
+
+    fn solve_complete_up_to_level(
+        &mut self,
+        max_level: DifficultyLevel,
+        budget: &mut SolveBudget,
+    ) -> (bool, bool) {
+        self.prepare_partition_solve();
+        let mut summary = PartitionSolveSummary::default();
+        let mut found_cleared = false;
+        let mut made_progress = false;
+
+        let mut partitions = std::mem::take(&mut self.partitions);
+        for p in partitions.values_mut() {
+            let (cleared, inferred) = self.solve_partition_entry(
+                p,
+                LevelGranularity::Detailed,
+                budget,
+                &mut summary,
+                max_level,
+            );
+            found_cleared |= cleared;
+            made_progress |= inferred;
+            if found_cleared {
+                break;
+            }
+        }
+        self.partitions = partitions;
+
+        if !found_cleared && self.mine_count.is_some() {
+            let (global_cleared, global_inferred) =
+                self.populate_global_outcome(0.2, None, max_level);
+            found_cleared |= global_cleared;
+            made_progress |= global_inferred;
+        }
+
+        self.finish_partition_solve();
+        (found_cleared, made_progress)
+    }
+}
+
+/// Safest-to-find logical deduction returned by [`MineField::easiest_hint`] and
+/// [`Game::easiest_hint`](crate::Game::easiest_hint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EasiestHint {
+    /// Coordinate of the deduced safe cell to open.
+    pub point: Point,
+    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell.
+    pub level: DifficultyLevel,
+}
+
+impl MineField {
     /// Returns `true` if the board has no invalid opened cells and every safe cell has been opened
     /// (or, when [`MineField::mine_count`] is unset, no unknown or un-opened safe cells remain).
     #[inline]
@@ -1838,7 +1988,13 @@ impl MineField {
                         &mut summary,
                     )
                 } else {
-                    self.solve_partition_entry(p, opts.level_granularity, budget, &mut summary)
+                    self.solve_partition_entry(
+                        p,
+                        opts.level_granularity,
+                        budget,
+                        &mut summary,
+                        DifficultyLevel::Complex,
+                    )
                 };
                 found_cleared |= cleared;
                 made_progress |= inferred;
@@ -1853,8 +2009,13 @@ impl MineField {
         } else {
             let mut partitions = std::mem::take(&mut self.partitions);
             for p in partitions.values_mut() {
-                let (cleared, inferred) =
-                    self.solve_partition_entry(p, opts.level_granularity, budget, &mut summary);
+                let (cleared, inferred) = self.solve_partition_entry(
+                    p,
+                    opts.level_granularity,
+                    budget,
+                    &mut summary,
+                    DifficultyLevel::Complex,
+                );
                 found_cleared |= cleared;
                 made_progress |= inferred;
             }
@@ -1883,6 +2044,7 @@ impl MineField {
                     let (global_cleared, global_inferred) = self.populate_global_outcome(
                         opts.fallback_density,
                         calculate_probabilities.then_some(summary),
+                        DifficultyLevel::Complex,
                     );
                     found_cleared |= global_cleared;
                     made_progress |= global_inferred;
@@ -2309,6 +2471,7 @@ impl MineField {
     fn apply_partition_forced_detailed(
         &mut self,
         mut pending: Vec<(CellIdx, CellValue)>,
+        max_level: DifficultyLevel,
     ) -> (bool, bool) {
         let mut found_cleared = false;
         let mut made_progress = false;
@@ -2335,6 +2498,9 @@ impl MineField {
             ) {
                 continue;
             }
+            if max_level < DifficultyLevel::TripleLinear {
+                break;
+            }
             if self.commit_partition_level_wave(
                 &mut pending,
                 &mut matched,
@@ -2344,6 +2510,9 @@ impl MineField {
                 &mut made_progress,
             ) {
                 continue;
+            }
+            if max_level < DifficultyLevel::TripleCoupled {
+                break;
             }
             if self.commit_partition_level_wave(
                 &mut pending,
@@ -2355,6 +2524,9 @@ impl MineField {
             ) {
                 continue;
             }
+            if max_level < DifficultyLevel::Bifurcation {
+                break;
+            }
             if self.commit_partition_level_wave(
                 &mut pending,
                 &mut matched,
@@ -2364,6 +2536,9 @@ impl MineField {
                 &mut made_progress,
             ) {
                 continue;
+            }
+            if max_level < DifficultyLevel::Complex {
+                break;
             }
             let mut committed_complex = false;
             for (idx, value) in pending.drain(..) {
@@ -2398,6 +2573,7 @@ impl MineField {
         granularity: LevelGranularity,
         budget: &mut SolveBudget,
         summary: &mut PartitionSolveSummary,
+        max_level: DifficultyLevel,
     ) -> (bool, bool) {
         let was_cached = p.stats().is_some_and(|s| s.is_complete());
         let part_len = p.len();
@@ -2448,7 +2624,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced)
+                        self.apply_partition_forced_detailed(forced, max_level)
                     }
                 }
             },
@@ -2521,7 +2697,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced)
+                        self.apply_partition_forced_detailed(forced, DifficultyLevel::Complex)
                     }
                 }
             },
@@ -2550,7 +2726,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced)
+                        self.apply_partition_forced_detailed(forced, DifficultyLevel::Complex)
                     }
                 }
             },
@@ -2587,6 +2763,7 @@ impl MineField {
         &mut self,
         fallback_density: f64,
         cache_summary: Option<PartitionSolveSummary>,
+        max_level: DifficultyLevel,
     ) -> (bool, bool) {
         let calculate_probabilities = cache_summary.is_some();
         let mut found_cleared = false;
@@ -2660,30 +2837,33 @@ impl MineField {
                     } else {
                         DifficultyLevel::EndgameMineCount
                     };
-                    let mut wave_inferred = false;
-                    for (idx, value) in exact.forced_partition_cells {
-                        if self.apply_global_deduction(idx, value, global_level) {
-                            wave_inferred = true;
-                            made_progress = true;
-                            found_cleared |= value == CellValue::CLEARED;
-                        }
-                    }
-                    if let Some(ext_val) = exact.forced_exterior_value {
-                        for idx in (border_pad as u32..self.interior_end().val()).map(CellIdx::from)
-                        {
-                            let cell = self.cells[idx];
-                            if cell.value.is_unknown()
-                                && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
-                                && self.apply_global_deduction(idx, ext_val, global_level)
-                            {
+                    if global_level <= max_level {
+                        let mut wave_inferred = false;
+                        for (idx, value) in exact.forced_partition_cells {
+                            if self.apply_global_deduction(idx, value, global_level) {
                                 wave_inferred = true;
                                 made_progress = true;
-                                found_cleared |= ext_val == CellValue::CLEARED;
+                                found_cleared |= value == CellValue::CLEARED;
                             }
                         }
-                    }
-                    if wave_inferred {
-                        self.inference_stats.record_wave(global_level);
+                        if let Some(ext_val) = exact.forced_exterior_value {
+                            for idx in
+                                (border_pad as u32..self.interior_end().val()).map(CellIdx::from)
+                            {
+                                let cell = self.cells[idx];
+                                if cell.value.is_unknown()
+                                    && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
+                                    && self.apply_global_deduction(idx, ext_val, global_level)
+                                {
+                                    wave_inferred = true;
+                                    made_progress = true;
+                                    found_cleared |= ext_val == CellValue::CLEARED;
+                                }
+                            }
+                        }
+                        if wave_inferred {
+                            self.inference_stats.record_wave(global_level);
+                        }
                     }
                     if let Some(summary) = cache_summary {
                         let frontier = self.build_cached_frontier(exact.exterior_probability);
@@ -7534,5 +7714,37 @@ mod tests {
             field.best_guess_fast_with_predicate(|pt| pt.x > 1),
             Some(Point { x: 2, y: 0 })
         );
+    }
+
+    #[test]
+    fn test_easiest_hint_handles_cascades_and_multi_partition_levels() {
+        // 1. Pair -> Basic cascade: `1-2-1` on `(0,0)-(2,0)` infers mines at `(0,1)` and `(2,1)` at
+        //    Pair, which unlocks `(3,1)` via Basic on `(3,0)=1`. Even after `solve()` caches
+        //    `Safe(Basic)` on `(3,1)`, `easiest_hint()` reports `Pair` as the unlocking level.
+        let mut cascade = MineField::from_spec(
+            "1211
+             ....",
+        );
+        // Solve to cache inferences first.
+        assert!(cascade.solve());
+        let hint = cascade.easiest_hint().expect("cascade safe cell");
+        assert_eq!(hint.level, DifficultyLevel::Pair);
+
+        // 2. Two independent components: left component requires TripleLinear (`1.@.1 / @.3.@ /
+        //    ...` Wait: `1.1` has Pair, whereas `1.@.1`? Use `Basic` vs `Pair` or `TripleLinear` vs
+        //    `Pair`): Left: TripleLinear (`1221`? No, TripleLinear `1 . 1`? Let's use `1 2 2 1` /
+        //    `. . . .` = Pair vs `Basic` `* 1 .`!).
+        let mut mixed = MineField::from_spec(
+            "121@*1.
+             ...@...",
+        );
+        assert!(mixed.solve());
+        let hint = mixed.easiest_hint().expect("basic deduction exists");
+        assert_eq!(hint.level, DifficultyLevel::Basic);
+        assert_eq!(hint.point, Point::new(6, 0));
+
+        // 3. Ambiguous board requiring a guess returns `None`.
+        let ambiguous = MineField::from_spec("1.\n..");
+        assert_eq!(ambiguous.easiest_hint(), None);
     }
 }
