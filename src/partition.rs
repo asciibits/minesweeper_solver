@@ -99,7 +99,7 @@ impl Partition {
     }
 
     pub(crate) fn has_cached_logical_solve(&self) -> bool {
-        self.forced_cells.is_some() || self.stats.as_ref().is_some_and(|s| s.complete)
+        self.forced_cells.is_some() || self.stats.is_some()
     }
 
     pub(crate) fn unknown_count(&self, cells: &[Cell]) -> usize {
@@ -119,11 +119,8 @@ impl Partition {
         width: u32,
         budget: &mut SolveBudget,
     ) -> (PartitionForcedOutcome<'_>, u64) {
-        if self.stats.as_ref().is_some_and(|s| s.complete) {
-            return (
-                PartitionForcedOutcome::SolvedStats(self.stats.as_ref().unwrap()),
-                0,
-            );
+        if let Some(stats) = &self.stats {
+            return (PartitionForcedOutcome::SolvedStats(stats), 0);
         }
         if self.forced_cells.is_some() {
             return (
@@ -200,11 +197,11 @@ impl Partition {
     /// - Every opened member is unreduced (`0 < remaining < unknown_count`).
     ///
     /// Postconditions:
-    /// - If already solved completely (`stats.is_complete()`), returns `Solved` with `0` steps.
+    /// - If already solved (`self.stats.is_some()`), returns `Solved` with `0` steps.
     /// - If `opened_members` or `unknown_members` exceeds `128`, returns `TooLarge` with `0` steps.
     /// - If `budget` is exhausted before or during DFS, returns `Interrupted`, deducts
     ///   `dfs_steps.saturating_mul(WORK_PER_DFS_STEP)` work units (and any timeout flag) from
-    ///   `budget`, and caches partial tallies if any search occurred.
+    ///   `budget`, and discards incomplete search tallies (`self.stats` remains `None`).
     pub(crate) fn solve_with_budget(
         &mut self,
         cells: &[Cell],
@@ -212,11 +209,8 @@ impl Partition {
         width: u32,
         budget: &mut SolveBudget,
     ) -> (PartitionSolveOutcome<'_>, u64) {
-        if self.stats.as_ref().is_some_and(|s| s.complete) {
-            return (
-                PartitionSolveOutcome::Solved(self.stats.as_ref().unwrap()),
-                0,
-            );
+        if let Some(stats) = &self.stats {
+            return (PartitionSolveOutcome::Solved(stats), 0);
         }
         if self.opened_members.len() > 128 || self.unknown_members.len() > 128 {
             return (PartitionSolveOutcome::TooLarge, 0);
@@ -235,7 +229,7 @@ impl Partition {
             work_limit.div_ceil(WORK_PER_DFS_STEP)
         };
         let prior_forced = self.forced_cells.as_deref().unwrap_or(&[]);
-        let (stats, steps_done, timed_out) =
+        let (stats_opt, steps_done, timed_out) =
             if self.opened_members.len() <= 64 && self.unknown_members.len() <= 64 {
                 let mut solver = BitSetPartitionSolver::<u64>::new(
                     cells,
@@ -269,12 +263,9 @@ impl Partition {
         if timed_out {
             budget.mark_timed_out();
         }
-        let is_complete = stats.complete;
-        let stats_ref = self.stats.insert(stats);
-        let outcome = if is_complete {
-            PartitionSolveOutcome::Solved(stats_ref)
-        } else {
-            PartitionSolveOutcome::Interrupted
+        let outcome = match stats_opt {
+            Some(stats) => PartitionSolveOutcome::Solved(self.stats.insert(stats)),
+            None => PartitionSolveOutcome::Interrupted,
         };
         (outcome, steps_done)
     }
@@ -431,14 +422,9 @@ impl MineCountTallies {
 pub(crate) struct PartitionStatsByMineCount {
     pub(crate) unknown_members: IndexBox<UnknownIdx, CellIdx>,
     pub(crate) stats_by_mine_count: MineCountTallies,
-    complete: bool,
 }
 
 impl PartitionStatsByMineCount {
-    pub(crate) fn is_complete(&self) -> bool {
-        self.complete
-    }
-
     fn visit_forced_cells_helper<T: TallyCount>(
         unknown_members: &IndexBox<UnknownIdx, CellIdx>,
         tallies: &[(u16, PartitionStats<T>)],
@@ -471,9 +457,6 @@ impl PartitionStatsByMineCount {
     }
 
     pub(crate) fn visit_forced_cells(&self, visit: impl FnMut(CellIdx, CellValue)) {
-        if !self.complete {
-            return;
-        }
         match &self.stats_by_mine_count {
             U64(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
             U128(tallies) => Self::visit_forced_cells_helper(&self.unknown_members, tallies, visit),
@@ -743,7 +726,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         &mut self,
         step_limit: u64,
         deadline: Option<Instant>,
-    ) -> (PartitionStatsByMineCount, u64, bool) {
+    ) -> (Option<PartitionStatsByMineCount>, u64, bool) {
         self.step_limit = step_limit;
         self.deadline = deadline;
         self.steps_done = 0;
@@ -772,6 +755,11 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         #[cfg(feature = "debug")]
         {
             eprintln!("Solved partition (complete={complete}, steps_done={steps_done}):\n{self:#}");
+        }
+
+        if !complete {
+            self.solution_tallies.clear();
+            return (None, steps_done, self.timed_out);
         }
 
         // distribute unknown_group mines
@@ -805,13 +793,12 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
 
         let unknown_members = IndexBox::<UnknownIdx, CellIdx>::from(self.unknown_slice());
         (
-            PartitionStatsByMineCount {
+            Some(PartitionStatsByMineCount {
                 unknown_members,
                 stats_by_mine_count: T::into_mine_count_tallies(std::mem::take(
                     &mut self.solution_tallies,
                 )),
-                complete,
-            },
+            }),
             steps_done,
             self.timed_out,
         )
@@ -2318,12 +2305,7 @@ mod tests {
         assert_eq!(steps_limited, 1);
         assert!(budget1.work_exhausted);
         assert_eq!(budget1.remaining_work_limit(), 0);
-        assert!(!part.stats().unwrap().is_complete());
-        let mut forced_when_incomplete = Vec::new();
-        part.stats()
-            .unwrap()
-            .visit_forced_cells(|idx, v| forced_when_incomplete.push((idx, v)));
-        assert!(forced_when_incomplete.is_empty());
+        assert!(part.stats().is_none());
 
         let mut budget_full = SolveBudget::unlimited();
         let (outcome_full, _) = part.solve_with_budget(
@@ -2332,10 +2314,12 @@ mod tests {
             field.width_with_border,
             &mut budget_full,
         );
-        let PartitionSolveOutcome::Solved(stats) = outcome_full else {
+        let PartitionSolveOutcome::Solved(_) = outcome_full else {
             panic!("expected complete solve after interruption");
         };
-        assert!(stats.is_complete());
+        let stats = part
+            .stats()
+            .expect("expected cached stats after complete solve");
         let mut forced = Vec::new();
         stats.visit_forced_cells(|idx, v| forced.push((idx, v)));
         assert_eq!(forced.len(), 3);

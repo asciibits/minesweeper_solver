@@ -63,7 +63,7 @@ impl Partition {
     /// Postconditions:
     /// - If `self.stats()` is `None`, clears cached probabilities on `self`.
     /// - Otherwise, stores an entry in `self.probabilities` for each un-inferred unknown member:
-    ///   [`CellProbability::Exact`] when `stats.is_complete()` has a single valid mine count, or
+    ///   [`CellProbability::Exact`] when `stats` has a single valid mine count, or
     ///   [`CellProbability::Estimated`] otherwise (bounded to `0.0..=1.0`).
     pub(crate) fn cache_density_probabilities(&mut self, cells: &[Cell], density: f64) {
         let Some(stats) = self.stats() else {
@@ -244,8 +244,8 @@ impl PartitionStatsByMineCount {
     }
 
     /// Estimates per-cell mine probabilities by weighting each mine-count bucket `m` in
-    /// `log2` space using prior `density` (`(p/(1-p))^m * n`), marking results exact only when a
-    /// complete partition has a single valid mine count and `exact_if_single_count` is `true`.
+    /// `log2` space using prior `density` (`(p/(1-p))^m * n`), marking results exact only when
+    /// `exact_if_single_count` is `true` and a single valid mine count exists.
     ///
     /// Preconditions:
     /// - `self.stats_by_mine_count` contains non-empty valid mine-count buckets matching
@@ -254,8 +254,8 @@ impl PartitionStatsByMineCount {
     /// Postconditions:
     /// - Invokes `visit(idx, prob, is_exact)` once per still-`UNKNOWN` cell in
     ///   `self.unknown_members` with `prob` clamped to `0.0..=1.0` (skipped when no unknown members
-    ///   remain or `tally_buckets` is empty); `is_exact` is `true` only when `self.is_complete() &&
-    ///   exact_if_single_count` and exactly one mine-count bucket exists.
+    ///   remain or `tally_buckets` is empty); `is_exact` is `true` only when
+    ///   `exact_if_single_count` is `true` and exactly one mine-count bucket exists.
     pub(crate) fn visit_density_weighted_probabilities(
         &self,
         cells: &[Cell],
@@ -273,12 +273,7 @@ impl PartitionStatsByMineCount {
 
         if buckets.len() == 1 {
             let weights = [1.0];
-            self.visit_weighted_probabilities(
-                cells,
-                &weights,
-                self.is_complete() && exact_if_single_count,
-                visit,
-            );
+            self.visit_weighted_probabilities(cells, &weights, exact_if_single_count, visit);
             return;
         }
 
@@ -543,7 +538,7 @@ pub(crate) struct ExactGlobalOutcome {
 ///   each partition as well as the common exterior probability.
 ///
 /// Preconditions:
-/// - Every partition in `parts` has `stats().is_some_and(|s| s.is_complete())`.
+/// - Every partition in `parts` has `stats().is_some()`.
 /// - `exterior_unknowns` equals the count of `UNKNOWN` cells not belonging to any partition.
 ///
 /// Postconditions:

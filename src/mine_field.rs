@@ -1985,7 +1985,7 @@ impl MineField {
                             || !(if use_forced_only {
                                 p.has_cached_logical_solve()
                             } else {
-                                p.stats().is_some_and(|s| s.is_complete())
+                                p.stats().is_some()
                             })
                     })
                     .map(|(pid, p)| (p.len(), pid)),
@@ -2579,7 +2579,7 @@ impl MineField {
     ///
     /// # Exit Postconditions
     /// - Returns `(found_cleared, made_progress)`.
-    /// - `p.stats` holds cached tallies when `Solved` or partial `Interrupted` search occurred.
+    /// - `p.stats` holds cached tallies when `Solved` (left `None` if `Interrupted` or `TooLarge`).
     /// - `summary.interrupted` or `summary.skipped_too_large` is incremented when `p` did not
     ///   finish exhaustively.
     fn solve_partition_entry(
@@ -2590,7 +2590,7 @@ impl MineField {
         summary: &mut PartitionSolveSummary,
         max_level: DifficultyLevel,
     ) -> (bool, bool) {
-        let was_cached = p.stats().is_some_and(|s| s.is_complete());
+        let was_cached = p.stats().is_some();
         let part_len = p.len();
         let t = self.metrics.start_timer();
         let (outcome, steps_done) = p.solve_with_budget(
@@ -2792,10 +2792,7 @@ impl MineField {
             let total_unknowns = self.unknown_count as usize;
             let total_known_mines = self.known_mine_count as usize;
 
-            let all_complete = self
-                .partitions
-                .values()
-                .all(|p| p.stats().is_some_and(|s| s.is_complete()));
+            let all_complete = self.partitions.values().all(|p| p.stats().is_some());
             if all_complete {
                 let partition_unknowns: usize = self
                     .partitions
@@ -5418,12 +5415,12 @@ mod tests {
             assert!(pt.x >= 8 && pt.y <= 1);
         }
 
-        // Partial tallies from the interrupted 4-4-4 partition still produce bounded best-guess
-        // probabilities marked `Estimated`.
+        // The interrupted 4-4-4 partition discards partial tallies and falls back to `Estimated`
+        // board density.
         let frontier: Vec<_> = field.frontier_cells().collect();
         assert!(!frontier.is_empty());
         assert!(frontier.iter().all(|f| {
-            matches!(f.probability, CellProbability::Estimated(p) if (0.0..=1.0).contains(&p))
+            matches!(f.probability, CellProbability::Estimated(p) if (p - 0.20).abs() < 1e-12)
                 && f.point.x < 7
         }));
     }
