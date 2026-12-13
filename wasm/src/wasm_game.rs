@@ -65,6 +65,40 @@ impl Game {
         }
     }
 
+    /// Creates a [`Game`] from an existing [`MineField`] by sampling a consistent backing [`Board`]
+    /// and preserving all currently opened/known cells.
+    pub fn from_mine_field(field: &MineField, fill_random: Function) -> Result<Game, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreGame::from_mine_field(field.inner.clone(), entropy)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Like `from_mine_field`, bounding board sampling to `timeout_ms` milliseconds.
+    pub fn from_mine_field_with_timeout(
+        field: &MineField,
+        timeout_ms: f64,
+        fill_random: Function,
+    ) -> Result<Game, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreGame::from_mine_field_with_timeout(field.inner.clone(), dur, entropy)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Like `from_mine_field`, governed by `options`.
+    pub fn from_mine_field_with_options(
+        field: &MineField,
+        options: &SolveOptions,
+        fill_random: Function,
+    ) -> Result<Game, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        CoreGame::from_mine_field_with_options(field.inner.clone(), options.inner, entropy)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
     /// Creates a [`Game`] from an existing [`Board`] and immediately exposes `exposed` coordinates
     /// on its [`MineField`].
     pub fn from_board_with_exposed(board: Board, exposed: Vec<Point>) -> Result<Game, JsError> {

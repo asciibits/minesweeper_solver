@@ -121,6 +121,69 @@ impl Game {
         }
     }
 
+    /// Creates a [`Game`] from an existing [`MineField`] by sampling a consistent backing
+    /// [`Board`] via [`MineField::sample_board`] and preserving all currently opened/known cells.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{CellValue, Game, MineField, Point};
+    /// let field = MineField::from_spec("mines: 1\n1..\n...");
+    /// let game = Game::from_mine_field(field, 1u64).unwrap();
+    /// assert_eq!(game.board().mine_count(), 1);
+    /// assert_eq!(game.mine_field().cell(Point::new(0, 0)).value, CellValue::Opened(1));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::Unsatisfiable`] if no valid board satisfies `field`.
+    pub fn from_mine_field(
+        field: MineField,
+        entropy: impl EntropySource,
+    ) -> Result<Self, SolverError> {
+        Self::from_mine_field_with_options(field, SolveOptions::new(), entropy)
+    }
+
+    /// Like [`Game::from_mine_field`], bounding board sampling to `timeout`.
+    pub fn from_mine_field_with_timeout(
+        field: MineField,
+        timeout: Duration,
+        entropy: impl EntropySource,
+    ) -> Result<Self, SolverError> {
+        Self::from_mine_field_with_options(
+            field,
+            SolveOptions::new().with_max_duration(timeout),
+            entropy,
+        )
+    }
+
+    /// Like [`Game::from_mine_field`], governed by `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::Unsatisfiable`] if no valid board satisfies `field`, or
+    /// [`SolverError::BudgetExhausted`] if `options` stops sampling before a board is found.
+    pub fn from_mine_field_with_options(
+        mut field: MineField,
+        options: SolveOptions,
+        entropy: impl EntropySource,
+    ) -> Result<Self, SolverError> {
+        let board = field.sample_board_with_options(options, entropy)?;
+        let mut game = Self::from_board(board);
+        let revealed: Vec<Point> = field
+            .dimensions()
+            .points()
+            .filter(|&pt| {
+                matches!(
+                    field.cell(pt).value,
+                    UserCellValue::Opened(_) | UserCellValue::Mine
+                )
+            })
+            .collect();
+        game.expose_points(revealed);
+        Ok(game)
+    }
+
     /// Creates a [`Game`] of dimensions `width` × `height` with mines placed at `mines`.
     ///
     /// All cells in the underlying [`MineField`] start as [`crate::CellValue::Unknown`].
@@ -1731,5 +1794,36 @@ mod tests {
             Err(SolverError::Unsatisfiable)
         );
         assert!(forced_game.board().is_mine(Point::new(1, 0)));
+    }
+
+    #[test]
+    fn test_game_from_mine_field() {
+        let field = MineField::from_spec(
+            "mines: 2
+             1@..
+             *...",
+        );
+        let game = Game::from_mine_field_with_timeout(field, Duration::from_secs(1), 5u64).unwrap();
+        assert_eq!(game.board().mine_count(), 2);
+        assert!(game.board().is_wall(Point::new(1, 0)));
+        assert!(game.board().is_mine(Point::new(0, 1)));
+        assert_eq!(
+            game.mine_field().cell(Point::new(0, 0)).value,
+            UserCellValue::Opened(1)
+        );
+        assert_eq!(
+            game.mine_field().cell(Point::new(0, 1)).value,
+            UserCellValue::Mine
+        );
+        assert_eq!(
+            game.mine_field().cell(Point::new(2, 0)).value,
+            UserCellValue::Unknown
+        );
+
+        let invalid = MineField::from_spec("*1*");
+        assert!(matches!(
+            Game::from_mine_field(invalid, 1u64),
+            Err(SolverError::Unsatisfiable)
+        ));
     }
 }
