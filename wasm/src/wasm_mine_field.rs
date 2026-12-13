@@ -27,9 +27,10 @@ impl EasiestHint {
         self.inner.point.into()
     }
 
-    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell.
-    pub fn level(&self) -> DifficultyLevel {
-        self.inner.level.into()
+    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `undefined` when
+    /// `Game.easiest_hint()` fell back to a probability-based guess.
+    pub fn level(&self) -> Option<DifficultyLevel> {
+        self.inner.level.map(Into::into)
     }
 }
 
@@ -263,13 +264,6 @@ macro_rules! impl_mine_field_methods {
             pub fn best_guess_fast(&self) -> Option<Point> {
                 self.$accessor().best_guess_fast().map(Into::into)
             }
-
-            /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`] bottleneck)
-            /// to emulate real human deduction solving, or `undefined` if a guess is required.
-            /// Prefer `Game.hint()` / `best_guess_fast()` when performance is important.
-            pub fn easiest_hint(&self) -> Option<EasiestHint> {
-                self.$accessor().easiest_hint().map(Into::into)
-            }
         }
     };
 }
@@ -327,6 +321,13 @@ impl MineField {
     /// Formats the field state as an ASCII spec string.
     pub fn to_spec(&self) -> String {
         self.inner.to_string()
+    }
+
+    /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`] bottleneck)
+    /// to emulate real human deduction solving, or `undefined` if a guess is required.
+    /// Prefer `Game.hint()` / `best_guess_fast()` when performance is important.
+    pub fn easiest_hint(&self) -> Option<EasiestHint> {
+        self.inner.easiest_hint().map(Into::into)
     }
 }
 

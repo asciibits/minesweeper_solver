@@ -698,7 +698,7 @@ impl MineField {
         if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
             return Some(EasiestHint {
                 point,
-                level: DifficultyLevel::Basic,
+                level: Some(DifficultyLevel::Basic),
             });
         }
 
@@ -709,7 +709,7 @@ impl MineField {
         if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
             return Some(EasiestHint {
                 point,
-                level: DifficultyLevel::Pair,
+                level: Some(DifficultyLevel::Pair),
             });
         }
 
@@ -727,14 +727,20 @@ impl MineField {
                 if prefix.found_safe
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
-                    return Some(EasiestHint { point, level });
+                    return Some(EasiestHint {
+                        point,
+                        level: Some(level),
+                    });
                 }
                 let (found_cleared, made_progress) =
                     scratch.solve_complete_up_to_level(level, &mut budget);
                 if found_cleared
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
-                    return Some(EasiestHint { point, level });
+                    return Some(EasiestHint {
+                        point,
+                        level: Some(level),
+                    });
                 }
                 if !made_progress {
                     break;
@@ -790,8 +796,9 @@ impl MineField {
 pub struct EasiestHint {
     /// Coordinate of the deduced safe cell to open.
     pub point: Point,
-    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell.
-    pub level: DifficultyLevel,
+    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `None` when
+    /// [`Game::easiest_hint`](crate::Game::easiest_hint) fell back to a probability-based guess.
+    pub level: Option<DifficultyLevel>,
 }
 
 impl MineField {
@@ -7727,7 +7734,7 @@ mod tests {
         // Solve to cache inferences first.
         assert!(cascade.solve());
         let hint = cascade.easiest_hint().expect("cascade safe cell");
-        assert_eq!(hint.level, DifficultyLevel::Pair);
+        assert_eq!(hint.level, Some(DifficultyLevel::Pair));
 
         // 2. Two independent components: left component requires TripleLinear (`1.@.1 / @.3.@ /
         //    ...` Wait: `1.1` has Pair, whereas `1.@.1`? Use `Basic` vs `Pair` or `TripleLinear` vs
@@ -7739,7 +7746,7 @@ mod tests {
         );
         assert!(mixed.solve());
         let hint = mixed.easiest_hint().expect("basic deduction exists");
-        assert_eq!(hint.level, DifficultyLevel::Basic);
+        assert_eq!(hint.level, Some(DifficultyLevel::Basic));
         assert_eq!(hint.point, Point::new(6, 0));
 
         // 3. Ambiguous board requiring a guess returns `None`.

@@ -5,8 +5,8 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    BoardConfig, Dimensions, EasiestHint, EntropySource, InferredValue, MineField, Point,
-    StartConstraint,
+    BoardConfig, Dimensions, EasiestHint, EntropySource, InferredValue, LevelGranularity,
+    MineField, Point, SolveOptions, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
     options::SolverError,
@@ -637,22 +637,27 @@ impl Game {
     }
 
     /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`](crate::DifficultyLevel)
-    /// bottleneck from the currently visible board), or `None` if a guess is required.
+    /// bottleneck from the currently visible board) with `level: Some(level)`, or calculates
+    /// probabilities (with [`LevelGranularity::Detailed`](LevelGranularity::Detailed)) and
+    /// falls back to the safest non-mine guess with `level: None`.
     ///
     /// Use this when emulating real human deduction solving (e.g., interactive UI hints that should
     /// highlight the lowest-level unlocking move across cascades). Prefer [`Game::hint`] when
     /// performance is important, as `easiest_hint` clones visible state and runs level-capped
     /// iterative deepening from scratch.
-    pub fn easiest_hint(&self) -> Option<EasiestHint> {
-        self.field
+    pub fn easiest_hint(&mut self) -> Option<EasiestHint> {
+        if let Some(hint) = self
+            .field
             .easiest_hint_with_predicate(|pt| !self.board.is_mine(pt))
-    }
-
-    /// Returns the easiest logical safe cell if one exists (to emulate human deduction solving), or
-    /// falls back to [`Game::hint`] when a guess is required. Prefer [`Game::hint`] when
-    /// performance is important.
-    pub fn hint_easiest(&self) -> Option<Point> {
-        self.easiest_hint().map(|h| h.point).or_else(|| self.hint())
+        {
+            return Some(hint);
+        }
+        self.field.calculate_probabilities_with_options(
+            SolveOptions::new().with_level_granularity(LevelGranularity::Detailed),
+        );
+        self.field
+            .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
+            .map(|point| EasiestHint { point, level: None })
     }
 }
 

@@ -208,10 +208,11 @@ impl Game {
         self.inner.hint().map(Into::into)
     }
 
-    /// Returns the easiest logical safe cell if one exists (to emulate real human deduction
-    /// solving), or falls back to `hint()`. Prefer `hint()` when performance is important.
-    pub fn hint_easiest(&self) -> Option<Point> {
-        self.inner.hint_easiest().map(Into::into)
+    /// Returns the easiest logical safe deduction (`level` set), or calculates probabilities and
+    /// falls back to the safest non-mine guess (`level` is `undefined`).
+    /// Prefer `hint()` when performance is important.
+    pub fn easiest_hint(&mut self) -> Option<EasiestHint> {
+        self.inner.easiest_hint().map(Into::into)
     }
 
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.
