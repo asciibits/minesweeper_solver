@@ -1,6 +1,6 @@
 use minesweeper_solver::{
     BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, EasiestHint as CoreEasiestHint,
-    MineField as CoreMineField, Point as CorePoint,
+    HintKind as CoreHintKind, MineField as CoreMineField, Point as CorePoint,
 };
 use wasm_bindgen::prelude::*;
 
@@ -15,7 +15,7 @@ use crate::{
 /// Safest-to-find logical deduction returned by `MineField.easiest_hint()` and
 /// `Game.easiest_hint()`.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EasiestHint {
     inner: CoreEasiestHint,
 }
@@ -27,10 +27,28 @@ impl EasiestHint {
         self.inner.point.into()
     }
 
+    /// Returns `true` if this hint is backed by a logical deduction, or `false` if it is a
+    /// probabilistic fallback guess.
+    pub fn is_logical(&self) -> bool {
+        matches!(self.inner.kind, CoreHintKind::Logical(_))
+    }
+
     /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `undefined` when
     /// `Game.easiest_hint()` fell back to a probability-based guess.
     pub fn level(&self) -> Option<DifficultyLevel> {
-        self.inner.level.map(Into::into)
+        match self.inner.kind {
+            CoreHintKind::Logical(level) => Some(level.into()),
+            CoreHintKind::Probabilistic(_) => None,
+        }
+    }
+
+    /// Mine probability of the cell when `Game.easiest_hint()` fell back to a probabilistic guess,
+    /// or `undefined` for logical deductions.
+    pub fn probability(&self) -> Option<f64> {
+        match self.inner.kind {
+            CoreHintKind::Logical(_) => None,
+            CoreHintKind::Probabilistic(prob) => prob.value(),
+        }
     }
 }
 

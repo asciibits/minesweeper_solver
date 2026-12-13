@@ -698,7 +698,7 @@ impl MineField {
         if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
             return Some(EasiestHint {
                 point,
-                level: Some(DifficultyLevel::Basic),
+                kind: HintKind::Logical(DifficultyLevel::Basic),
             });
         }
 
@@ -709,7 +709,7 @@ impl MineField {
         if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
             return Some(EasiestHint {
                 point,
-                level: Some(DifficultyLevel::Pair),
+                kind: HintKind::Logical(DifficultyLevel::Pair),
             });
         }
 
@@ -729,7 +729,7 @@ impl MineField {
                 {
                     return Some(EasiestHint {
                         point,
-                        level: Some(level),
+                        kind: HintKind::Logical(level),
                     });
                 }
                 let (found_cleared, made_progress) =
@@ -739,7 +739,7 @@ impl MineField {
                 {
                     return Some(EasiestHint {
                         point,
-                        level: Some(level),
+                        kind: HintKind::Logical(level),
                     });
                 }
                 if !made_progress {
@@ -790,15 +790,24 @@ impl MineField {
     }
 }
 
-/// Safest-to-find logical deduction returned by [`MineField::easiest_hint`] and
+/// Reason behind an [`EasiestHint`] recommendation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HintKind {
+    /// Cell is logically guaranteed safe at this lowest [`DifficultyLevel`] bottleneck.
+    Logical(DifficultyLevel),
+    /// No logical safe deduction exists; cell is a probabilistic fallback guess.
+    Probabilistic(CellProbability),
+}
+
+/// Safest-to-find hint returned by [`MineField::easiest_hint`] and
 /// [`Game::easiest_hint`](crate::Game::easiest_hint).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EasiestHint {
-    /// Coordinate of the deduced safe cell to open.
+    /// Coordinate of the cell to open.
     pub point: Point,
-    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `None` when
-    /// [`Game::easiest_hint`](crate::Game::easiest_hint) fell back to a probability-based guess.
-    pub level: Option<DifficultyLevel>,
+    /// Why this cell was chosen (either a logical [`DifficultyLevel`] or a fallback
+    /// [`CellProbability`]).
+    pub kind: HintKind,
 }
 
 impl MineField {
@@ -7734,7 +7743,7 @@ mod tests {
         // Solve to cache inferences first.
         assert!(cascade.solve());
         let hint = cascade.easiest_hint().expect("cascade safe cell");
-        assert_eq!(hint.level, Some(DifficultyLevel::Pair));
+        assert_eq!(hint.kind, HintKind::Logical(DifficultyLevel::Pair));
 
         // 2. Two independent components: left component requires TripleLinear (`1.@.1 / @.3.@ /
         //    ...` Wait: `1.1` has Pair, whereas `1.@.1`? Use `Basic` vs `Pair` or `TripleLinear` vs
@@ -7746,7 +7755,7 @@ mod tests {
         );
         assert!(mixed.solve());
         let hint = mixed.easiest_hint().expect("basic deduction exists");
-        assert_eq!(hint.level, Some(DifficultyLevel::Basic));
+        assert_eq!(hint.kind, HintKind::Logical(DifficultyLevel::Basic));
         assert_eq!(hint.point, Point::new(6, 0));
 
         // 3. Ambiguous board requiring a guess returns `None`.

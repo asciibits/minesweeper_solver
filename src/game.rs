@@ -5,7 +5,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    BoardConfig, Dimensions, EasiestHint, EntropySource, InferredValue, LevelGranularity,
+    BoardConfig, Dimensions, EasiestHint, EntropySource, HintKind, InferredValue, LevelGranularity,
     MineField, Point, SolveOptions, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
@@ -657,7 +657,10 @@ impl Game {
         );
         self.field
             .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
-            .map(|point| EasiestHint { point, level: None })
+            .map(|point| EasiestHint {
+                point,
+                kind: HintKind::Probabilistic(self.field.cell_probability(point)),
+            })
     }
 }
 
