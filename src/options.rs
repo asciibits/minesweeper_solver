@@ -556,6 +556,10 @@ pub enum SolverError {
         /// Human-readable description of the parse or validation failure.
         message: String,
     },
+    /// No valid board satisfies the current mine field constraints.
+    Unsatisfiable,
+    /// The solver exhausted its configured work or time budget before completing.
+    BudgetExhausted,
 }
 
 impl fmt::Display for SolverError {
@@ -607,6 +611,12 @@ impl fmt::Display for SolverError {
                 "The opened cell count ({count}) at {p} must be in 0..=8."
             ),
             SolverError::InvalidSpec { message } => f.write_str(message),
+            SolverError::Unsatisfiable => {
+                f.write_str("No valid board satisfies the current mine field constraints.")
+            }
+            SolverError::BudgetExhausted => {
+                f.write_str("The solver exceeded its work or time budget before completing.")
+            }
         }
     }
 }

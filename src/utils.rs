@@ -45,6 +45,68 @@ pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Returns a uniform integer in `0..bound` (returns `0` when `bound <= 1`).
+#[inline]
+pub(crate) fn next_usize_below(entropy: &mut impl EntropySource, bound: usize) -> usize {
+    if bound <= 1 {
+        return 0;
+    }
+    let b = bound as u64;
+    let zone = u64::MAX - (u64::MAX % b);
+    loop {
+        let r = entropy.next_u64();
+        if r < zone {
+            return (r % b) as usize;
+        }
+    }
+}
+
+/// Returns a uniform 128-bit integer in `0..bound` (returns `0` when `bound <= 1`).
+#[inline]
+pub(crate) fn next_u128_below(entropy: &mut impl EntropySource, bound: u128) -> u128 {
+    if bound <= 1 {
+        return 0;
+    }
+    if bound <= u64::MAX as u128 {
+        let b = bound as u64;
+        let zone = u64::MAX - (u64::MAX % b);
+        loop {
+            let r = entropy.next_u64();
+            if r < zone {
+                return (r % b) as u128;
+            }
+        }
+    }
+    let zone = u128::MAX - (u128::MAX % bound);
+    loop {
+        let r = (u128::from(entropy.next_u64()) << 64) | u128::from(entropy.next_u64());
+        if r < zone {
+            return r % bound;
+        }
+    }
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)`.
+#[inline]
+pub(crate) fn next_f64_unit(entropy: &mut impl EntropySource) -> f64 {
+    ((entropy.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Partially Fisher-Yates shuffles `items` so the first `k` elements are a uniform sample
+/// without replacement.
+pub(crate) fn sample_k_in_place<'a, T: Copy>(
+    items: &'a mut [T],
+    k: usize,
+    entropy: &mut impl EntropySource,
+) -> &'a [T] {
+    let take = k.min(items.len());
+    for i in 0..take {
+        let j = i + next_usize_below(entropy, items.len() - i);
+        items.swap(i, j);
+    }
+    &items[..take]
+}
+
 /// Starting-position constraint for random board generation and hunting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StartConstraint {

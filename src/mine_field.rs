@@ -13,8 +13,8 @@ use crate::cell::NeighborSets;
 #[cfg(any(debug_assertions, test, feature = "metrics"))]
 use crate::metrics::GameOutcome;
 use crate::{
-    BoardConfig, CellProbability, Dimensions, FrontierCell, InferredValue, LevelGranularity,
-    SolveDepth, SolveOptions, SolveOutcome, SolverError,
+    Board, BoardConfig, CellProbability, Dimensions, EntropySource, FrontierCell, InferredValue,
+    LevelGranularity, SolveDepth, SolveOptions, SolveOutcome, SolverError,
     cell::{
         BoardCell, Cell, CellIdx, CellValue, DifficultyLevel, FlagMask, GuardedQueue, IndexedCell,
         IndexedCellValue, InferenceStats, UserCell, UserCellValue, cell_idx, coordinates,
@@ -28,7 +28,10 @@ use crate::{
     partition::{
         Partition, PartitionForcedOutcome, PartitionId, PartitionMap, PartitionSolveOutcome,
     },
-    probability::{ExactGlobalOutcome, populate_exact_probabilities},
+    probability::{
+        ExactGlobalOutcome, populate_exact_probabilities, sample_exact_partition_mine_counts,
+    },
+    utils::{next_f64_unit, sample_k_in_place},
 };
 
 /// Represents the current visible state of an in-progress Minesweeper game, along with deduced
@@ -1515,6 +1518,333 @@ impl MineField {
             skipped_too_large,
             has_safe_cell,
         )
+    }
+
+    /// Samples a random valid [`Board`] consistent with all visible clues, walls, and optional
+    /// [`MineField::mine_count`] on this [`MineField`].
+    ///
+    /// When all frontier partitions complete exhaustively, draws an exact uniform sample across
+    /// all valid global layouts; if a partition exceeds `128` cells, falls back to randomized
+    /// backtracking with unit propagation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{CellValue, MineField, Point};
+    /// let mut field = MineField::from_spec("mines: 1\n1..\n...");
+    /// let board = field.sample_board(1u64).unwrap();
+    /// assert_eq!(board.mine_count(), 1);
+    /// assert_eq!(board.cell_value(Point::new(0, 0)), CellValue::Opened(1));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::Unsatisfiable`] if no valid board satisfies the current clues and
+    /// mine count.
+    pub fn sample_board(&mut self, entropy: impl EntropySource) -> Result<Board, SolverError> {
+        self.sample_board_with_options(SolveOptions::new(), entropy)
+    }
+
+    /// Like [`MineField::sample_board`], bounding solving and sampling to `timeout`.
+    pub fn sample_board_with_timeout(
+        &mut self,
+        timeout: Duration,
+        entropy: impl EntropySource,
+    ) -> Result<Board, SolverError> {
+        self.sample_board_with_options(SolveOptions::new().with_max_duration(timeout), entropy)
+    }
+
+    /// Like [`MineField::sample_board`], governed by `options` (`max_duration`, `max_work`, and
+    /// `fallback_density` are honored).
+    ///
+    /// Allocates up to `70%` of any configured work or duration budget to exhaustive partition
+    /// solving, reserving `30%` (plus any unused portion) so sampling or heuristic fallback can
+    /// still complete if exact counting interrupts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::Unsatisfiable`] if no valid board exists, or
+    /// [`SolverError::BudgetExhausted`] if `options` stops execution before a valid board is
+    /// found.
+    pub fn sample_board_with_options(
+        &mut self,
+        options: SolveOptions,
+        mut entropy: impl EntropySource,
+    ) -> Result<Board, SolverError> {
+        let solve_opts = options
+            .normalize()
+            .with_solve_depth(SolveDepth::Complete)
+            .with_return_early(false);
+        let mut total_budget = SolveBudget::from_options(solve_opts);
+
+        let mut primary_opts = solve_opts;
+        if let Some(work) = solve_opts.max_work() {
+            let reserved = work.saturating_mul(30) / 100;
+            primary_opts = primary_opts.with_max_work(work - reserved);
+        }
+        if let Some(dur) = solve_opts.max_duration() {
+            let reserved = dur.mul_f64(0.30);
+            primary_opts = primary_opts.with_max_duration(dur.saturating_sub(reserved));
+        }
+
+        let outcome = self.solve_with_options(primary_opts);
+        if let Some(primary_work) = primary_opts.max_work() {
+            let consumed = primary_work.saturating_sub(outcome.remaining_work().unwrap_or(0));
+            total_budget.consume_work(consumed);
+        }
+
+        if self.invalid_cells().next().is_some() {
+            return Err(SolverError::Unsatisfiable);
+        }
+        if let Some(total_mines) = self.mine_count {
+            let known = self.known_mine_count as usize;
+            let unks = self.unknown_count as usize;
+            let total = total_mines as usize;
+            if known > total || known + unks < total {
+                return Err(SolverError::Unsatisfiable);
+            }
+        }
+
+        if (!self.basic_queue.is_empty()
+            || !self.subset_queue.is_empty()
+            || !self.partition_dirty_queue.is_empty())
+            && total_budget.check_exhausted()
+        {
+            return Err(SolverError::BudgetExhausted);
+        }
+
+        let had_global = !self.global_inferred.is_empty();
+        if had_global {
+            self.clear_global_inferred();
+        }
+        if !self.partition_dirty_queue.is_empty() {
+            self.partition();
+        }
+
+        let res =
+            self.sample_board_core(solve_opts.fallback_density, &mut total_budget, &mut entropy);
+        if had_global {
+            self.populate_global_outcome(
+                solve_opts.fallback_density,
+                None,
+                DifficultyLevel::Complex,
+            );
+            self.compact_inferred_lists();
+        }
+        res
+    }
+
+    fn sample_board_core(
+        &mut self,
+        fallback_density: f64,
+        budget: &mut SolveBudget,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Board, SolverError> {
+        if self.invalid_cells().next().is_some() {
+            return Err(SolverError::Unsatisfiable);
+        }
+
+        let mut is_mine = vec![false; self.cells.len()];
+        let mut walls = Vec::with_capacity(self.wall_count as usize);
+        let mut exterior_unknowns = Vec::new();
+        for pt in self.dimensions().points() {
+            let idx = self.cell_idx(pt);
+            let cell = self.cells[idx];
+            if cell.value.is_wall() {
+                walls.push(pt);
+            } else if cell.value.is_mine() {
+                is_mine[idx.val() as usize] = true;
+            } else if cell.value.is_unknown()
+                && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
+            {
+                exterior_unknowns.push(idx);
+            }
+        }
+
+        let estimated_density = if let Some(total_mines) = self.mine_count {
+            if self.unknown_count > 0 {
+                ((total_mines as f64 - self.known_mine_count as f64) / self.unknown_count as f64)
+                    .clamp(0.0, 1.0)
+            } else {
+                DEFAULT_MINE_DENSITY
+            }
+        } else {
+            normalize_fallback_density(fallback_density)
+        };
+
+        let all_complete = self.partitions.values().all(|p| p.stats().is_some());
+        let mut partitions = std::mem::take(&mut self.partitions);
+
+        let sample_res: Result<(), SolverError> = (|| {
+            match (self.mine_count, all_complete) {
+                (Some(total_mines), true) => {
+                    let rem = total_mines as i64 - self.known_mine_count as i64;
+                    let part_refs: Vec<(PartitionId, &Partition)> = partitions.iter().collect();
+                    let (targets, ext_mines) = sample_exact_partition_mine_counts(
+                        &part_refs,
+                        &self.cells,
+                        rem,
+                        exterior_unknowns.len(),
+                        entropy,
+                    )?;
+                    for (pid, target_m) in targets {
+                        let p = partitions.get_mut(&pid).unwrap();
+                        let mines = p.sample_for_mine_count(
+                            &self.cells,
+                            &self.neighbor_offsets,
+                            self.width_with_border,
+                            target_m,
+                            budget,
+                            entropy,
+                        )?;
+                        for idx in mines {
+                            is_mine[idx.val() as usize] = true;
+                        }
+                    }
+                    for &idx in sample_k_in_place(&mut exterior_unknowns, ext_mines, entropy) {
+                        is_mine[idx.val() as usize] = true;
+                    }
+                }
+                (Some(total_mines), false) => {
+                    let mut rem = (total_mines as usize)
+                        .checked_sub(self.known_mine_count as usize)
+                        .ok_or(SolverError::Unsatisfiable)?;
+                    let ext_len = exterior_unknowns.len();
+                    let mut solved_pids = Vec::new();
+                    let mut unsolved_pids = Vec::new();
+                    let mut total_unsolved_unks = 0usize;
+                    for (pid, p) in partitions.iter() {
+                        if p.stats().is_some() {
+                            solved_pids.push((pid, p.unknown_count(&self.cells)));
+                        } else {
+                            let u = p.unknown_count(&self.cells);
+                            total_unsolved_unks += u;
+                            unsolved_pids.push((pid, u));
+                        }
+                    }
+                    let solved_total_unks: usize = solved_pids.iter().map(|&(_, u)| u).sum();
+                    let mut rem_solved_unks = solved_total_unks;
+                    for (pid, p_unk) in solved_pids {
+                        rem_solved_unks -= p_unk;
+                        let other_cap = rem_solved_unks + total_unsolved_unks + ext_len;
+                        let min_unflagged = rem.saturating_sub(other_cap);
+                        let max_unflagged = rem.min(p_unk);
+                        let p = partitions.get_mut(&pid).unwrap();
+                        let (target_m, unflagged_picked) = {
+                            let stats = p.stats().unwrap();
+                            let (flagged, _) = stats.flagged_and_unknown_counts(&self.cells);
+                            let min_total = min_unflagged + usize::from(flagged);
+                            let max_total = max_unflagged + usize::from(flagged);
+                            let target = stats
+                                .sample_density_mine_count(
+                                    &self.cells,
+                                    estimated_density,
+                                    min_total,
+                                    max_total,
+                                    entropy,
+                                )
+                                .ok_or(SolverError::Unsatisfiable)?;
+                            (target, usize::from(target) - usize::from(flagged))
+                        };
+                        let mines = p.sample_for_mine_count(
+                            &self.cells,
+                            &self.neighbor_offsets,
+                            self.width_with_border,
+                            target_m,
+                            budget,
+                            entropy,
+                        )?;
+                        for idx in mines {
+                            is_mine[idx.val() as usize] = true;
+                        }
+                        rem -= unflagged_picked;
+                    }
+
+                    let mut rem_unsolved_unks = total_unsolved_unks;
+                    for (pid, p_unk) in unsolved_pids {
+                        rem_unsolved_unks -= p_unk;
+                        let other_cap = rem_unsolved_unks + ext_len;
+                        let min_m = rem.saturating_sub(other_cap);
+                        let max_m = rem.min(p_unk);
+                        let p = partitions.get_mut(&pid).unwrap();
+                        let mines = p.sample_heuristic(
+                            &self.cells,
+                            &self.neighbor_offsets,
+                            self.width_with_border,
+                            min_m,
+                            max_m,
+                            estimated_density,
+                            budget,
+                            entropy,
+                        )?;
+                        rem -= mines.len();
+                        for idx in mines {
+                            is_mine[idx.val() as usize] = true;
+                        }
+                    }
+                    if rem > ext_len {
+                        return Err(SolverError::Unsatisfiable);
+                    }
+                    for &idx in sample_k_in_place(&mut exterior_unknowns, rem, entropy) {
+                        is_mine[idx.val() as usize] = true;
+                    }
+                }
+                (None, _) => {
+                    for p in partitions.values_mut() {
+                        let mines = if let Some(stats) = p.stats() {
+                            let target_m = stats
+                                .sample_density_mine_count(
+                                    &self.cells,
+                                    estimated_density,
+                                    0,
+                                    usize::MAX,
+                                    entropy,
+                                )
+                                .ok_or(SolverError::Unsatisfiable)?;
+                            p.sample_for_mine_count(
+                                &self.cells,
+                                &self.neighbor_offsets,
+                                self.width_with_border,
+                                target_m,
+                                budget,
+                                entropy,
+                            )?
+                        } else {
+                            let p_unk = p.unknown_count(&self.cells);
+                            p.sample_heuristic(
+                                &self.cells,
+                                &self.neighbor_offsets,
+                                self.width_with_border,
+                                0,
+                                p_unk,
+                                estimated_density,
+                                budget,
+                                entropy,
+                            )?
+                        };
+                        for idx in mines {
+                            is_mine[idx.val() as usize] = true;
+                        }
+                    }
+                    for &idx in &exterior_unknowns {
+                        if next_f64_unit(entropy) < estimated_density {
+                            is_mine[idx.val() as usize] = true;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        self.partitions = partitions;
+        sample_res?;
+
+        let mine_pts: Vec<Point> = self
+            .dimensions()
+            .points()
+            .filter(|&pt| is_mine[self.cell_idx(pt).val() as usize])
+            .collect();
+        Board::try_from_points_with_walls(self.dimensions(), mine_pts, walls)
     }
 
     pub(crate) fn calculate_probabilities_with_budget(
@@ -7856,5 +8186,95 @@ mod tests {
             field.best_guess_with_timeout(Duration::from_secs(1)),
             Some(Point::new(2, 0))
         );
+    }
+
+    #[test]
+    fn test_sample_board_exact_uniform_and_constraints() {
+        let mut field = MineField::from_spec(
+            "mines: 3
+             1@..
+             *...
+             ...1",
+        );
+        let mut distinct = std::collections::HashSet::new();
+        for seed in 1..=64u64 {
+            let board = field.sample_board(seed).unwrap();
+            assert_eq!(board.dimensions(), field.dimensions());
+            assert_eq!(board.mine_count(), 3);
+            assert!(board.is_wall(Point::new(1, 0)));
+            assert!(board.is_mine(Point::new(0, 1)));
+            assert_eq!(board.cell_value(Point::new(0, 0)), UserCellValue::Opened(1));
+            assert_eq!(board.cell_value(Point::new(3, 2)), UserCellValue::Opened(1));
+            let mines: Vec<Point> = board.mines().collect();
+            distinct.insert(mines);
+        }
+        assert!(distinct.len() > 5);
+
+        // Without global mine_count, still produces valid boards honoring clues and density.
+        let mut open_field = MineField::from_spec(
+            "1..
+             ...",
+        );
+        let board = open_field
+            .sample_board_with_options(
+                SolveOptions::new()
+                    .with_max_duration(Duration::from_secs(1))
+                    .with_fallback_density(0.25),
+                42u64,
+            )
+            .unwrap();
+        assert_eq!(board.cell_value(Point::new(0, 0)), UserCellValue::Opened(1));
+    }
+
+    #[test]
+    fn test_sample_board_errors_and_oversized_heuristic_fallback() {
+        let mut invalid = MineField::from_spec("*1*");
+        assert_eq!(invalid.sample_board(1u64), Err(SolverError::Unsatisfiable));
+
+        let mut impossible_count = MineField::from_spec(
+            "mines: 0
+             1.",
+        );
+        assert_eq!(
+            impossible_count.sample_board(1u64),
+            Err(SolverError::Unsatisfiable)
+        );
+
+        let mut timed_out = MineField::from_spec("1..\n...");
+        assert_eq!(
+            timed_out.sample_board_with_options(SolveOptions::new().with_max_work(0), 1u64),
+            Err(SolverError::BudgetExhausted)
+        );
+
+        // Oversized (>128 cell) partition falls back to randomized heuristic backtracking.
+        let width = 131usize;
+        let spec = format!("mines: 44\n{}\n{}", "1".repeat(width), ".".repeat(width));
+        let mut big = MineField::from_spec(&spec);
+        let board = big
+            .sample_board_with_timeout(Duration::from_secs(2), 99u64)
+            .unwrap();
+        assert_eq!(board.mine_count(), 44);
+        for x in 0..width as u32 {
+            assert_eq!(board.cell_value(Point::new(x, 0)), UserCellValue::Opened(1));
+        }
+
+        // Runaway 4-4-4 lattice interrupts exact partition solving at 70% of work budget,
+        // yet the reserved 30% allows heuristic fallback to succeed cleanly.
+        let mut runaway = MineField::from_spec(
+            ".......
+             .4.4.4.
+             .......
+             .4.4.4.
+             .......",
+        );
+        let runaway_board = runaway
+            .sample_board_with_options(SolveOptions::new().with_max_work(5_000), 17u64)
+            .unwrap();
+        for (x, y) in [(1, 1), (3, 1), (5, 1), (1, 3), (3, 3), (5, 3)] {
+            assert_eq!(
+                runaway_board.cell_value(Point::new(x, y)),
+                UserCellValue::Opened(4)
+            );
+        }
     }
 }

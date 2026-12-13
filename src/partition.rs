@@ -6,10 +6,10 @@ use std::{
 use crate::time::Instant;
 
 use crate::{
-    CellProbability,
+    CellProbability, EntropySource,
     bitset::{BitIndex, BitSet, BitWord, IndexBox, define_u8_idx},
     cell::{Cell, CellIdx, CellValue, IndexedNeighbors},
-    options::SolveBudget,
+    options::{SolveBudget, SolverError},
     partition::MineCountTallies::{U64, U128},
     priority_queue::{IndexedSolutionCount, SolutionCountQueue},
     utils::choose,
@@ -270,6 +270,441 @@ impl Partition {
         (outcome, steps_done)
     }
 
+    /// Samples a uniform random mine assignment for this partition conditioned on having exactly
+    /// `target_mines` mines, using weighted reservoir sampling across DFS leaves within `budget`.
+    pub(crate) fn sample_for_mine_count(
+        &mut self,
+        cells: &[Cell],
+        offsets: &[i32; 8],
+        width: u32,
+        target_mines: u16,
+        budget: &mut SolveBudget,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Vec<CellIdx>, SolverError> {
+        if self.opened_members.len() > 128 || self.unknown_members.len() > 128 {
+            let pre_flagged = self
+                .unknown_members
+                .iter()
+                .filter(|&&idx| cells[idx].value == CellValue::INF_MINE)
+                .count();
+            let rem_target = usize::from(target_mines)
+                .checked_sub(pre_flagged)
+                .ok_or(SolverError::Unsatisfiable)?;
+            return self.sample_heuristic(
+                cells, offsets, width, rem_target, rem_target, 0.5, budget, entropy,
+            );
+        }
+        if budget.check_exhausted() {
+            return Err(SolverError::BudgetExhausted);
+        }
+
+        let is_limited = budget.is_limited();
+        let work_limit = budget.remaining_work_limit();
+        let step_limit = if work_limit == u64::MAX {
+            u64::MAX
+        } else {
+            work_limit.div_ceil(WORK_PER_DFS_STEP)
+        };
+        let prior_forced = self.forced_cells.as_deref().unwrap_or(&[]);
+        let (res, steps_done, timed_out) = if self.opened_members.len() <= 64
+            && self.unknown_members.len() <= 64
+        {
+            let mut solver = BitSetPartitionSolver::<u64>::new(
+                cells,
+                offsets,
+                width,
+                &mut self.opened_members,
+                &self.unknown_members,
+                prior_forced,
+            );
+            if !is_limited {
+                solver.sample_partition::<false>(target_mines, step_limit, budget.deadline, entropy)
+            } else {
+                solver.sample_partition::<true>(target_mines, step_limit, budget.deadline, entropy)
+            }
+        } else {
+            let mut solver = BitSetPartitionSolver::<u128>::new(
+                cells,
+                offsets,
+                width,
+                &mut self.opened_members,
+                &self.unknown_members,
+                prior_forced,
+            );
+            if !is_limited {
+                solver.sample_partition::<false>(target_mines, step_limit, budget.deadline, entropy)
+            } else {
+                solver.sample_partition::<true>(target_mines, step_limit, budget.deadline, entropy)
+            }
+        };
+        budget.consume_work_only(steps_done.saturating_mul(WORK_PER_DFS_STEP));
+        if timed_out {
+            budget.mark_timed_out();
+        }
+        res
+    }
+
+    /// Fallback randomized backtracking + unit-propagation sampler supporting partitions of any
+    /// size within `budget`, returning sampled mine cells among currently `UNKNOWN` members whose
+    /// count lies in `min_new_mines..=max_new_mines`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_heuristic(
+        &self,
+        cells: &[Cell],
+        offsets: &[i32; 8],
+        width: u32,
+        min_new_mines: usize,
+        max_new_mines: usize,
+        mine_bias: f64,
+        budget: &mut SolveBudget,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Vec<CellIdx>, SolverError> {
+        let _ = width;
+        let mut active_unknowns: Vec<CellIdx> = self
+            .unknown_members
+            .iter()
+            .copied()
+            .filter(|&idx| cells[idx].value.is_unknown())
+            .collect();
+        active_unknowns.sort_unstable();
+
+        let min_rem = min_new_mines;
+        let max_rem = max_new_mines;
+        if min_rem > max_rem || min_rem > active_unknowns.len() {
+            return Err(SolverError::Unsatisfiable);
+        }
+
+        if active_unknowns.is_empty() {
+            for &opened_idx in self.opened_members.iter() {
+                if cells[opened_idx].remaining_mines() != 0 {
+                    return Err(SolverError::Unsatisfiable);
+                }
+            }
+            return Ok(Vec::new());
+        }
+
+        struct HeurClue {
+            rem: i32,
+            unk: i32,
+            neighbors: [usize; 8],
+            n_len: u8,
+        }
+
+        let mut clues = Vec::new();
+        let mut adj_clues = vec![Vec::<usize>::new(); active_unknowns.len()];
+        for &opened_idx in self.opened_members.iter() {
+            let cell = cells[opened_idx];
+            let rem = cell.remaining_mines();
+            let unk_mask = cell.neighbors.unknown();
+            if unk_mask.is_empty() {
+                if rem != 0 {
+                    return Err(SolverError::Unsatisfiable);
+                }
+                continue;
+            }
+            let mut neighbors = [0usize; 8];
+            let mut n_len = 0u8;
+            for unk_idx in opened_idx.neighbor_iter(offsets, unk_mask) {
+                let local = active_unknowns
+                    .binary_search(&unk_idx)
+                    .expect("partition opened neighbor must be active unknown");
+                neighbors[n_len as usize] = local;
+                n_len += 1;
+            }
+            let unk = n_len as i32;
+            let rem_i32 = i32::from(rem);
+            if rem_i32 < 0 || rem_i32 > unk {
+                return Err(SolverError::Unsatisfiable);
+            }
+            let clue_id = clues.len();
+            for &local in &neighbors[..n_len as usize] {
+                adj_clues[local].push(clue_id);
+            }
+            clues.push(HeurClue {
+                rem: rem_i32,
+                unk,
+                neighbors,
+                n_len,
+            });
+        }
+
+        let mut assign: Vec<Option<bool>> = vec![None; active_unknowns.len()];
+        let mut trail: Vec<usize> = Vec::with_capacity(active_unknowns.len());
+        let mut mines_placed: usize = 0;
+        let mut unassigned: usize = active_unknowns.len();
+        let mut prop_q: Vec<(usize, bool)> = Vec::new();
+
+        let assign_and_propagate = |seeds: &[(usize, bool)],
+                                    clues: &mut [HeurClue],
+                                    adj_clues: &[Vec<usize>],
+                                    assign: &mut [Option<bool>],
+                                    trail: &mut Vec<usize>,
+                                    mines_placed: &mut usize,
+                                    unassigned: &mut usize,
+                                    prop_q: &mut Vec<(usize, bool)>|
+         -> Result<(), ()> {
+            prop_q.clear();
+            prop_q.extend_from_slice(seeds);
+            while let Some((u, val)) = prop_q.pop() {
+                if let Some(prev) = assign[u] {
+                    if prev != val {
+                        return Err(());
+                    }
+                    continue;
+                }
+                assign[u] = Some(val);
+                trail.push(u);
+                *unassigned -= 1;
+                if val {
+                    *mines_placed += 1;
+                }
+                if *mines_placed > max_rem || *mines_placed + *unassigned < min_rem {
+                    return Err(());
+                }
+                for &cid in &adj_clues[u] {
+                    let clue = &mut clues[cid];
+                    clue.unk -= 1;
+                    if val {
+                        clue.rem -= 1;
+                    }
+                    if clue.rem < 0 || clue.rem > clue.unk {
+                        return Err(());
+                    }
+                    if clue.unk > 0 && (clue.rem == 0 || clue.rem == clue.unk) {
+                        let forced_val = clue.rem == clue.unk;
+                        for &nu in &clue.neighbors[..clue.n_len as usize] {
+                            if assign[nu].is_none() {
+                                prop_q.push((nu, forced_val));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let undo_to = |mark: usize,
+                       clues: &mut [HeurClue],
+                       adj_clues: &[Vec<usize>],
+                       assign: &mut [Option<bool>],
+                       trail: &mut Vec<usize>,
+                       mines_placed: &mut usize,
+                       unassigned: &mut usize| {
+            while trail.len() > mark {
+                let u = trail.pop().unwrap();
+                let val = assign[u].take().unwrap();
+                *unassigned += 1;
+                if val {
+                    *mines_placed -= 1;
+                }
+                for &cid in &adj_clues[u] {
+                    let clue = &mut clues[cid];
+                    clue.unk += 1;
+                    if val {
+                        clue.rem += 1;
+                    }
+                }
+            }
+        };
+
+        let mut initial_seeds = Vec::new();
+        for clue in &clues {
+            if clue.unk > 0 && (clue.rem == 0 || clue.rem == clue.unk) {
+                let forced = clue.rem == clue.unk;
+                for &nu in &clue.neighbors[..clue.n_len as usize] {
+                    initial_seeds.push((nu, forced));
+                }
+            }
+        }
+        if assign_and_propagate(
+            &initial_seeds,
+            &mut clues,
+            &adj_clues,
+            &mut assign,
+            &mut trail,
+            &mut mines_placed,
+            &mut unassigned,
+            &mut prop_q,
+        )
+        .is_err()
+        {
+            return Err(SolverError::Unsatisfiable);
+        }
+
+        struct Frame {
+            u: usize,
+            second_val: bool,
+            tried_second: bool,
+            mark: usize,
+        }
+
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut steps = 0u64;
+
+        loop {
+            if unassigned == 0 {
+                let ok = mines_placed >= min_rem
+                    && mines_placed <= max_rem
+                    && clues.iter().all(|c| c.rem == 0 && c.unk == 0);
+                if ok {
+                    let mut out = Vec::with_capacity(mines_placed);
+                    for (idx, val) in assign.iter().enumerate() {
+                        if *val == Some(true) {
+                            out.push(active_unknowns[idx]);
+                        }
+                    }
+                    return Ok(out);
+                }
+                // Fall through to backtrack.
+            } else {
+                if budget.check_exhausted() {
+                    return Err(SolverError::BudgetExhausted);
+                }
+                steps += 1;
+                if steps.is_multiple_of(64) {
+                    budget.consume_work(64 * WORK_PER_DFS_STEP);
+                    if budget.check_exhausted() {
+                        return Err(SolverError::BudgetExhausted);
+                    }
+                }
+
+                // MRV variable choice: pick an unassigned cell on the clue with smallest `unk > 0`.
+                let mut best_clue: Option<&HeurClue> = None;
+                for clue in &clues {
+                    if clue.unk > 0 && best_clue.is_none_or(|bc| clue.unk < bc.unk) {
+                        best_clue = Some(clue);
+                    }
+                }
+                let (chosen_u, local_p) = if let Some(clue) = best_clue {
+                    let mut cands = [0usize; 8];
+                    let mut len = 0usize;
+                    for &nu in &clue.neighbors[..clue.n_len as usize] {
+                        if assign[nu].is_none() {
+                            cands[len] = nu;
+                            len += 1;
+                        }
+                    }
+                    let pick = cands[crate::utils::next_usize_below(entropy, len)];
+                    let p = (clue.rem as f64 / clue.unk as f64).clamp(0.05, 0.95);
+                    (pick, p)
+                } else {
+                    let pick = assign
+                        .iter()
+                        .position(|a| a.is_none())
+                        .expect("unassigned > 0 guarantees an unassigned cell");
+                    (pick, mine_bias.clamp(0.05, 0.95))
+                };
+
+                let first_val = crate::utils::next_f64_unit(entropy) < local_p;
+                let mark = trail.len();
+                if assign_and_propagate(
+                    &[(chosen_u, first_val)],
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                    &mut prop_q,
+                )
+                .is_ok()
+                {
+                    stack.push(Frame {
+                        u: chosen_u,
+                        second_val: !first_val,
+                        tried_second: false,
+                        mark,
+                    });
+                    continue;
+                }
+                undo_to(
+                    mark,
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                );
+                if assign_and_propagate(
+                    &[(chosen_u, !first_val)],
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                    &mut prop_q,
+                )
+                .is_ok()
+                {
+                    stack.push(Frame {
+                        u: chosen_u,
+                        second_val: !first_val,
+                        tried_second: true,
+                        mark,
+                    });
+                    continue;
+                }
+                undo_to(
+                    mark,
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                );
+            }
+
+            // Backtrack to the most recent frame with an untried second branch.
+            let mut resumed = false;
+            while let Some(mut frame) = stack.pop() {
+                undo_to(
+                    frame.mark,
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                );
+                if frame.tried_second {
+                    continue;
+                }
+                frame.tried_second = true;
+                if assign_and_propagate(
+                    &[(frame.u, frame.second_val)],
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                    &mut prop_q,
+                )
+                .is_ok()
+                {
+                    stack.push(frame);
+                    resumed = true;
+                    break;
+                }
+                undo_to(
+                    frame.mark,
+                    &mut clues,
+                    &adj_clues,
+                    &mut assign,
+                    &mut trail,
+                    &mut mines_placed,
+                    &mut unassigned,
+                );
+            }
+            if !resumed {
+                return Err(SolverError::Unsatisfiable);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn solve(
         &mut self,
@@ -332,6 +767,7 @@ pub(crate) trait TallyCount:
 {
     fn div_assign_u8(&mut self, divisor: u8);
     fn into_f64(self) -> f64;
+    fn into_u128(self) -> u128;
     fn into_mine_count_tallies(tallies: Vec<(u16, PartitionStats<Self>)>) -> MineCountTallies;
 }
 
@@ -347,6 +783,11 @@ macro_rules! impl_tally_count {
                 #[inline]
                 fn into_f64(self) -> f64 {
                     self as f64
+                }
+
+                #[inline]
+                fn into_u128(self) -> u128 {
+                    self as u128
                 }
 
                 #[inline]
@@ -733,25 +1174,21 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         self.chunk_size = 0;
         self.budget_until_check = 0;
         self.timed_out = false;
-        self.solution_tallies.reserve(5);
+        let mut tallies = std::mem::take(&mut self.solution_tallies);
+        tallies.reserve(5);
         #[cfg(feature = "debug")]
         {
             eprintln!("Solving partition:\n{self:#}");
         }
-        let complete = self
-            .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE)
-            .is_continue();
-        let steps_done = if LIMITED
-            || cfg!(any(
-                debug_assertions,
-                test,
-                feature = "debug",
-                feature = "metrics"
-            )) {
-            self.steps_done + (self.chunk_size - self.budget_until_check)
-        } else {
-            0
+        let mut sink = TallySink {
+            tallies: &mut tallies,
+            unknown_len: self.unknown_len,
         };
+        let complete = self
+            .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE, &mut sink)
+            .is_continue();
+        let steps_done = self.count_steps_done::<LIMITED>();
+        self.solution_tallies = tallies;
         #[cfg(feature = "debug")]
         {
             eprintln!("Solved partition (complete={complete}, steps_done={steps_done}):\n{self:#}");
@@ -802,6 +1239,73 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             steps_done,
             self.timed_out,
         )
+    }
+
+    #[inline]
+    fn count_steps_done<const LIMITED: bool>(&self) -> u64 {
+        if LIMITED
+            || cfg!(any(
+                debug_assertions,
+                test,
+                feature = "debug",
+                feature = "metrics"
+            ))
+        {
+            self.steps_done + (self.chunk_size - self.budget_until_check)
+        } else {
+            0
+        }
+    }
+
+    fn sample_partition<const LIMITED: bool>(
+        &mut self,
+        target_mines: u16,
+        step_limit: u64,
+        deadline: Option<Instant>,
+        entropy: &mut impl EntropySource,
+    ) -> (Result<Vec<CellIdx>, SolverError>, u64, bool) {
+        self.step_limit = step_limit;
+        self.deadline = deadline;
+        self.steps_done = 0;
+        self.chunk_size = 0;
+        self.budget_until_check = 0;
+        self.timed_out = false;
+        let mut sink = SampleSink {
+            target_mines: u32::from(target_mines),
+            total_weight: 0,
+            chosen: BitSet::ZERO,
+            entropy,
+        };
+        let complete = self
+            .solve_helper::<LIMITED>(BitSet::ZERO, T::ONE, &mut sink)
+            .is_continue();
+        let steps_done = self.count_steps_done::<LIMITED>();
+        if sink.total_weight == 0 {
+            let err = if complete {
+                SolverError::Unsatisfiable
+            } else {
+                SolverError::BudgetExhausted
+            };
+            return (Err(err), steps_done, self.timed_out);
+        }
+
+        let chosen = sink.chosen;
+        let mut mines = Vec::with_capacity(target_mines as usize);
+        let unknown_slice = self.unknown_slice();
+        let mut scratch = [CellIdx::from(0); 8];
+        for raw_g in 0..self.group_count as usize {
+            let group = self.unknown_groups_buf.as_ref()[raw_g];
+            let k = (chosen & group.as_bitset()).len() as usize;
+            if k == 0 {
+                continue;
+            }
+            let start = group.start.index();
+            let len = group.len as usize;
+            scratch[..len].copy_from_slice(&unknown_slice[start..start + len]);
+            let picked = crate::utils::sample_k_in_place(&mut scratch[..len], k, entropy);
+            mines.extend_from_slice(picked);
+        }
+        (Ok(mines), steps_done, self.timed_out)
     }
 
     /// Runs witness-pruned DFS to identify all locally forced `CLEARED` / `INF_MINE` cells without
@@ -1151,7 +1655,11 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         &mut self,
         mut mines: BitSet<T, UnknownIdx>,
         multiplier: T,
+        sink: &mut impl LeafSink<T>,
     ) -> ControlFlow<()> {
+        if mines.len() as u32 > sink.max_mines() {
+            return ControlFlow::Continue(());
+        }
         let mut locked_empty = BitSet::<T, UnsolvedIdx>::ZERO;
         let (id, solution_count, unsolved, unknown_groups) = loop {
             if LIMITED {
@@ -1175,7 +1683,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             let Some(IndexedSolutionCount { id, solution_count }) =
                 self.ordered_by_solutions.pop_min()
             else {
-                self.record_tally(multiplier, mines);
+                sink.record(multiplier, mines);
                 for eid in locked_empty.iter() {
                     self.ordered_by_solutions.update(eid, 1);
                     self.opened_locked.clear_bit(eid);
@@ -1215,7 +1723,13 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                     mines |= self.group(group_idx).as_bitset();
                 }
             }
-            self.process_unique_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)?;
+            self.process_unique_solution::<LIMITED>(
+                siblings,
+                unknown_groups,
+                mines,
+                multiplier,
+                sink,
+            )?;
         } else if unknown_groups.len() == 1 {
             // single group: directly place the remaining mines into the one group
             let UnknownGroup { start, len } = self.group(unknown_groups.min_bit().unwrap());
@@ -1226,6 +1740,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 unknown_groups,
                 mines,
                 multiplier * T::from(solution_count),
+                sink,
             )?;
         } else {
             self.solve_multi_group_cell::<LIMITED>(
@@ -1234,6 +1749,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 remaining_mines,
                 mines,
                 multiplier,
+                sink,
             )?;
             self.restore_siblings(siblings);
         }
@@ -1291,6 +1807,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         remaining_mines: u8,
         mines: BitSet<T, UnknownIdx>,
         multiplier: T,
+        sink: &mut impl LeafSink<T>,
     ) -> ControlFlow<()> {
         let mut groups = [UnknownGroup::default(); 9];
         let mut group_len = 0;
@@ -1314,7 +1831,13 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             mines,
             multiplier,
             &mut |mines, multiplier: T| {
-                self.process_cell_solution::<LIMITED>(siblings, unknown_groups, mines, multiplier)
+                self.process_cell_solution::<LIMITED>(
+                    siblings,
+                    unknown_groups,
+                    mines,
+                    multiplier,
+                    sink,
+                )
             },
         )
     }
@@ -1388,6 +1911,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         modified_groups: BitSet<T, GroupIdx>,
         mines: BitSet<T, UnknownIdx>,
         multiplier: T,
+        sink: &mut impl LeafSink<T>,
     ) -> ControlFlow<()> {
         let mut applied = 0usize;
         for &s in siblings.iter() {
@@ -1419,7 +1943,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
             }
             applied += 1;
         }
-        let flow = self.solve_helper::<LIMITED>(mines, multiplier);
+        let flow = self.solve_helper::<LIMITED>(mines, multiplier, sink);
         self.restore_siblings(&siblings[..applied]);
         flow
     }
@@ -1432,6 +1956,7 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         modified_groups: BitSet<T, GroupIdx>,
         mines: BitSet<T, UnknownIdx>,
         multiplier: T,
+        sink: &mut impl LeafSink<T>,
     ) -> ControlFlow<()> {
         for &s in siblings.iter() {
             let sibling_groups = self.unsolved(s.id).unknown_groups & modified_groups;
@@ -1462,12 +1987,27 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
                 self.ordered_by_solutions.update(s.id, new_solution_count);
             }
         }
-        self.solve_helper::<LIMITED>(mines, multiplier)
+        self.solve_helper::<LIMITED>(mines, multiplier, sink)
+    }
+}
+
+trait LeafSink<T: BitWord> {
+    fn max_mines(&self) -> u32;
+    fn record(&mut self, count: T, mines: BitSet<T, UnknownIdx>);
+}
+
+struct TallySink<'a, T: BitWord> {
+    tallies: &'a mut Vec<(u16, PartitionStats<T>)>,
+    unknown_len: u8,
+}
+
+impl<T: BitWord + TallyCount> LeafSink<T> for TallySink<'_, T> {
+    #[inline]
+    fn max_mines(&self) -> u32 {
+        u32::MAX
     }
 
-    /// Adds `count` valid assignments matching `mines` into the mine-count tally bucket for
-    /// `mines.len()`.
-    fn record_tally(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
+    fn record(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
         let mine_count = mines.len() as u16;
         #[cfg(feature = "debug")]
         {
@@ -1478,26 +2018,51 @@ impl<T: BitWord + TallyCount> BitSetPartitionSolver<T> {
         }
 
         let tallies = self
-            .solution_tallies
+            .tallies
             .iter_mut()
             .find(|(mc, _)| *mc == mine_count)
             .map(|(_, tallies)| tallies);
         let tallies = if let Some(tallies) = tallies {
             tallies
         } else {
-            self.solution_tallies.push((
+            self.tallies.push((
                 mine_count,
                 PartitionStats {
                     n: T::ZERO,
                     cell_mine_tally: IndexBox::filled(T::ZERO, self.unknown_len as usize),
                 },
             ));
-            &mut self.solution_tallies.last_mut().unwrap().1
+            &mut self.tallies.last_mut().unwrap().1
         };
 
         tallies.n += count;
         for i in mines.iter() {
             tallies.cell_mine_tally[i] += count;
+        }
+    }
+}
+
+struct SampleSink<'a, T: BitWord, E: EntropySource> {
+    target_mines: u32,
+    total_weight: u128,
+    chosen: BitSet<T, UnknownIdx>,
+    entropy: &'a mut E,
+}
+
+impl<T: BitWord + TallyCount, E: EntropySource> LeafSink<T> for SampleSink<'_, T, E> {
+    #[inline]
+    fn max_mines(&self) -> u32 {
+        self.target_mines
+    }
+
+    fn record(&mut self, count: T, mines: BitSet<T, UnknownIdx>) {
+        if mines.len() as u32 != self.target_mines {
+            return;
+        }
+        let w = count.into_u128();
+        self.total_weight = self.total_weight.saturating_add(w);
+        if crate::utils::next_u128_below(self.entropy, self.total_weight) < w {
+            self.chosen = mines;
         }
     }
 }

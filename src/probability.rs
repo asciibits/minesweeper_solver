@@ -1,14 +1,17 @@
 //! Global and per-partition mine probability calculation utilities.
 
 use crate::{
+    EntropySource,
     bitset::IndexBox,
     cell::{Cell, CellIdx, CellValue},
     grid::Point,
     mine_field::DEFAULT_MINE_DENSITY,
+    options::SolverError,
     partition::{
         MineCountTallies::{U64, U128},
-        Partition, PartitionStats, PartitionStatsByMineCount, TallyCount, UnknownIdx,
+        Partition, PartitionId, PartitionStats, PartitionStatsByMineCount, TallyCount, UnknownIdx,
     },
+    utils::{next_f64_unit, next_usize_below},
 };
 
 /// Calculated mine probability state for a cell on a [`crate::MineField`].
@@ -277,6 +280,12 @@ impl PartitionStatsByMineCount {
             return;
         }
 
+        let weights = Self::density_bucket_weights(&buckets, density);
+
+        self.visit_weighted_probabilities(cells, &weights, false, visit);
+    }
+
+    fn density_bucket_weights(buckets: &[(usize, f64)], density: f64) -> Vec<f64> {
         let p = if density.is_nan() {
             DEFAULT_MINE_DENSITY
         } else {
@@ -292,7 +301,7 @@ impl PartitionStatsByMineCount {
             let log2_odds = (p / (1.0 - p)).log2();
             let mut max_log2 = f64::NEG_INFINITY;
             let mut log2s = Vec::with_capacity(buckets.len());
-            for &(m, n) in &buckets {
+            for &(m, n) in buckets {
                 if n <= 0.0 {
                     log2s.push(f64::NEG_INFINITY);
                     continue;
@@ -307,8 +316,35 @@ impl PartitionStatsByMineCount {
                 }
             }
         }
+        weights
+    }
 
-        self.visit_weighted_probabilities(cells, &weights, false, visit);
+    /// Samples a valid mine count for this partition weighted by `density` (clamped to
+    /// `min_total_mines..=max_total_mines` inclusive).
+    pub(crate) fn sample_density_mine_count(
+        &self,
+        cells: &[Cell],
+        density: f64,
+        min_total_mines: usize,
+        max_total_mines: usize,
+        entropy: &mut impl EntropySource,
+    ) -> Option<u16> {
+        let (flagged_count, _) = self.flagged_and_unknown_counts(cells);
+        let buckets = self.tally_buckets(flagged_count)?;
+        let flagged = usize::from(flagged_count);
+        let mut filtered = Vec::new();
+        for &(m, n) in &buckets {
+            let total_m = m + flagged;
+            if total_m >= min_total_mines && total_m <= max_total_mines {
+                filtered.push((m, n));
+            }
+        }
+        if filtered.is_empty() {
+            return None;
+        }
+        let weights = Self::density_bucket_weights(&filtered, density);
+        let idx = sample_weighted_index(&weights, entropy)?;
+        Some((filtered[idx].0 + flagged) as u16)
     }
 }
 
@@ -519,6 +555,87 @@ impl ProdNode {
             }
         }
     }
+
+    fn sample_leaf_sums(
+        &self,
+        target_sum: usize,
+        entropy: &mut impl EntropySource,
+        out: &mut [usize],
+    ) {
+        match &self.child {
+            ProdChild::Leaf(idx) => {
+                out[*idx] = target_sum;
+            }
+            ProdChild::Branch(left, right) => {
+                let lo = left.min_m.max(target_sum.saturating_sub(right.max_m));
+                let hi = left.max_m.min(target_sum.saturating_sub(right.min_m));
+                let mut candidates = Vec::with_capacity(hi.saturating_sub(lo) + 1);
+                let mut weights = Vec::with_capacity(hi.saturating_sub(lo) + 1);
+                for s_l in lo..=hi {
+                    let s_r = target_sum - s_l;
+                    if let (Some(c_l), Some(c_r)) = (left.poly.get(s_l), right.poly.get(s_r)) {
+                        candidates.push(s_l);
+                        weights.push(c_l * c_r);
+                    }
+                }
+                let chosen_idx = sample_weighted_index(&weights, entropy)
+                    .expect("supported ProdNode target_sum must have valid child split");
+                let s_l = candidates[chosen_idx];
+                left.sample_leaf_sums(s_l, entropy, out);
+                right.sample_leaf_sums(target_sum - s_l, entropy, out);
+            }
+        }
+    }
+}
+
+impl ProbPoly {
+    fn get(&self, m: usize) -> Option<f64> {
+        let idx = m.checked_sub(self.offset)?;
+        if idx < self.support.len() && self.support[idx] && self.coeffs[idx] > 0.0 {
+            Some(self.coeffs[idx])
+        } else {
+            None
+        }
+    }
+}
+
+fn sample_weighted_index(weights: &[f64], entropy: &mut impl EntropySource) -> Option<usize> {
+    let mut sum = 0.0f64;
+    let mut positive_count = 0usize;
+    let mut last_positive = 0usize;
+    for (i, &w) in weights.iter().enumerate() {
+        if w > 0.0 && w.is_finite() {
+            sum += w;
+            positive_count += 1;
+            last_positive = i;
+        }
+    }
+    if positive_count == 0 {
+        return None;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        let mut pick = next_usize_below(entropy, positive_count);
+        for (i, &w) in weights.iter().enumerate() {
+            if w > 0.0 && w.is_finite() {
+                if pick == 0 {
+                    return Some(i);
+                }
+                pick -= 1;
+            }
+        }
+        return Some(last_positive);
+    }
+    let threshold = next_f64_unit(entropy) * sum;
+    let mut acc = 0.0f64;
+    for (i, &w) in weights.iter().enumerate() {
+        if w > 0.0 && w.is_finite() {
+            acc += w;
+            if acc >= threshold {
+                return Some(i);
+            }
+        }
+    }
+    Some(last_positive)
 }
 
 pub(crate) struct ExactGlobalOutcome {
@@ -835,4 +952,108 @@ pub(crate) fn populate_exact_probabilities<'a>(
         forced_exterior_value,
         has_variable_partitions: true,
     })
+}
+
+/// Samples exact globally coupled partition mine counts `(partition_id, target_mines)` and the
+/// exact exterior mine count `ext_mines` uniformly across all valid global mine assignments.
+pub(crate) fn sample_exact_partition_mine_counts(
+    parts: &[(PartitionId, &Partition)],
+    cells: &[Cell],
+    remaining_mines_all_unknowns: i64,
+    exterior_unknowns: usize,
+    entropy: &mut impl EntropySource,
+) -> Result<(Vec<(PartitionId, u16)>, usize), SolverError> {
+    if remaining_mines_all_unknowns < 0 {
+        return Err(SolverError::Unsatisfiable);
+    }
+    let rem = remaining_mines_all_unknowns as usize;
+
+    let mut targets: Vec<(PartitionId, u16)> = Vec::with_capacity(parts.len());
+    let mut fixed_mines = 0usize;
+    let mut var_ids: Vec<(PartitionId, u16)> = Vec::new();
+    let mut var_polys: Vec<ProbPoly> = Vec::new();
+
+    for &(pid, partition) in parts {
+        let Some(stats) = partition.stats() else {
+            return Err(SolverError::Unsatisfiable);
+        };
+        let (flagged_count, unknown_count) = stats.flagged_and_unknown_counts(cells);
+        let Some(buckets) = stats.tally_buckets(flagged_count) else {
+            return Err(SolverError::Unsatisfiable);
+        };
+        if buckets.len() == 1 || unknown_count == 0 {
+            let total_m = buckets[0].0 + usize::from(flagged_count);
+            fixed_mines += buckets[0].0;
+            targets.push((pid, total_m as u16));
+        } else {
+            let poly = ProbPoly::from_buckets(&buckets).ok_or(SolverError::Unsatisfiable)?;
+            var_polys.push(poly);
+            var_ids.push((pid, flagged_count));
+        }
+    }
+
+    if var_polys.is_empty() {
+        let rem_ext = rem as i64 - fixed_mines as i64;
+        if rem_ext < 0 || rem_ext > exterior_unknowns as i64 {
+            return Err(SolverError::Unsatisfiable);
+        }
+        return Ok((targets, rem_ext as usize));
+    }
+
+    let root = ProdNode::build(&var_polys, 0, var_polys.len());
+    let s_min = fixed_mines + root.min_m;
+    let s_max = fixed_mines + root.max_m;
+    let s_lo_i64 = (s_min as i64).max(rem as i64 - exterior_unknowns as i64);
+    let s_hi_i64 = (s_max as i64).min(rem as i64);
+    if s_lo_i64 > s_hi_i64 {
+        return Err(SolverError::Unsatisfiable);
+    }
+    let s_lo = s_lo_i64 as usize;
+    let s_hi = s_hi_i64 as usize;
+
+    let total_poly = root.poly.trim(s_lo - fixed_mines, s_hi - fixed_mines);
+    if total_poly.is_empty() {
+        return Err(SolverError::Unsatisfiable);
+    }
+
+    let mut ext_log2 = vec![0.0f64; s_hi - s_lo + 1];
+    let mut r = rem - s_lo;
+    for idx in 1..ext_log2.len() {
+        ext_log2[idx] =
+            ext_log2[idx - 1] + (r as f64).log2() - ((exterior_unknowns - r + 1) as f64).log2();
+        r -= 1;
+    }
+
+    let mut max_total_log2 = f64::NEG_INFINITY;
+    for (i, &c) in total_poly.coeffs.iter().enumerate() {
+        if c > 0.0 {
+            let s = total_poly.offset + fixed_mines + i;
+            max_total_log2 = max_total_log2.max(c.log2() + ext_log2[s - s_lo]);
+        }
+    }
+    let mut s_candidates = Vec::new();
+    let mut s_weights = Vec::new();
+    for (i, &c) in total_poly.coeffs.iter().enumerate() {
+        if c > 0.0 {
+            let s = total_poly.offset + fixed_mines + i;
+            s_candidates.push(s);
+            let w = if max_total_log2.is_finite() {
+                (c.log2() + ext_log2[s - s_lo] - max_total_log2).exp2()
+            } else {
+                1.0
+            };
+            s_weights.push(w);
+        }
+    }
+    let chosen_s_idx =
+        sample_weighted_index(&s_weights, entropy).ok_or(SolverError::Unsatisfiable)?;
+    let chosen_s = s_candidates[chosen_s_idx];
+
+    let mut var_targets = vec![0usize; var_polys.len()];
+    root.sample_leaf_sums(chosen_s - fixed_mines, entropy, &mut var_targets);
+    for ((pid, flagged), m) in var_ids.into_iter().zip(var_targets) {
+        targets.push((pid, (m + usize::from(flagged)) as u16));
+    }
+
+    Ok((targets, rem - chosen_s))
 }

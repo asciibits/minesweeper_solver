@@ -679,6 +679,174 @@ impl Game {
                 kind: HintKind::Probabilistic(self.field.cell_probability(point)),
             })
     }
+
+    /// Ensures `point` is safe (not a mine) on the backing [`Board`], resampling a consistent
+    /// replacement [`Board`] if `point` currently contains a mine.
+    ///
+    /// Returns `Ok(())` immediately if `point` is already opened or already safe on the backing
+    /// board.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{Game, Point};
+    /// let mut game = Game::from_spec(".*.\n...");
+    /// game.expand_points([Point::new(0, 0)]);
+    /// game.ensure_safe(Point::new(1, 0), 1u64).unwrap();
+    /// assert!(!game.board().is_mine(Point::new(1, 0)));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] if `point` is outside the board, or
+    /// [`SolverError::Unsatisfiable`] if `point` is a wall, a known/inferred mine, or logically
+    /// forced to be a mine.
+    pub fn ensure_safe(
+        &mut self,
+        point: Point,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_safe_with_options(point, SolveOptions::new(), entropy)
+    }
+
+    /// Like [`Game::ensure_safe`], bounding resampling to `timeout`.
+    pub fn ensure_safe_with_timeout(
+        &mut self,
+        point: Point,
+        timeout: Duration,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_safe_with_options(
+            point,
+            SolveOptions::new().with_max_duration(timeout),
+            entropy,
+        )
+    }
+
+    /// Like [`Game::ensure_safe`], governed by `options`.
+    pub fn ensure_safe_with_options(
+        &mut self,
+        point: Point,
+        options: SolveOptions,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_cell_state(point, false, options, entropy)
+    }
+
+    /// Ensures `point` contains a mine on the backing [`Board`], resampling a consistent
+    /// replacement [`Board`] if `point` is currently safe.
+    ///
+    /// Returns `Ok(())` immediately if `point` is already a mine on the backing board or field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{Game, Point};
+    /// let mut game = Game::from_spec(".*.\n...");
+    /// game.expand_points([Point::new(0, 0)]);
+    /// game.ensure_mine(Point::new(0, 1), 1u64).unwrap();
+    /// assert!(game.board().is_mine(Point::new(0, 1)));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolverError::CoordinatesOutOfBounds`] if `point` is outside the board, or
+    /// [`SolverError::Unsatisfiable`] if `point` is a wall, an opened/inferred-safe cell, or
+    /// logically forced to be safe.
+    pub fn ensure_mine(
+        &mut self,
+        point: Point,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_mine_with_options(point, SolveOptions::new(), entropy)
+    }
+
+    /// Like [`Game::ensure_mine`], bounding resampling to `timeout`.
+    pub fn ensure_mine_with_timeout(
+        &mut self,
+        point: Point,
+        timeout: Duration,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_mine_with_options(
+            point,
+            SolveOptions::new().with_max_duration(timeout),
+            entropy,
+        )
+    }
+
+    /// Like [`Game::ensure_mine`], governed by `options`.
+    pub fn ensure_mine_with_options(
+        &mut self,
+        point: Point,
+        options: SolveOptions,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        self.ensure_cell_state(point, true, options, entropy)
+    }
+
+    fn ensure_cell_state(
+        &mut self,
+        point: Point,
+        want_mine: bool,
+        options: SolveOptions,
+        entropy: impl EntropySource,
+    ) -> Result<(), SolverError> {
+        let dims = self.board.dimensions();
+        if !dims.contains(point) {
+            return Err(SolverError::CoordinatesOutOfBounds {
+                point,
+                dimensions: dims,
+            });
+        }
+
+        let cell = self.field.cell(point);
+        match cell.value {
+            UserCellValue::Wall => return Err(SolverError::Unsatisfiable),
+            UserCellValue::Mine => {
+                return if want_mine {
+                    Ok(())
+                } else {
+                    Err(SolverError::Unsatisfiable)
+                };
+            }
+            UserCellValue::Opened(_) => {
+                return if want_mine {
+                    Err(SolverError::Unsatisfiable)
+                } else {
+                    Ok(())
+                };
+            }
+            UserCellValue::Unknown => {
+                if self.board.is_mine(point) == want_mine {
+                    return Ok(());
+                }
+                match cell.inferred {
+                    InferredValue::Safe(_) if want_mine => return Err(SolverError::Unsatisfiable),
+                    InferredValue::Mine(_) if !want_mine => return Err(SolverError::Unsatisfiable),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut cloned = self.field.clone();
+        let constraint = if want_mine {
+            crate::Cell::mine(point)
+        } else {
+            crate::Cell {
+                point,
+                value: UserCellValue::Wall,
+            }
+        };
+        cloned.set_cell(constraint)?;
+        let sampled = cloned.sample_board_with_options(options, entropy)?;
+        self.board = if want_mine {
+            sampled
+        } else {
+            Board::try_from_points_with_walls(dims, sampled.mines(), self.board.walls())?
+        };
+        Ok(())
+    }
 }
 
 impl std::str::FromStr for Game {
@@ -1489,5 +1657,79 @@ mod tests {
             hint.kind,
             HintKind::Probabilistic(crate::CellProbability::NotCalculated)
         );
+    }
+
+    #[test]
+    fn test_game_ensure_safe_and_ensure_mine() {
+        // Mine at (1, 0), wall at (2, 0), opened (0, 0)=1:
+        // (0, 1) and (1, 1) are currently safe unknowns; (1, 0) is an ambiguous mine unknown.
+        let mut game = Game::from_spec(".*@.\n....\n....");
+        game.expand_points([Point::new(0, 0)]);
+        assert_eq!(
+            game.mine_field().cell(Point::new(0, 0)).value,
+            UserCellValue::Opened(1)
+        );
+        assert!(game.board().is_mine(Point::new(1, 0)));
+
+        // Already opened cell is a no-op success for ensure_safe, error for ensure_mine.
+        assert_eq!(game.ensure_safe(Point::new(0, 0), 1u64), Ok(()));
+        assert_eq!(
+            game.ensure_mine(Point::new(0, 0), 1u64),
+            Err(SolverError::Unsatisfiable)
+        );
+
+        // Wall is unsatisfiable for both.
+        assert_eq!(
+            game.ensure_safe(Point::new(2, 0), 1u64),
+            Err(SolverError::Unsatisfiable)
+        );
+        assert_eq!(
+            game.ensure_mine(Point::new(2, 0), 1u64),
+            Err(SolverError::Unsatisfiable)
+        );
+
+        // Out of bounds errors cleanly.
+        assert!(matches!(
+            game.ensure_safe(Point::new(9, 0), 1u64),
+            Err(SolverError::CoordinatesOutOfBounds { .. })
+        ));
+
+        // Force (1, 0) (currently a mine) to become safe without turning it into a Wall.
+        assert_eq!(
+            game.ensure_safe_with_timeout(Point::new(1, 0), Duration::from_secs(1), 7u64),
+            Ok(())
+        );
+        assert!(!game.board().is_mine(Point::new(1, 0)));
+        assert!(!game.board().is_wall(Point::new(1, 0)));
+        assert!(game.board().is_wall(Point::new(2, 0)));
+        assert_eq!(game.board().mine_count(), 1);
+        assert_eq!(
+            game.board().cell_value(Point::new(0, 0)),
+            UserCellValue::Opened(1)
+        );
+
+        // Force whichever of (0, 1) or (1, 1) is currently safe to become a mine.
+        let target_safe = if game.board().is_mine(Point::new(0, 1)) {
+            Point::new(1, 1)
+        } else {
+            Point::new(0, 1)
+        };
+        assert_eq!(game.ensure_mine(target_safe, 11u64), Ok(()));
+        assert!(game.board().is_mine(target_safe));
+        assert_eq!(game.board().mine_count(), 1);
+        assert_eq!(
+            game.board().cell_value(Point::new(0, 0)),
+            UserCellValue::Opened(1)
+        );
+
+        // Logically forced mine cannot be made safe even before calling `solve()`.
+        let mut forced_game = Game::from_spec(".*.\n...");
+        forced_game.expand_points([Point::new(0, 0), Point::new(0, 1), Point::new(1, 1)]);
+        // (1, 0) is the only unknown neighbor of (0, 0)=1, so it is forced to be a mine.
+        assert_eq!(
+            forced_game.ensure_safe(Point::new(1, 0), 1u64),
+            Err(SolverError::Unsatisfiable)
+        );
+        assert!(forced_game.board().is_mine(Point::new(1, 0)));
     }
 }

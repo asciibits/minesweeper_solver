@@ -1,3 +1,4 @@
+use js_sys::Function;
 use minesweeper_solver::{
     BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, EasiestHint as CoreEasiestHint,
     HintKind as CoreHintKind, MineField as CoreMineField, Point as CorePoint,
@@ -5,11 +6,12 @@ use minesweeper_solver::{
 use wasm_bindgen::prelude::*;
 
 use crate::{
+    wasm_board::Board,
     wasm_cell::{BoardCell, Cell, DifficultyLevel, InferenceStats},
     wasm_grid::{Dimensions, Point},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
-    wasm_utils::{duration_from_ms, to_js_err},
+    wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
 };
 
 /// Safest-to-find logical deduction returned by `MineField.easiest_hint()` and
@@ -381,6 +383,43 @@ impl MineField {
         self.inner
             .easiest_hint_with_options(options.inner)
             .map(Into::into)
+    }
+
+    /// Samples a random valid `Board` consistent with this `MineField`'s visible clues, walls,
+    /// and optional `mine_count`.
+    pub fn sample_board(&mut self, fill_random: Function) -> Result<Board, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .sample_board(entropy)
+            .map(|inner| Board { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Like `sample_board`, bounding solving and sampling to `timeout_ms` milliseconds.
+    pub fn sample_board_with_timeout(
+        &mut self,
+        timeout_ms: f64,
+        fill_random: Function,
+    ) -> Result<Board, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .sample_board_with_timeout(dur, entropy)
+            .map(|inner| Board { inner })
+            .map_err(to_js_err)
+    }
+
+    /// Like `sample_board`, governed by `options`.
+    pub fn sample_board_with_options(
+        &mut self,
+        options: &SolveOptions,
+        fill_random: Function,
+    ) -> Result<Board, JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .sample_board_with_options(options.inner, entropy)
+            .map(|inner| Board { inner })
+            .map_err(to_js_err)
     }
 }
 

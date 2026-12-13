@@ -232,6 +232,78 @@ impl Game {
             .map(Into::into)
     }
 
+    /// Ensures `point` is safe on the backing `Board`, resampling a consistent replacement `Board`
+    /// if `point` currently contains a mine.
+    pub fn ensure_safe(&mut self, point: &Point, fill_random: Function) -> Result<(), JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_safe(point.into(), entropy)
+            .map_err(to_js_err)
+    }
+
+    /// Like `ensure_safe`, bounding resampling to `timeout_ms` milliseconds.
+    pub fn ensure_safe_with_timeout(
+        &mut self,
+        point: &Point,
+        timeout_ms: f64,
+        fill_random: Function,
+    ) -> Result<(), JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_safe_with_timeout(point.into(), dur, entropy)
+            .map_err(to_js_err)
+    }
+
+    /// Like `ensure_safe`, governed by `options`.
+    pub fn ensure_safe_with_options(
+        &mut self,
+        point: &Point,
+        options: &SolveOptions,
+        fill_random: Function,
+    ) -> Result<(), JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_safe_with_options(point.into(), options.inner, entropy)
+            .map_err(to_js_err)
+    }
+
+    /// Ensures `point` contains a mine on the backing `Board`, resampling a consistent replacement
+    /// `Board` if `point` is currently safe.
+    pub fn ensure_mine(&mut self, point: &Point, fill_random: Function) -> Result<(), JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_mine(point.into(), entropy)
+            .map_err(to_js_err)
+    }
+
+    /// Like `ensure_mine`, bounding resampling to `timeout_ms` milliseconds.
+    pub fn ensure_mine_with_timeout(
+        &mut self,
+        point: &Point,
+        timeout_ms: f64,
+        fill_random: Function,
+    ) -> Result<(), JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_mine_with_timeout(point.into(), dur, entropy)
+            .map_err(to_js_err)
+    }
+
+    /// Like `ensure_mine`, governed by `options`.
+    pub fn ensure_mine_with_options(
+        &mut self,
+        point: &Point,
+        options: &SolveOptions,
+        fill_random: Function,
+    ) -> Result<(), JsError> {
+        let entropy = buffered_entropy_from_js(fill_random);
+        self.inner
+            .ensure_mine_with_options(point.into(), options.inner, entropy)
+            .map_err(to_js_err)
+    }
+
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.
     pub fn board_to_spec(&self) -> String {
         self.inner.board().to_string()
