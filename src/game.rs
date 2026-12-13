@@ -3,13 +3,14 @@
 //! [`crate#specification-format`]).
 
 use std::fmt::{self, Display, Formatter};
+use std::time::Duration;
 
 use crate::{
     BoardConfig, Dimensions, EasiestHint, EntropySource, HintKind, InferredValue, LevelGranularity,
     MineField, Point, SolveOptions, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
-    options::SolverError,
+    options::{SolveBudget, SolverError},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -646,15 +647,31 @@ impl Game {
     /// performance is important, as `easiest_hint` clones visible state and runs level-capped
     /// iterative deepening from scratch.
     pub fn easiest_hint(&mut self) -> Option<EasiestHint> {
+        self.easiest_hint_with_options(SolveOptions::new())
+    }
+
+    /// Like [`Game::easiest_hint`], bounding both logical search and probabilistic fallback to
+    /// `timeout`.
+    pub fn easiest_hint_with_timeout(&mut self, timeout: Duration) -> Option<EasiestHint> {
+        self.easiest_hint_with_options(SolveOptions::new().with_max_duration(timeout))
+    }
+
+    /// Like [`Game::easiest_hint`], governed by `options` (`max_duration`, `max_work`, and
+    /// `fallback_density` are honored; `solve_depth`, `return_early`, and `level_granularity` are
+    /// controlled by `easiest_hint`).
+    pub fn easiest_hint_with_options(&mut self, options: SolveOptions) -> Option<EasiestHint> {
+        let mut budget = SolveBudget::from_options(options);
         if let Some(hint) = self
             .field
-            .easiest_hint_with_predicate(|pt| !self.board.is_mine(pt))
+            .easiest_hint_with_budget_and_predicate(&mut budget, |pt| !self.board.is_mine(pt))
         {
             return Some(hint);
         }
-        self.field.calculate_probabilities_with_options(
-            SolveOptions::new().with_level_granularity(LevelGranularity::Detailed),
-        );
+        let fallback_opts = budget
+            .remaining_options_for(options)
+            .with_level_granularity(LevelGranularity::Detailed);
+        self.field
+            .calculate_probabilities_with_options(fallback_opts);
         self.field
             .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
             .map(|point| EasiestHint {
@@ -1454,6 +1471,23 @@ mod tests {
                 empty_game.hide_points([Point::new(4, 0)]);
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_game_easiest_hint_with_options_respects_work_budget_and_fallback_density() {
+        let mut game = Game::from_spec("*..\n...\n...");
+        game.expand_points([Point::new(0, 1)]);
+        let hint = game
+            .easiest_hint_with_options(
+                SolveOptions::new()
+                    .with_max_work(0)
+                    .with_fallback_density(0.35),
+            )
+            .expect("should fall back to probabilistic guess");
+        assert_eq!(
+            hint.kind,
+            HintKind::Probabilistic(crate::CellProbability::NotCalculated)
         );
     }
 }

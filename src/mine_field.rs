@@ -590,7 +590,17 @@ impl MineField {
     /// lowest mine probability (preferring frontier cells over exterior cells on ties), or `None`
     /// if no unknown cells remain.
     pub fn best_guess(&mut self) -> Option<Point> {
-        self.best_guess_with_predicate(|_| true)
+        self.best_guess_with_options(SolveOptions::new())
+    }
+
+    /// Like [`MineField::best_guess`], bounding probability calculation to `timeout`.
+    pub fn best_guess_with_timeout(&mut self, timeout: Duration) -> Option<Point> {
+        self.best_guess_with_options(SolveOptions::new().with_max_duration(timeout))
+    }
+
+    /// Like [`MineField::best_guess`], governed by `options`.
+    pub fn best_guess_with_options(&mut self, options: SolveOptions) -> Option<Point> {
+        self.best_guess_with_options_and_predicate(options, |_| true)
     }
 
     /// Returns an already-inferred safe cell satisfying `predicate` if one exists; otherwise
@@ -599,12 +609,21 @@ impl MineField {
     /// frontier cells over exterior cells on ties), or `None` if no matching unknown cells remain.
     pub fn best_guess_with_predicate(
         &mut self,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<Point> {
+        self.best_guess_with_options_and_predicate(SolveOptions::new(), predicate)
+    }
+
+    /// Like [`MineField::best_guess_with_options`], restricted to cells satisfying `predicate`.
+    pub fn best_guess_with_options_and_predicate(
+        &mut self,
+        options: SolveOptions,
         mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<Point> {
         if let Some(safe) = self.inferred_safe_cells().find(|&pt| predicate(pt)) {
             return Some(safe);
         }
-        self.calculate_probabilities();
+        self.calculate_probabilities_with_options(options);
         self.best_guess_fast_with_predicate(predicate)
     }
 
@@ -657,14 +676,49 @@ impl MineField {
     ///
     /// Returns `None` if no logical safe deduction exists (a guess is required).
     pub fn easiest_hint(&self) -> Option<EasiestHint> {
-        self.easiest_hint_with_predicate(|_| true)
+        self.easiest_hint_with_options(SolveOptions::new())
+    }
+
+    /// Like [`MineField::easiest_hint`], bounding search to `timeout`.
+    pub fn easiest_hint_with_timeout(&self, timeout: Duration) -> Option<EasiestHint> {
+        self.easiest_hint_with_options(SolveOptions::new().with_max_duration(timeout))
+    }
+
+    /// Like [`MineField::easiest_hint`], governed by `options` (`max_duration` and `max_work` are
+    /// honored; `solve_depth`, `return_early`, and `level_granularity` are controlled by
+    /// iterative deepening).
+    pub fn easiest_hint_with_options(&self, options: SolveOptions) -> Option<EasiestHint> {
+        self.easiest_hint_with_options_and_predicate(options, |_| true)
     }
 
     /// Like [`MineField::easiest_hint`], restricted to safe cells satisfying `predicate`.
     pub fn easiest_hint_with_predicate(
         &self,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHint> {
+        self.easiest_hint_with_options_and_predicate(SolveOptions::new(), predicate)
+    }
+
+    /// Like [`MineField::easiest_hint_with_options`], restricted to safe cells satisfying
+    /// `predicate`.
+    pub fn easiest_hint_with_options_and_predicate(
+        &self,
+        options: SolveOptions,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHint> {
+        let mut budget = SolveBudget::from_options(options);
+        self.easiest_hint_with_budget_and_predicate(&mut budget, predicate)
+    }
+
+    pub(crate) fn easiest_hint_with_budget_and_predicate(
+        &self,
+        budget: &mut SolveBudget,
         mut predicate: impl FnMut(Point) -> bool,
     ) -> Option<EasiestHint> {
+        if budget.check_exhausted() {
+            return None;
+        }
+
         let mut scratch = match self.mine_count {
             Some(mines) => {
                 MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
@@ -694,26 +748,35 @@ impl MineField {
         let basic_opts = SolveOptions::new()
             .with_solve_depth(SolveDepth::Basic)
             .with_return_early(true);
-        scratch.solve_with_options(basic_opts);
-        if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
+        let basic_prefix = scratch.solve_logical_prefix(SolveDepth::Basic, basic_opts, budget);
+        if basic_prefix.found_safe
+            && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
+        {
             return Some(EasiestHint {
                 point,
                 kind: HintKind::Logical(DifficultyLevel::Basic),
             });
         }
+        if basic_prefix.interrupted || budget.check_exhausted() {
+            return None;
+        }
 
         let pair_opts = SolveOptions::new()
             .with_solve_depth(SolveDepth::Pair)
             .with_return_early(true);
-        scratch.solve_with_options(pair_opts);
-        if let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt)) {
+        let pair_prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, budget);
+        if pair_prefix.found_safe
+            && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
+        {
             return Some(EasiestHint {
                 point,
                 kind: HintKind::Logical(DifficultyLevel::Pair),
             });
         }
+        if pair_prefix.interrupted || budget.check_exhausted() {
+            return None;
+        }
 
-        let mut budget = SolveBudget::from_options(SolveOptions::new());
         for level in [
             DifficultyLevel::EndgameMineCount,
             DifficultyLevel::TripleLinear,
@@ -723,7 +786,7 @@ impl MineField {
             DifficultyLevel::Complex,
         ] {
             loop {
-                let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, &mut budget);
+                let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, budget);
                 if prefix.found_safe
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
@@ -732,8 +795,11 @@ impl MineField {
                         kind: HintKind::Logical(level),
                     });
                 }
+                if prefix.interrupted || budget.check_exhausted() {
+                    return None;
+                }
                 let (found_cleared, made_progress) =
-                    scratch.solve_complete_up_to_level(level, &mut budget);
+                    scratch.solve_complete_up_to_level(level, budget);
                 if found_cleared
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
@@ -742,9 +808,12 @@ impl MineField {
                         kind: HintKind::Logical(level),
                     });
                 }
-                if !made_progress {
+                if !made_progress || budget.check_exhausted() {
                     break;
                 }
+            }
+            if budget.check_exhausted() {
+                return None;
             }
         }
 
@@ -7758,5 +7827,34 @@ mod tests {
         // 3. Ambiguous board requiring a guess returns `None`.
         let ambiguous = MineField::from_spec("1.\n..");
         assert_eq!(ambiguous.easiest_hint(), None);
+    }
+
+    #[test]
+    fn test_easiest_hint_with_options_and_timeout() {
+        let field = MineField::from_spec("*1.");
+        assert_eq!(
+            field.easiest_hint_with_options(SolveOptions::new().with_max_work(0)),
+            None
+        );
+        assert_eq!(
+            field.easiest_hint_with_timeout(Duration::from_secs(1)),
+            Some(EasiestHint {
+                point: Point::new(2, 0),
+                kind: HintKind::Logical(DifficultyLevel::Basic),
+            })
+        );
+    }
+
+    #[test]
+    fn test_best_guess_with_options_and_timeout() {
+        let mut field = MineField::from_spec("1..\n...");
+        assert_eq!(
+            field.best_guess_with_options(SolveOptions::new().with_max_work(0)),
+            Some(Point::new(1, 0))
+        );
+        assert_eq!(
+            field.best_guess_with_timeout(Duration::from_secs(1)),
+            Some(Point::new(2, 0))
+        );
     }
 }

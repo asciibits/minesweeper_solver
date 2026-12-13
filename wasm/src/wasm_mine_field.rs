@@ -277,6 +277,25 @@ macro_rules! impl_mine_field_methods {
                 self.$mut_accessor().best_guess().map(Into::into)
             }
 
+            /// Like `best_guess`, bounding probability calculation to `timeout_ms` milliseconds.
+            pub fn best_guess_with_timeout(
+                &mut self,
+                timeout_ms: f64,
+            ) -> Result<Option<Point>, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self
+                    .$mut_accessor()
+                    .best_guess_with_timeout(dur)
+                    .map(Into::into))
+            }
+
+            /// Like `best_guess`, governed by `options`.
+            pub fn best_guess_with_options(&mut self, options: &SolveOptions) -> Option<Point> {
+                self.$mut_accessor()
+                    .best_guess_with_options(options.inner)
+                    .map(Into::into)
+            }
+
             /// Returns the safest unknown cell using only already-available
             /// probabilities/inferences.
             pub fn best_guess_fast(&self) -> Option<Point> {
@@ -346,6 +365,22 @@ impl MineField {
     /// Prefer `Game.hint()` / `best_guess_fast()` when performance is important.
     pub fn easiest_hint(&self) -> Option<EasiestHint> {
         self.inner.easiest_hint().map(Into::into)
+    }
+
+    /// Like `easiest_hint`, bounding search to `timeout_ms` milliseconds.
+    pub fn easiest_hint_with_timeout(
+        &self,
+        timeout_ms: f64,
+    ) -> Result<Option<EasiestHint>, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(self.inner.easiest_hint_with_timeout(dur).map(Into::into))
+    }
+
+    /// Like `easiest_hint`, governed by `options`.
+    pub fn easiest_hint_with_options(&self, options: &SolveOptions) -> Option<EasiestHint> {
+        self.inner
+            .easiest_hint_with_options(options.inner)
+            .map(Into::into)
     }
 }
 

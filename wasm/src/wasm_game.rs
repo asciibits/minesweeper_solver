@@ -215,6 +215,23 @@ impl Game {
         self.inner.easiest_hint().map(Into::into)
     }
 
+    /// Like `easiest_hint`, bounding both logical search and probabilistic fallback to
+    /// `timeout_ms` milliseconds.
+    pub fn easiest_hint_with_timeout(
+        &mut self,
+        timeout_ms: f64,
+    ) -> Result<Option<EasiestHint>, JsError> {
+        let dur = crate::wasm_utils::duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(self.inner.easiest_hint_with_timeout(dur).map(Into::into))
+    }
+
+    /// Like `easiest_hint`, governed by `options`.
+    pub fn easiest_hint_with_options(&mut self, options: &SolveOptions) -> Option<EasiestHint> {
+        self.inner
+            .easiest_hint_with_options(options.inner)
+            .map(Into::into)
+    }
+
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.
     pub fn board_to_spec(&self) -> String {
         self.inner.board().to_string()
