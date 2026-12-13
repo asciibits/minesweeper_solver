@@ -141,3 +141,9 @@ Thank you to the researchers, solver authors, and Minesweeper community members 
 - **David N. Hill (JSMinesweeper)** & **LuckyToilet ("Tank Solver")** — Open-source solver architectures and writeups on connected-component (partition) decomposition and global mine-count probability calculation.
 - **Authoritative Minesweeper (`minesweeper.info`)** & **Minesweeper Online (`minesweeper.online`)** — Community pattern guides, no-guess terminology, and human difficulty classifications (subset/reduction logic, mine-count deductions, and bifurcation).
 - **Stephan Bechtel (2002)** — **3BV** (Bechtel's Board Benchmark Value) for board difficulty benchmarking.
+
+## License
+
+This project is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). Per the AGPL-3.0 (GPLv3) license, this source code is free for anyone to use, modify, and distribute (including over a network) as long as they also make their source code free and available under the same license.
+
+If you have commercial interest and require a separate licensing agreement, please contact me.
