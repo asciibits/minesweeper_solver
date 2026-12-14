@@ -424,7 +424,10 @@ impl InferenceStats {
         self.inner.peak_level().map(Into::into)
     }
 
-    /// Composite human-effort difficulty score normalized per 100 playable cells.
+    /// Composite human-effort difficulty score normalized by `20 * sqrt(playable_cells)`.
+    ///
+    /// Rule-of-thumb bands under `LevelGranularity::Detailed`: Easy `0..=2.2`, Medium
+    /// `2.2..=5.5`, Hard `5.5..=9.0`, Insane `9.0+` (typical Expert median is `3.53`, p90 `7.04`).
     pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
         self.inner.difficulty_score(playable_cells)
     }

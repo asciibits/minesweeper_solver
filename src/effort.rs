@@ -1,8 +1,11 @@
 //! Centralized difficulty-score effort weights and pattern modifiers.
 //!
-//! All integer effort weights are expressed in hundredths of a score unit (so `100` adds `1.00`
-//! on a 100-cell board). Keeping them in one place makes score tuning straightforward across the
-//! solver, [`InferenceStats`](crate::InferenceStats), and [`hunt_estimate`](crate::hunt_estimate).
+//! All integer effort weights are expressed in hundredths of a score unit. Scores normalize raw
+//! wave effort by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)` (`20.0 * sqrt(playable_cells)`),
+//! keeping difficulty scores consistent across board sizes from Beginner (`9×9`) to Large
+//! (`30×24+`). Keeping weights and normalization in one place makes score tuning straightforward
+//! across the solver, [`InferenceStats`](crate::InferenceStats), and
+//! [`hunt_estimate`](crate::hunt_estimate).
 
 use crate::{
     DifficultyLevel,
@@ -72,6 +75,19 @@ pub(crate) const CHAIN_MAX_EXTRA_CELLS: usize = 10;
 
 /// Bonus hundredths added per extra resolved cell in a multi-cell dependency wave.
 pub(crate) const CHAIN_CELL_BONUS: u64 = 100;
+
+/// Multiplier on `sqrt(playable_cells)` used to normalize raw `effort_hundredths` into
+/// [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score).
+///
+/// Anchored at a 400-cell (`20×20`) board (`20.0 * sqrt(400) == 400.0`).
+pub(crate) const SQRT_DIVISOR_SCALE: f64 = 20.0;
+
+/// Normalizes accumulated wave `effort_hundredths` by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)`.
+#[inline]
+pub(crate) fn difficulty_score(effort_hundredths: u64, playable_cells: u32) -> f64 {
+    let denom = SQRT_DIVISOR_SCALE * (playable_cells.max(1) as f64).sqrt();
+    effort_hundredths as f64 / denom
+}
 
 /// Returns the default base wave effort (in hundredths) for `level`.
 #[inline]

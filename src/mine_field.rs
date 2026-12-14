@@ -8331,7 +8331,8 @@ mod tests {
             );
             assert!(outcome.is_complete());
             (
-                field.inference_stats().difficulty_score(100),
+                // `20 * sqrt(25) == 100.0`, so score(25) equals raw effort in hundredths / 100.
+                field.inference_stats().difficulty_score(25),
                 *field.inference_stats(),
             )
         };
@@ -8376,8 +8377,8 @@ mod tests {
         assert!(triangle_score < hole_score);
         assert!(hole_score < t4_score);
 
-        // TripleLinear sub-patterns: collinear (<= 3.00) < non-collinear T-shape (3.10)
-        // < reduced non-collinear T-shape (3.50).
+        // TripleLinear sub-patterns: collinear (3.50) < non-collinear T-shape (5.50)
+        // < reduced non-collinear T-shape (6.75).
         let (triple_linear_collinear, linear_stats) = solve_effort(
             "1.3.1
              .....",
@@ -8396,7 +8397,6 @@ mod tests {
         assert!(t_stats.safe_count(DifficultyLevel::TripleLinear) > 0);
         assert!(t_reduced_stats.safe_count(DifficultyLevel::TripleLinear) > 0);
         assert!(triple_linear_collinear < triple_linear_t);
-        eprintln!("{} , {}", triple_linear_t, triple_linear_t_reduced);
         assert_eq!(triple_linear_t, 5.5);
         assert_eq!(triple_linear_t_reduced, 6.75);
 

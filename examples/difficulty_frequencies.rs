@@ -52,7 +52,9 @@ fn sample_config(label: &str, config: BoardConfig, target_boards: usize) {
     let ng_rate = 100.0 * n / total_attempts as f64;
     scores.sort_by(f64::total_cmp);
     let score_mean = scores.iter().sum::<f64>() / n;
+    let p25 = scores[(target_boards * 25) / 100];
     let p50 = scores[target_boards / 2];
+    let p75 = scores[(target_boards * 75) / 100];
     let p90 = scores[(target_boards * 90) / 100];
     let p99 = scores[(target_boards * 99) / 100];
     let score_max = scores[target_boards - 1];
@@ -60,7 +62,7 @@ fn sample_config(label: &str, config: BoardConfig, target_boards: usize) {
         "\n=== {label} ({config}): {target_boards} no-guess boards in {total_attempts} attempts ({ng_rate:.2}% no-guess, {elapsed:.2?}) ==="
     );
     println!(
-        "Score: mean {score_mean:.2}, median {p50:.2}, p90 {p90:.2}, p99 {p99:.2}, max {score_max:.2}"
+        "Score: mean {score_mean:.2}, p25 {p25:.2}, median {p50:.2}, p75 {p75:.2}, p90 {p90:.2}, p99 {p99:.2}, max {score_max:.2}"
     );
     println!(
         "{:<18} {:>9} {:>8} {:>9} {:>8} {:>10} {:>12} {:>12}",

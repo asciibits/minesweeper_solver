@@ -184,6 +184,9 @@ impl HuntCriteria {
     }
 
     /// Sets inclusive `[min, max]` difficulty score bounds (`undefined` = unbounded).
+    ///
+    /// Typical Expert (`30x16/99`) no-guess scores: median `3.53`, p90 `7.04`, p99 `10.79`.
+    /// Rule-of-thumb bands: Easy `0..=2.2`, Medium `2.2..=5.5`, Hard `5.5..=9.0`, Insane `9.0+`.
     pub fn with_difficulty_score(&mut self, min: Option<f64>, max: Option<f64>) {
         self.inner = self.inner.with_difficulty_score(f64_range(min, max));
     }
