@@ -305,7 +305,15 @@ impl Partition {
         } else {
             work_limit.div_ceil(WORK_PER_DFS_STEP)
         };
-        let prior_forced = self.forced_cells.as_deref().unwrap_or(&[]);
+        let effective_forced: Vec<(CellIdx, CellValue)> = self
+            .unknown_members
+            .iter()
+            .copied()
+            .filter_map(|idx| match cells[idx].value {
+                v @ (CellValue::CLEARED | CellValue::INF_MINE) => Some((idx, v)),
+                _ => None,
+            })
+            .collect();
         let (res, steps_done, timed_out) = if self.opened_members.len() <= 64
             && self.unknown_members.len() <= 64
         {
@@ -315,7 +323,7 @@ impl Partition {
                 width,
                 &mut self.opened_members,
                 &self.unknown_members,
-                prior_forced,
+                &effective_forced,
             );
             if !is_limited {
                 solver.sample_partition::<false>(target_mines, step_limit, budget.deadline, entropy)
@@ -329,7 +337,7 @@ impl Partition {
                 width,
                 &mut self.opened_members,
                 &self.unknown_members,
-                prior_forced,
+                &effective_forced,
             );
             if !is_limited {
                 solver.sample_partition::<false>(target_mines, step_limit, budget.deadline, entropy)
