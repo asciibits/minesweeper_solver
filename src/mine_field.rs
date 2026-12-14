@@ -20,6 +20,7 @@ use crate::{
         IndexedCellValue, InferenceStats, UserCell, UserCellValue, cell_idx, coordinates,
         create_grid_with_border, reset_grid_with_border,
     },
+    effort,
     grid::{BitBoard, BitBoardIdx, DirectionSet, Point},
     metrics::{Activity, Counter, Extremum, Metrics},
     options::{
@@ -2225,6 +2226,7 @@ impl MineField {
 
             let cell_unknown = BitBoard::at_center(unknown);
             let cell_remaining = cell.remaining_mines();
+            let mut max_wave_effort = 0u64;
 
             for sibling_grid_idx in siblings_in_grid.iter() {
                 let sibling_idx = sibling_grid_idx.cell_idx_from_center(idx, width);
@@ -2246,8 +2248,10 @@ impl MineField {
                 ) {
                     let mut inferred_any = false;
                     let mut cell_alone_changed = false;
+                    let mut has_hole_target = false;
                     for flagged_grid_idx in flagged_grid.iter() {
                         let flagged_idx = flagged_grid_idx.cell_idx_from_center(idx, width);
+                        has_hole_target |= effort::is_hole_target(self.cells[flagged_idx]);
                         cell_alone_changed |= cell_unknown.is_set(flagged_grid_idx);
                         if self.change_cell_value(
                             flagged_idx,
@@ -2261,6 +2265,7 @@ impl MineField {
                     }
                     for cleared_grid_idx in cleared_grid.iter() {
                         let cleared_idx = cleared_grid_idx.cell_idx_from_center(idx, width);
+                        has_hole_target |= effort::is_hole_target(self.cells[cleared_idx]);
                         cell_alone_changed |= cell_unknown.is_set(cleared_grid_idx);
                         if self.change_cell_value(
                             cleared_idx,
@@ -2273,6 +2278,16 @@ impl MineField {
                             budget.consume_work(SUBSET_INFERENCE_WORK);
                         }
                     }
+                    if inferred_any {
+                        max_wave_effort = max_wave_effort.max(effort::pair_pattern_effort(
+                            cell,
+                            sibling,
+                            sibling_grid_idx,
+                            cell_unknown,
+                            sibling_unknown,
+                            has_hole_target,
+                        ));
+                    }
                     made_progress |= inferred_any;
                     if cell_alone_changed && inferred_any {
                         // `idx` was re-queued on `basic_queue` and its local neighbor counts
@@ -2282,7 +2297,10 @@ impl MineField {
                 }
             }
             if made_progress {
-                self.inference_stats.record_wave(DifficultyLevel::Pair);
+                self.inference_stats.record_wave_effort(
+                    DifficultyLevel::Pair,
+                    max_wave_effort.max(effort::PAIR_BASE),
+                );
                 return SolvePassOutcome {
                     found_safe,
                     made_progress: true,
@@ -2594,10 +2612,11 @@ impl MineField {
         false
     }
 
-    fn can_infer_pair(&self, idx: CellIdx, target_value: CellValue) -> bool {
+    fn pair_inference_effort(&self, idx: CellIdx, target_value: CellValue) -> Option<u64> {
         let offsets = self.neighbor_offsets;
         let width = self.width_with_border;
         let want_mine = target_value == CellValue::INF_MINE;
+        let target_hole = effort::is_hole_target(self.cells[idx]);
         for (c_idx, dir_idx) in idx.neighbor_dirs_iter(&offsets, self.cells[idx].neighbors.opened())
         {
             let c_cell = self.cells[c_idx];
@@ -2631,12 +2650,19 @@ impl MineField {
                         cleared_grid.is_set(idx_bit)
                     };
                     if matches {
-                        return true;
+                        return Some(effort::pair_pattern_effort(
+                            c_cell,
+                            s_cell,
+                            s_grid_idx,
+                            u_c,
+                            u_s,
+                            target_hole,
+                        ));
                     }
                 }
             }
         }
-        false
+        None
     }
 
     fn triple_forces_around_hub(
@@ -2645,18 +2671,18 @@ impl MineField {
         idx_bit: BitBoardIdx,
         target_value: CellValue,
         required_sibling: Option<BitBoardIdx>,
-    ) -> bool {
+    ) -> Option<u64> {
         let c_cell = self.cells[c_idx];
         if !c_cell.value.is_opened() || c_cell.value.is_invalid(c_cell.neighbors) {
-            return false;
+            return None;
         }
         let unknown = c_cell.neighbors.unknown();
         if unknown.len() < 2 {
-            return false;
+            return None;
         }
         let (_, siblings) = self.sibling_boards_around(c_idx, unknown);
         if siblings.is_empty() {
-            return false;
+            return None;
         }
 
         let width = self.width_with_border;
@@ -2664,7 +2690,12 @@ impl MineField {
         let u_c = BitBoard::at_center(unknown);
         let c_rem = c_cell.remaining_mines();
 
-        let mut list = [(BitBoard::EMPTY, 0i8, BitBoardIdx::default()); 24];
+        let mut list = [(
+            BitBoard::EMPTY,
+            0i8,
+            BitBoardIdx::default(),
+            CellIdx::from(0),
+        ); 24];
         let mut len = 0usize;
         for s_grid_idx in siblings.iter() {
             let s_idx = s_grid_idx.cell_idx_from_center(c_idx, width);
@@ -2676,16 +2707,16 @@ impl MineField {
                 BitBoard::centered_at(s_cell.neighbors.unknown(), s_grid_idx),
                 s_cell.remaining_mines(),
                 s_grid_idx,
+                s_idx,
             );
             len += 1;
         }
 
         if let Some(req_grid_idx) = required_sibling {
-            let Some(&(u_1, r_1, _)) = list[..len].iter().find(|&&(_, _, g)| g == req_grid_idx)
-            else {
-                return false;
-            };
-            for &(u_2, r_2, s2_grid_idx) in &list[..len] {
+            let &(u_1, r_1, s1_grid_idx, s1_idx) = list[..len]
+                .iter()
+                .find(|&&(_, _, g, _)| g == req_grid_idx)?;
+            for &(u_2, r_2, s2_grid_idx, s2_idx) in &list[..len] {
                 if s2_grid_idx == req_grid_idx {
                     continue;
                 }
@@ -2698,14 +2729,20 @@ impl MineField {
                         cleared_grid.is_set(idx_bit)
                     };
                     if matches {
-                        return true;
+                        return Some(effort::triple_linear_pattern_effort(
+                            c_cell,
+                            self.cells[s1_idx],
+                            self.cells[s2_idx],
+                            s1_grid_idx,
+                            s2_grid_idx,
+                        ));
                     }
                 }
             }
         } else {
             for i in 0..len {
-                let (u_1, r_1, _) = list[i];
-                for &(u_2, r_2, _) in &list[i + 1..len] {
+                let (u_1, r_1, s1_grid_idx, s1_idx) = list[i];
+                for &(u_2, r_2, s2_grid_idx, s2_idx) in &list[i + 1..len] {
                     if let Some((flagged_grid, cleared_grid)) =
                         Self::triple_linear_deduction(u_c, c_rem, u_1, r_1, u_2, r_2)
                     {
@@ -2715,16 +2752,22 @@ impl MineField {
                             cleared_grid.is_set(idx_bit)
                         };
                         if matches {
-                            return true;
+                            return Some(effort::triple_linear_pattern_effort(
+                                c_cell,
+                                self.cells[s1_idx],
+                                self.cells[s2_idx],
+                                s1_grid_idx,
+                                s2_grid_idx,
+                            ));
                         }
                     }
                 }
             }
         }
-        false
+        None
     }
 
-    fn can_infer_triple_linear(&self, idx: CellIdx, target_value: CellValue) -> bool {
+    fn triple_linear_inference_effort(&self, idx: CellIdx, target_value: CellValue) -> Option<u64> {
         let offsets = self.neighbor_offsets;
         let width = self.width_with_border;
         for (n_idx, dir_idx) in idx.neighbor_dirs_iter(&offsets, self.cells[idx].neighbors.opened())
@@ -2732,8 +2775,9 @@ impl MineField {
             let rev_dir = 7 - dir_idx;
             let idx_bit = BitBoardIdx::center_neighbor(rev_dir);
             // Role 1: `idx` directly touches hub `C = n_idx`.
-            if self.triple_forces_around_hub(n_idx, idx_bit, target_value, None) {
-                return true;
+            if let Some(effort) = self.triple_forces_around_hub(n_idx, idx_bit, target_value, None)
+            {
+                return Some(effort);
             }
             // Role 2: `idx` touches `S1 = n_idx` outside `C`, where `C ∈ seen_twice(S1)`.
             let s1_cell = self.cells[n_idx];
@@ -2749,17 +2793,17 @@ impl MineField {
                 let c_idx = c_grid_idx.cell_idx_from_center(n_idx, width);
                 let s1_grid_idx = BitBoardIdx::inverse_around_center(c_grid_idx);
                 let idx_in_c_grid = s1_grid_idx.step_dir(rev_dir);
-                if self.triple_forces_around_hub(
+                if let Some(effort) = self.triple_forces_around_hub(
                     c_idx,
                     idx_in_c_grid,
                     target_value,
                     Some(s1_grid_idx),
                 ) {
-                    return true;
+                    return Some(effort);
                 }
             }
         }
-        false
+        None
     }
 
     fn can_infer_triple_coupled(&self, idx: CellIdx, target_value: CellValue) -> bool {
@@ -2849,21 +2893,27 @@ impl MineField {
         made_progress: &mut bool,
     ) -> bool {
         matched.clear();
+        let mut max_pattern_effort = effort::base_wave_effort(level);
         pending.retain(|&(idx, value)| {
-            let qualifies = match level {
-                DifficultyLevel::Basic => self.can_infer_basic(idx, value),
-                DifficultyLevel::Pair => self.can_infer_pair(idx, value),
-                DifficultyLevel::TripleLinear => self.can_infer_triple_linear(idx, value),
-                DifficultyLevel::TripleCoupled => self.can_infer_triple_coupled(idx, value),
-                DifficultyLevel::Bifurcation => {
-                    self.can_infer_bifurcation(idx, value, bifurcation_scratch)
-                }
-                DifficultyLevel::Complex => true,
+            let effort_opt = match level {
+                DifficultyLevel::Basic => self
+                    .can_infer_basic(idx, value)
+                    .then_some(effort::BASIC_BASE),
+                DifficultyLevel::Pair => self.pair_inference_effort(idx, value),
+                DifficultyLevel::TripleLinear => self.triple_linear_inference_effort(idx, value),
+                DifficultyLevel::TripleCoupled => self
+                    .can_infer_triple_coupled(idx, value)
+                    .then_some(effort::base_wave_effort(level)),
+                DifficultyLevel::Bifurcation => self
+                    .can_infer_bifurcation(idx, value, bifurcation_scratch)
+                    .then_some(effort::base_wave_effort(level)),
+                DifficultyLevel::Complex => Some(effort::base_wave_effort(level)),
                 DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount => {
                     unreachable!("Global deductions are applied via apply_global_deduction")
                 }
             };
-            if qualifies {
+            if let Some(effort) = effort_opt {
+                max_pattern_effort = max_pattern_effort.max(effort);
                 matched.push((idx, value));
                 false
             } else {
@@ -2873,16 +2923,17 @@ impl MineField {
         if matched.is_empty() {
             return false;
         }
-        let mut committed = false;
+        let mut committed_count = 0usize;
         for (idx, value) in matched.drain(..) {
             if self.change_cell_value(idx, value, Some(level), false) {
-                committed = true;
+                committed_count += 1;
                 *made_progress = true;
                 *found_cleared |= value == CellValue::CLEARED;
             }
         }
-        if committed {
-            self.inference_stats.record_wave(level);
+        if committed_count > 0 {
+            let total_effort = effort::wave_effort(level, max_pattern_effort, committed_count);
+            self.inference_stats.record_wave_effort(level, total_effort);
         }
         true
     }
@@ -2896,80 +2947,30 @@ impl MineField {
         let mut made_progress = false;
         let mut matched = Vec::with_capacity(pending.len());
         let mut bifurcation_scratch = None;
-        while !pending.is_empty() {
-            if self.commit_partition_level_wave(
-                &mut pending,
-                &mut matched,
-                &mut bifurcation_scratch,
+        'outer: while !pending.is_empty() {
+            for &level in &[
                 DifficultyLevel::Basic,
-                &mut found_cleared,
-                &mut made_progress,
-            ) {
-                continue;
-            }
-            if self.commit_partition_level_wave(
-                &mut pending,
-                &mut matched,
-                &mut bifurcation_scratch,
                 DifficultyLevel::Pair,
-                &mut found_cleared,
-                &mut made_progress,
-            ) {
-                continue;
-            }
-            if max_level < DifficultyLevel::TripleLinear {
-                break;
-            }
-            if self.commit_partition_level_wave(
-                &mut pending,
-                &mut matched,
-                &mut bifurcation_scratch,
                 DifficultyLevel::TripleLinear,
-                &mut found_cleared,
-                &mut made_progress,
-            ) {
-                continue;
-            }
-            if max_level < DifficultyLevel::TripleCoupled {
-                break;
-            }
-            if self.commit_partition_level_wave(
-                &mut pending,
-                &mut matched,
-                &mut bifurcation_scratch,
                 DifficultyLevel::TripleCoupled,
-                &mut found_cleared,
-                &mut made_progress,
-            ) {
-                continue;
-            }
-            if max_level < DifficultyLevel::Bifurcation {
-                break;
-            }
-            if self.commit_partition_level_wave(
-                &mut pending,
-                &mut matched,
-                &mut bifurcation_scratch,
                 DifficultyLevel::Bifurcation,
-                &mut found_cleared,
-                &mut made_progress,
-            ) {
-                continue;
-            }
-            if max_level < DifficultyLevel::Complex {
-                break;
-            }
-            let mut committed_complex = false;
-            for (idx, value) in pending.drain(..) {
-                if self.change_cell_value(idx, value, Some(DifficultyLevel::Complex), false) {
-                    committed_complex = true;
-                    made_progress = true;
-                    found_cleared |= value == CellValue::CLEARED;
+                DifficultyLevel::Complex,
+            ] {
+                if level > max_level {
+                    break 'outer;
+                }
+                if self.commit_partition_level_wave(
+                    &mut pending,
+                    &mut matched,
+                    &mut bifurcation_scratch,
+                    level,
+                    &mut found_cleared,
+                    &mut made_progress,
+                ) {
+                    continue 'outer;
                 }
             }
-            if committed_complex {
-                self.inference_stats.record_wave(DifficultyLevel::Complex);
-            }
+            break;
         }
         (found_cleared, made_progress)
     }
@@ -3254,10 +3255,10 @@ impl MineField {
                         DifficultyLevel::EndgameMineCount
                     };
                     if global_level <= max_level {
-                        let mut wave_inferred = false;
+                        let mut committed_count = 0usize;
                         for (idx, value) in exact.forced_partition_cells {
                             if self.apply_global_deduction(idx, value, global_level) {
-                                wave_inferred = true;
+                                committed_count += 1;
                                 made_progress = true;
                                 found_cleared |= value == CellValue::CLEARED;
                             }
@@ -3271,14 +3272,20 @@ impl MineField {
                                     && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
                                     && self.apply_global_deduction(idx, ext_val, global_level)
                                 {
-                                    wave_inferred = true;
+                                    committed_count += 1;
                                     made_progress = true;
                                     found_cleared |= ext_val == CellValue::CLEARED;
                                 }
                             }
                         }
-                        if wave_inferred {
-                            self.inference_stats.record_wave(global_level);
+                        if committed_count > 0 {
+                            let effort = effort::wave_effort(
+                                global_level,
+                                effort::base_wave_effort(global_level),
+                                committed_count,
+                            );
+                            self.inference_stats
+                                .record_wave_effort(global_level, effort);
                         }
                     }
                     if let Some(summary) = cache_summary {
@@ -8313,5 +8320,110 @@ mod tests {
                 assert_eq!(board.cell_value(pt), UserCellValue::Opened(n));
             }
         }
+    }
+
+    #[test]
+    fn test_pattern_difficulty_scoring_nuances() {
+        let solve_effort = |spec: &str| {
+            let mut field = MineField::from_spec(spec);
+            let outcome = field.solve_with_options(
+                SolveOptions::new().with_level_granularity(LevelGranularity::Detailed),
+            );
+            assert!(outcome.is_complete());
+            (
+                field.inference_stats().difficulty_score(100),
+                *field.inference_stats(),
+            )
+        };
+
+        // Pair sub-patterns: straight unreduced (1.00) < corner (1.35) == reduced (1.35)
+        // < triangle (1.55) < hole (1.65) < reduced triangle T4 (1.90).
+        let (straight_score, _) = solve_effort(
+            "@121@
+             .....",
+        );
+        let (corner_score, _) = solve_effort(
+            "11.
+             ...",
+        );
+        let (reduced_score, _) = solve_effort(
+            "@*22@
+             .....",
+        );
+        let (triangle_score, _) = solve_effort(
+            "1..
+             .1.
+             ...",
+        );
+        let (hole_score, _) = solve_effort(
+            "1.1
+             @..",
+        );
+        let (t4_score, _) = solve_effort(
+            "1.*
+             .2.
+             ...",
+        );
+
+        assert_eq!(straight_score, 1.00);
+        assert_eq!(corner_score, 1.35);
+        assert_eq!(reduced_score, 1.35);
+        assert_eq!(triangle_score, 1.55);
+        assert_eq!(hole_score, 1.65);
+        assert_eq!(t4_score, 1.90);
+        assert!(straight_score < corner_score);
+        assert!(corner_score < triangle_score);
+        assert!(triangle_score < hole_score);
+        assert!(hole_score < t4_score);
+
+        // TripleLinear sub-patterns: collinear (<= 3.00) < non-collinear T-shape (3.10)
+        // < reduced non-collinear T-shape (3.50).
+        let (triple_linear_collinear, linear_stats) = solve_effort(
+            "1.3.1
+             .....",
+        );
+        let (triple_linear_t, t_stats) = solve_effort(
+            "01.
+             12.
+             ...",
+        );
+        let (triple_linear_t_reduced, t_reduced_stats) = solve_effort(
+            "*2.
+             23.
+             ...",
+        );
+        assert!(linear_stats.safe_count(DifficultyLevel::TripleLinear) > 0);
+        assert!(t_stats.safe_count(DifficultyLevel::TripleLinear) > 0);
+        assert!(t_reduced_stats.safe_count(DifficultyLevel::TripleLinear) > 0);
+        assert!(triple_linear_collinear < triple_linear_t);
+        eprintln!("{} , {}", triple_linear_t, triple_linear_t_reduced);
+        assert_eq!(triple_linear_t, 5.5);
+        assert_eq!(triple_linear_t_reduced, 6.75);
+
+        // Complex waves: a multi-cell dependency chain scores strictly higher than a short
+        // 1-2 cell Complex wave due to the committed-cell chain bonus.
+        let (short_complex_score, short_complex_stats) = solve_effort(
+            "1.@.1
+             @.3.@
+             @...@
+             @1@.@",
+        );
+        let (chain_complex_score, chain_complex_stats) = solve_effort(
+            "1...1@@@@@
+             @.3.@@@@@@
+             @...@@@@@@
+             @1@@1@@1@@
+             @@@@....@@
+             @@@@@.3.@@
+             @@@@1...1@
+             @@@@@@@@@@",
+        );
+        assert!(short_complex_stats.safe_count(DifficultyLevel::Complex) > 0);
+        assert!(
+            chain_complex_stats.safe_count(DifficultyLevel::Complex)
+                + chain_complex_stats.mine_count(DifficultyLevel::Complex)
+                > 2
+        );
+        assert!(short_complex_score < chain_complex_score);
     }
 }

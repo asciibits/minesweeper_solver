@@ -628,6 +628,18 @@ impl BitBoard {
         BitBoard(1u64 << idx.0)
     }
 
+    /// Returns `true` if all set cells lie in a single row or a single column.
+    #[inline]
+    pub fn is_axis_collinear(self) -> bool {
+        let mut row_mask = 0u8;
+        let mut col_mask = 0u8;
+        for idx in self.iter() {
+            row_mask |= 1u8 << (idx.0 >> 3);
+            col_mask |= 1u8 << (idx.0 & 7);
+        }
+        row_mask.count_ones() <= 1 || col_mask.count_ones() <= 1
+    }
+
     /// Expands an 8-bit `DirectionSet` (`NW..SE`) into the 3×3 neighborhood anchored with its
     /// top-left `(NW)` bit at `(0, 0)` (only bits `0..=18` can be set, so the LUT fits in `u32`).
     #[inline]
@@ -796,6 +808,12 @@ impl BitBoardIdx {
     pub const fn inverse_around_center(self) -> Self {
         debug_assert!(self.0 >= 9 && self.0 <= 45);
         BitBoardIdx(54 - self.0)
+    }
+
+    /// Returns `(dx, dy)` relative to [`BitBoard::CENTER`] `(3, 3)`.
+    #[inline]
+    pub const fn center_delta(self) -> (i32, i32) {
+        ((self.0 & 7) as i32 - 3, (self.0 >> 3) as i32 - 3)
     }
 }
 

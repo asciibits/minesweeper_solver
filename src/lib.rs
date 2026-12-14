@@ -63,6 +63,7 @@ mod board;
 mod cell;
 #[cfg(any(feature = "colored", feature = "debug", feature = "debug-playthrough"))]
 mod colored;
+mod effort;
 mod game;
 mod grid;
 mod hunt;

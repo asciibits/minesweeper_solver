@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{BoardConfig, DifficultyLevel, HuntCriteria, HuntStrategy, LevelGranularity};
+use crate::{BoardConfig, DifficultyLevel, HuntCriteria, HuntStrategy, LevelGranularity, effort};
 
 /// Reference calibration anchors `(area, density, no_guess_rate, rates_by_level)` measured
 /// across Beginner (`9×9/10`), Intermediate (`16×16/40`), and Expert (`30×16/99`) with
@@ -548,19 +548,6 @@ fn normal_wave_range_prob(mean: f64, stdev: f64, min_k: u32, max_k: u32) -> f64 
     normal_interval_cdf(lo, hi, mean, stdev)
 }
 
-const fn level_score_weight(level: DifficultyLevel) -> f64 {
-    match level {
-        DifficultyLevel::Basic => 0.0,
-        DifficultyLevel::Pair => 1.0,
-        DifficultyLevel::EndgameMineCount => 1.5,
-        DifficultyLevel::TripleLinear => 2.5,
-        DifficultyLevel::TripleCoupled => 4.5,
-        DifficultyLevel::Bifurcation => 6.0,
-        DifficultyLevel::MineCount => 8.0,
-        DifficultyLevel::Complex => 9.0,
-    }
-}
-
 fn estimate_score_prob(
     wave_rates: &[f64; DifficultyLevel::COUNT],
     area: f64,
@@ -577,7 +564,7 @@ fn estimate_score_prob(
     let mut var = 0.0f64;
     let pair_r = pair_dispersion_shape(density);
     for level in DifficultyLevel::ALL {
-        let w = level_score_weight(level) / norm;
+        let w = effort::level_score_weight(level) / norm;
         let lambda = wave_rates[level.index()];
         let level_var = if level == DifficultyLevel::Pair {
             lambda + (lambda * lambda) / pair_r

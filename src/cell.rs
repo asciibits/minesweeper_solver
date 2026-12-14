@@ -11,6 +11,7 @@ use std::{
 use crate::{
     Dimensions,
     bitset::BitSetIterator,
+    effort,
     grid::{BitBoardIdx, DirectionSet, Point},
 };
 
@@ -199,6 +200,7 @@ pub(crate) mod api {
         pub(crate) safe_by_level: [u32; DifficultyLevel::COUNT],
         pub(crate) mine_by_level: [u32; DifficultyLevel::COUNT],
         pub(crate) waves_by_level: [u32; DifficultyLevel::COUNT],
+        pub(crate) effort_hundredths: u64,
         pub(crate) used_fast_complex: bool,
     }
 
@@ -280,37 +282,23 @@ pub(crate) mod api {
         }
 
         /// Composite human-effort difficulty score based on non-`Basic` escalation waves weighted
-        /// by tier and normalized per 100 playable cells.
+        /// by tier and local pattern complexity, normalized per 100 playable cells.
         ///
-        /// This is a project-specific heuristic inspired by community pattern difficulty tiers
-        /// (such as *Authoritative Minesweeper* and *Minesweeper Online*) rather than a standard
-        /// external metric.
+        /// Within each tier, waves adjust for human-effort pattern variations:
+        /// - **`Pair` (`1.00` base):** linear unreduced pairs stay at `1.00`; reduction
+        ///   (flagged/inferred mines on clues) adds `+0.35`, corner wraps add `+0.35`, diagonal
+        ///   triangles add `+0.55` (up to `1.90` when reduced, e.g., `T4`), and holes / distance-2
+        ///   cavities add `+0.65` (up to `2.00` when reduced).
+        /// - **`TripleLinear` (`2.50` base):** adds `+0.40` for reduced clues and `+0.60` for
+        ///   non-collinear T-shaped patterns.
+        /// - **`TripleCoupled` (`4.50`), `Bifurcation` (`6.00`), `MineCount` (`8.00`), `Complex`
+        ///   (`9.00`):** scales upward (`+0.50` per extra cell above `2`, capped at `+5.00`) when a
+        ///   single wave resolves a long dependency chain.
         ///
-        /// Note that `difficulty_score` is less accurate when using [`LevelGranularity::Fast`]
-        /// (the default): because `TripleLinear` (`2.5`), `TripleCoupled` (`4.5`),
-        /// `Bifurcation` (`6.0`), and 4+ clue `Complex` (`9.0`) deductions are all grouped into
-        /// [`DifficultyLevel::Complex`], `Complex` waves recorded under `Fast` use a blended
-        /// `4.5` weight to approximate the mix rather than the full `9.0` weight. Use
-        /// [`LevelGranularity::Detailed`] for exact per-tier scoring.
-        ///
-        /// Because the score is normalized per 100 playable cells, it is most directly comparable
-        /// across boards of the same dimensions and mine count (a single `MineCount` wave adds
-        /// `~9.88` on `9×9`, `~3.13` on `16×16`, and `~1.67` on `30×16`). Observed
-        /// [`LevelGranularity::Detailed`] distributions on uniform no-guess boards:
-        ///
-        /// - **Beginner (`9×9/10`):** mean `1.39`, median `0.00`, p90 `4.94`, p99 `12.35` (spikes
-        ///   when `MineCount` / `Bifurcation` occurs on only 81 cells).
-        /// - **Intermediate (`16×16/40`):** mean `0.99`, median `0.39`, p90 `3.52`, p99 `5.47`.
-        /// - **Expert (`30×16/99`):** mean `2.28`, median `2.08`, p90 `4.17`, p99 `6.04`.
-        ///
-        /// As a rough guide for **Expert (`30×16/99`)** no-guess boards:
-        /// - **Easy (`0.0` – `1.5`)**: Mostly `Basic` and a few `Pair` waves (~25th percentile).
-        /// - **Average (`1.5` – `3.0`)**: Typical Expert `Pair` chains with occasional
-        ///   `EndgameMineCount` or `TripleLinear` (~25th–75th percentile).
-        /// - **Hard (`3.0` – `5.5`)**: Heavy `Pair` + `TripleLinear`, `Bifurcation`, or `MineCount`
-        ///   deductions (~75th–98th percentile).
-        /// - **Insane (`> 5.5`)**: Top ~1–2% of random no-guess boards (multiple `MineCount`,
-        ///   `Bifurcation`, or `Complex` waves).
+        /// Under [`LevelGranularity::Fast`] (the default), `TripleLinear`, `TripleCoupled`,
+        /// `Bifurcation`, and 4+ clue `Complex` waves are grouped under
+        /// [`DifficultyLevel::Complex`] with a blended `4.5` base weight. Use
+        /// [`LevelGranularity::Detailed`] for full per-tier and pattern-adjusted scoring.
         #[inline]
         pub const fn difficulty_score(&self, playable_cells: u32) -> f64 {
             let playable_cells = if playable_cells == 0 {
@@ -318,15 +306,7 @@ pub(crate) mod api {
             } else {
                 playable_cells as f64
             };
-            let complex_weight = if self.used_fast_complex { 4.5 } else { 9.0 };
-            let weighted_waves = self.wave_count(DifficultyLevel::Pair) as f64 * 1.0
-                + self.wave_count(DifficultyLevel::EndgameMineCount) as f64 * 1.5
-                + self.wave_count(DifficultyLevel::TripleLinear) as f64 * 2.5
-                + self.wave_count(DifficultyLevel::TripleCoupled) as f64 * 4.5
-                + self.wave_count(DifficultyLevel::Bifurcation) as f64 * 6.0
-                + self.wave_count(DifficultyLevel::MineCount) as f64 * 8.0
-                + self.wave_count(DifficultyLevel::Complex) as f64 * complex_weight;
-            weighted_waves / (playable_cells / 100.0)
+            self.effort_hundredths as f64 / playable_cells
         }
     }
 
@@ -417,13 +397,20 @@ impl InferenceStats {
 
     #[inline]
     pub(crate) fn record_wave(&mut self, level: DifficultyLevel) {
+        self.record_wave_effort(level, effort::base_wave_effort(level));
+    }
+
+    #[inline]
+    pub(crate) fn record_wave_effort(&mut self, level: DifficultyLevel, effort_hundredths: u64) {
         self.waves_by_level[level.index()] += 1;
+        self.effort_hundredths += effort_hundredths;
     }
 
     #[inline]
     pub(crate) fn record_fast_complex_wave(&mut self) {
         self.used_fast_complex = true;
         self.waves_by_level[DifficultyLevel::Complex.index()] += 1;
+        self.effort_hundredths += effort::FAST_COMPLEX_BASE;
     }
 
     #[inline]
@@ -1005,14 +992,16 @@ impl NeighborSets {
         self.inferred
     }
 
-    #[cfg(any(test, feature = "debug"))]
     pub(crate) fn mines(&self) -> DirectionSet {
         self.mines
     }
 
-    #[cfg(any(test, feature = "debug"))]
     pub(crate) fn all(&self) -> DirectionSet {
         self.unknown | self.opened | self.mines | self.inferred
+    }
+
+    pub(crate) fn walls(&self) -> DirectionSet {
+        !self.all()
     }
 }
 
@@ -1726,7 +1715,7 @@ mod tests {
     fn test_inference_stats_fast_vs_detailed_complex_score() {
         let mut detailed = InferenceStats::default();
         detailed.record_wave(DifficultyLevel::Complex);
-        assert!((detailed.difficulty_score(100) - 9.0).abs() < 1e-9);
+        assert!((detailed.difficulty_score(100) - 12.0).abs() < 1e-9);
 
         let mut fast = InferenceStats::default();
         fast.record_fast_complex_wave();
