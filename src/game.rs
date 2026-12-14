@@ -1826,4 +1826,16 @@ mod tests {
             Err(SolverError::Unsatisfiable)
         ));
     }
+
+    #[test]
+    fn test_game_easiest_hint_with_timeout_no_global_ping_pong_hang() {
+        let spec = "..*....*........\n..*.**..........\n*........*...***\n*.....*..*......\n*...............\n*....*...*......\n*.......*..*.**.\n.****...**...*..\n...*....**.*....\n......*.**...**.\n......***..*....\n.........*......\n......**........\n................\n*....*.........*\n..*...*.........\n================\n++.++++.++++++++\n++.+..++++++++++\n.++++++++.+++...\n.+++++.++.++++++\n.+++++++++++++++\n.++++.+++.++++++\n.+++++++.++.+..+\n+....+++...+..++\n+++.++++......++\n++++++.+...++..+\n++++++...++.++++\n+++++++++.++++++\n++++++..++++++++\n++++++++++++++++\n.++++.+++++++++.\n++.+++.++++++++.\n";
+        let mut game = Game::from_spec(spec);
+        let h1 = game
+            .easiest_hint_with_timeout(Duration::from_millis(150))
+            .expect("first hint");
+        game.expand_points([h1.point]);
+        let h2 = game.easiest_hint_with_timeout(Duration::from_millis(150));
+        assert!(h2.is_some());
+    }
 }

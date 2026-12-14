@@ -788,6 +788,7 @@ impl MineField {
             DifficultyLevel::MineCount,
             DifficultyLevel::Complex,
         ] {
+            let mut first_iter = true;
             loop {
                 let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, budget);
                 if prefix.found_safe
@@ -801,6 +802,10 @@ impl MineField {
                 if prefix.interrupted || budget.check_exhausted() {
                     return None;
                 }
+                if !first_iter && !prefix.made_progress {
+                    break;
+                }
+                first_iter = false;
                 let (found_cleared, made_progress) =
                     scratch.solve_complete_up_to_level(level, budget);
                 if found_cleared
