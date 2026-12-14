@@ -281,10 +281,10 @@ impl HuntCriteria {
     ///
     /// Typical no-guess means/p90s under [`LevelGranularity::Detailed`] are `0.91 / 3.14` on
     /// Beginner (`9×9/10`), `1.27 / 3.75` on Intermediate (`16×16/40`), and `3.89 / 7.04` on
-    /// Expert (`30×16/99`). As a general guide: **Easy** `0.0..=2.2`, **Medium** `2.2..=5.5`,
-    /// **Hard** `5.5..=9.0`, **Insane** `9.0+` (see [`InferenceStats::difficulty_score`] for full
-    /// weights and percentiles; use [`HuntCriteria::trivial`] / [`HuntCriteria::easy`] to cap
-    /// deduction tier directly).
+    /// Expert (`30×16/99`). As a general guide: **Easy** `0.0..=2.0`, **Medium** `2.0..=6.0`,
+    /// **Hard** `6.0..=10.0`, **Very Hard** `10.0..=16.0`, **Insane** `>= 16.0` (see
+    /// [`InferenceStats::difficulty_score`] for full weights and percentiles; use
+    /// [`HuntCriteria::trivial`] / [`HuntCriteria::easy`] to cap deduction tier directly).
     ///
     /// Exclusive bounds are treated identically to inclusive bounds.
     #[inline]

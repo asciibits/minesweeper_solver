@@ -324,16 +324,17 @@ pub(crate) mod api {
         /// [`HuntCriteria::easy`](crate::HuntCriteria::easy) constrain max deduction tier
         /// directly):
         /// - **Trivial (`0.0`):** `Basic`-only logic (`HuntCriteria::trivial()`).
-        /// - **Easy (`0.0..=2.2`):** light `Pair` logic (most Beginner/Intermediate boards and the
+        /// - **Easy (`0.0..=2.0`):** light `Pair` logic (most Beginner/Intermediate boards and the
         ///   easiest ~25% of Expert boards).
-        /// - **Medium (`2.2..=5.5`):** moderate `Pair` / corner / hole / triangle density or
+        /// - **Medium (`2.0..=6.0`):** moderate `Pair` / corner / hole / triangle density or
         ///   occasional `TripleLinear` / `EndgameMineCount` steps (centered around Expert's `3.53`
-        ///   median up to ~p75).
-        /// - **Hard (`5.5..=9.0`):** heavy `Pair` / `TripleLinear` / `Bifurcation` / `MineCount`
-        ///   deductions (~75th–97th percentile on Expert, ~97th–99th+ on Intermediate/Beginner).
-        /// - **Insane (`9.0+`):** multiple hard tiers, `Complex` multi-clue solves, or long
-        ///   dependency chains (~top 2–3% on Expert and rare `MineCount` endgames on smaller
-        ///   boards).
+        ///   median up to ~p80).
+        /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `Bifurcation` / `MineCount`
+        ///   deductions (~80th–98th percentile on Expert).
+        /// - **Very Hard (`10.0..=16.0`):** multiple hard tiers or `Complex` multi-clue solves
+        ///   (~98th–99.95th percentile on Expert).
+        /// - **Insane (`>= 16.0`):** extreme multi-tier / `Complex` dependency chains (top ~0.05%
+        ///   on Expert).
         #[inline]
         pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
             crate::effort::difficulty_score(self.effort_hundredths, playable_cells)
