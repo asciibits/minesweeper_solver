@@ -691,10 +691,9 @@ impl Game {
     /// [`MineField::best_guess_fast_with_predicate`]), or `None` if no non-mine unknown cells
     /// remain.
     ///
-    /// Prefer [`Game::hint`] over [`Game::easiest_hint`] / [`Game::hint_easiest`] when performance
-    /// is important, as it performs no extra scratch solving; use [`Game::easiest_hint`] /
-    /// [`Game::hint_easiest`] when you want to emulate real human deduction solving by surfacing
-    /// the lowest-difficulty unlocking cell.
+    /// Prefer [`Game::hint`] over [`Game::easiest_hint`] when performance is important, as it
+    /// performs no extra scratch solving; use [`Game::easiest_hint`] when you want to emulate real
+    /// human deduction solving by surfacing the lowest-difficulty unlocking cell.
     pub fn hint(&self) -> Option<Point> {
         self.field
             .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))

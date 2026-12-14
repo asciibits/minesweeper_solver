@@ -31,8 +31,8 @@ macro_rules! impl_board_read_methods {
                 self.$accessor().bbbv()
             }
 
-            /// Returns the ground-truth [`CellValue`] (`Mine`, `Wall`, or `Opened(0..=8)`) at
-            /// `point` on the underlying [`Board`].
+            /// Returns the ground-truth [`CellValue`](crate::CellValue) (`Mine`, `Wall`, or
+            /// `Opened(0..=8)`) at `point` on the underlying [`Board`].
             ///
             /// Unlike `MineField.cell(point)` / `Game.cell(point)` which return the
             /// player-visible and solver-inferred `BoardCell`, `board_cell(point)` always reads

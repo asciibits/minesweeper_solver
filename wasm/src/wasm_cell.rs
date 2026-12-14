@@ -30,28 +30,28 @@ pub struct CellValue {
 
 #[wasm_bindgen]
 impl CellValue {
-    /// Creates [`CellValue::Unknown`].
+    /// Creates `CellValue::Unknown`.
     pub fn unknown() -> Self {
         Self {
             inner: CoreCellValue::Unknown,
         }
     }
 
-    /// Creates [`CellValue::Wall`].
+    /// Creates `CellValue::Wall`.
     pub fn wall() -> Self {
         Self {
             inner: CoreCellValue::Wall,
         }
     }
 
-    /// Creates [`CellValue::Mine`].
+    /// Creates `CellValue::Mine`.
     pub fn mine() -> Self {
         Self {
             inner: CoreCellValue::Mine,
         }
     }
 
-    /// Creates [`CellValue::Opened(count)`] (`0..=8`).
+    /// Creates `CellValue::Opened(count)` (`0..=8`).
     pub fn opened(count: u8) -> Result<CellValue, JsError> {
         if count > 8 {
             return Err(JsError::new(&format!(
