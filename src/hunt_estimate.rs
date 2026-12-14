@@ -11,68 +11,90 @@ use std::{
 
 use crate::{BoardConfig, DifficultyLevel, HuntCriteria, HuntStrategy, LevelGranularity, effort};
 
-/// Reference calibration anchors `(area, density, no_guess_rate, rates_by_level)` measured
-/// across Beginner (`9×9/10`), Intermediate (`16×16/40`), and Expert (`30×16/99`) with
-/// [`LevelGranularity::Detailed`].
+/// Reference calibration anchors measured across Beginner (`9×9/10`), Intermediate
+/// (`16×16/40`), and Expert (`30×16/99`) with [`LevelGranularity::Detailed`], plus asymptotic
+/// `h_board + h_cell * playable` no-guess survival fitted across `81..=2500` cells.
 ///
 /// Order of rates matches `DifficultyLevel::index()`:
 /// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, Bifurcation, MineCount, Complex]`.
 #[derive(Clone, Copy)]
 struct CalibrationPoint {
     density: f64,
-    no_guess_hazard_per_cell: f64,
+    /// Per-board boundary/corner/endgame no-guess log-hazard term (tapered below 72 playable
+    /// cells).
+    no_guess_board_hazard: f64,
+    /// Per-playable-cell interior no-guess log-hazard term.
+    no_guess_cell_hazard: f64,
     wave_rates: [f64; DifficultyLevel::COUNT],
 }
 
 const CALIBRATION: [CalibrationPoint; 3] = [
-    // Beginner: 9x9/10 (playable=72, density=0.1235, ng=90.29%)
+    // Beginner: 9x9/10 (playable=72, density=0.1235, ng=89.87%)
     CalibrationPoint {
         density: 10.0 / 81.0,
-        no_guess_hazard_per_cell: 0.001418,
+        no_guess_board_hazard: 0.056,
+        no_guess_cell_hazard: 0.00070,
         wave_rates: [
-            3.550,   // Basic
-            0.452,   // Pair
-            0.010,   // EndgameMineCount
-            0.0031,  // TripleLinear
-            0.00002, // TripleCoupled (rare prior)
-            0.0013,  // Bifurcation
-            0.080,   // MineCount
-            0.00002, // Complex (rare prior)
+            4.246,   // Basic
+            0.6820,  // Pair
+            0.0084,  // EndgameMineCount
+            0.0028,  // TripleLinear
+            0.00003, // TripleCoupled (rare prior)
+            0.0011,  // Bifurcation
+            0.0620,  // MineCount
+            0.00003, // Complex (rare prior)
         ],
     },
-    // Intermediate: 16x16/40 (playable=247, density=0.15625, ng=70.78%)
+    // Intermediate: 16x16/40 (playable=247, density=0.15625, ng=70.04%)
     CalibrationPoint {
         density: 40.0 / 256.0,
-        no_guess_hazard_per_cell: 0.001399,
+        no_guess_board_hazard: 0.185,
+        no_guess_cell_hazard: 0.00069,
         wave_rates: [
-            9.978,   // Basic
-            1.499,   // Pair
-            0.029,   // EndgameMineCount
-            0.0086,  // TripleLinear
-            0.00004, // TripleCoupled (rare prior)
-            0.0032,  // Bifurcation
-            0.119,   // MineCount
-            0.00004, // Complex (rare prior)
+            11.242,  // Basic
+            1.8182,  // Pair
+            0.0264,  // EndgameMineCount
+            0.0116,  // TripleLinear
+            0.00005, // TripleCoupled (rare prior)
+            0.0044,  // Bifurcation
+            0.1176,  // MineCount
+            0.00010, // Complex
         ],
     },
-    // Expert: 30x16/99 (playable=471, density=0.20625, ng=18.65%)
+    // Expert: 30x16/99 (playable=471, density=0.20625, ng=15.14%)
     CalibrationPoint {
         density: 99.0 / 480.0,
-        no_guess_hazard_per_cell: 0.003565,
+        no_guess_board_hazard: 1.563,
+        no_guess_cell_hazard: 0.00069,
         wave_rates: [
-            31.573,  // Basic
-            8.584,   // Pair
-            0.092,   // EndgameMineCount
-            0.070,   // TripleLinear
-            0.00015, // TripleCoupled (rare prior)
-            0.018,   // Bifurcation
-            0.243,   // MineCount
-            0.00015, // Complex (rare prior)
+            32.720,  // Basic
+            9.0090,  // Pair
+            0.0774,  // EndgameMineCount
+            0.0853,  // TripleLinear
+            0.00008, // TripleCoupled
+            0.0296,  // Bifurcation
+            0.2565,  // MineCount
+            0.00080, // Complex
         ],
     },
 ];
 
 const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
+
+/// Sublinear area-scaling exponents per `DifficultyLevel` (matching empirical scaling across
+/// `81 -> 256 -> 480 -> 720 -> 2500` cells: `Basic`/`Pair` grow with frontier length `~A^0.75`,
+/// `Triple`/`Bifurcation`/`Complex` grow as `~A^0.50`, `MineCount` grows weakly as `~A^0.27`,
+/// and `EndgameMineCount` is at most once per board).
+const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
+    0.78, // Basic
+    0.75, // Pair
+    0.00, // EndgameMineCount
+    0.48, // TripleLinear
+    0.50, // TripleCoupled
+    0.50, // Bifurcation
+    0.27, // MineCount
+    0.50, // Complex
+];
 
 /// Approximate expected hunt effort returned by
 /// [`BoardHunter::estimate`](crate::BoardHunter::estimate) and [`HuntCriteria::estimate_for`].
@@ -141,16 +163,24 @@ impl Display for HuntEstimate {
     }
 }
 
-pub(crate) const DEFAULT_US_PER_CELL: f64 = 0.064;
+pub(crate) const DEFAULT_US_PER_CELL: f64 = 0.035;
 
 pub(crate) fn estimate_hunt(config: BoardConfig, criteria: HuntCriteria) -> HuntEstimate {
-    estimate_hunt_with_us_per_cell(config, criteria, DEFAULT_US_PER_CELL)
+    estimate_hunt_inner(config, criteria, None)
 }
 
 pub(crate) fn estimate_hunt_with_us_per_cell(
     config: BoardConfig,
     criteria: HuntCriteria,
     us_per_cell: f64,
+) -> HuntEstimate {
+    estimate_hunt_inner(config, criteria, Some(us_per_cell))
+}
+
+fn estimate_hunt_inner(
+    config: BoardConfig,
+    criteria: HuntCriteria,
+    custom_us_per_cell: Option<f64>,
 ) -> HuntEstimate {
     let area_u32 = config.area();
     if area_u32 == 0 || config.mine_count > area_u32 {
@@ -194,8 +224,10 @@ pub(crate) fn estimate_hunt_with_us_per_cell(
     }
 
     let mut p_levels = 1.0f64;
+    let mut wave_bounds = [(0u32, u32::MAX); DifficultyLevel::COUNT];
     for level in DifficultyLevel::ALL {
         let (min_w, max_w) = effective_wave_bounds(criteria, level);
+        wave_bounds[level.index()] = (min_w, max_w);
         if min_w > max_w {
             return impossible_estimate();
         }
@@ -203,21 +235,35 @@ pub(crate) fn estimate_hunt_with_us_per_cell(
             continue;
         }
         let lambda = wave_rates[level.index()];
-        let p_level = if level == DifficultyLevel::Pair {
-            // Pair waves cluster noticeably compared to pure Poisson on sparse/medium boards.
-            neg_binom_range_prob(lambda, pair_dispersion_shape(density), min_w, max_w)
-        } else if level == DifficultyLevel::Basic {
-            // Almost all boards with mines produce several Basic waves.
-            normal_wave_range_prob(lambda, (lambda * 1.5).max(1.0).sqrt(), min_w, max_w)
-        } else {
-            poisson_range_prob(lambda, min_w, max_w)
+        let p_level = match level {
+            DifficultyLevel::Pair => {
+                // Pair waves cluster compared to pure Poisson, with shape growing gently with area.
+                let shape = pair_dispersion_shape(density, area);
+                neg_binom_range_prob(lambda, shape, min_w, max_w)
+            }
+            DifficultyLevel::Basic => {
+                normal_wave_range_prob(lambda, (lambda * 1.5).max(1.0).sqrt(), min_w, max_w)
+            }
+            DifficultyLevel::EndgameMineCount => bernoulli_range_prob(lambda, min_w, max_w),
+            DifficultyLevel::MineCount => {
+                // MineCount almost always triggers at most once per board; blend Bernoulli for <=1
+                // with Poisson tail if min_w >= 2.
+                if max_w <= 1 || min_w <= 1 && max_w == u32::MAX {
+                    bernoulli_range_prob(lambda, min_w, max_w)
+                } else {
+                    poisson_range_prob(lambda, min_w, max_w)
+                }
+            }
+            _ => poisson_range_prob(lambda, min_w, max_w),
         };
         p_levels *= p_level;
     }
 
     let p_score = estimate_score_prob(
         &wave_rates,
+        &wave_bounds,
         area,
+        playable,
         density,
         criteria.min_difficulty_score(),
         criteria.max_difficulty_score(),
@@ -229,12 +275,7 @@ pub(crate) fn estimate_hunt_with_us_per_cell(
     }
 
     let expected_attempts = (1.0 / pass_probability).max(1.0);
-    let effective_us_per_cell = if us_per_cell.is_finite() && us_per_cell > 0.0 {
-        us_per_cell
-    } else {
-        DEFAULT_US_PER_CELL
-    };
-    let secs_per_attempt = estimate_secs_per_attempt(area, criteria, effective_us_per_cell);
+    let secs_per_attempt = estimate_secs_per_attempt(area, criteria, custom_us_per_cell);
     let expected_secs = expected_attempts * secs_per_attempt;
     let expected_duration = if expected_secs.is_finite() && expected_secs < u64::MAX as f64 {
         Duration::try_from_secs_f64(expected_secs).ok()
@@ -328,12 +369,17 @@ fn interpolate_rates(
     let c1 = CALIBRATION[i1];
     let ref_area =
         REFERENCE_AREAS[i0] + t.clamp(0.0, 1.0) * (REFERENCE_AREAS[i1] - REFERENCE_AREAS[i0]);
-    let area_scale = (area / ref_area).max(0.05);
+    let area_ratio = (area / ref_area).max(0.05);
 
-    // No-guess probability hazard per playable cell, tapered toward 0 when density -> 0 or -> 1.
-    let raw_hazard = (c0.no_guess_hazard_per_cell
-        + t * (c1.no_guess_hazard_per_cell - c0.no_guess_hazard_per_cell))
+    // No-guess log-hazard splits into a board-level corner/endgame/edge term and a weak
+    // interior per-cell term, tapered cleanly near 0 and 1 mine densities and on tiny boards.
+    let board_hazard = (c0.no_guess_board_hazard
+        + t * (c1.no_guess_board_hazard - c0.no_guess_board_hazard))
+        .max(0.01);
+    let cell_hazard = (c0.no_guess_cell_hazard
+        + t * (c1.no_guess_cell_hazard - c0.no_guess_cell_hazard))
         .max(1e-5);
+    let small_board_taper = (playable / 72.0).min(1.0);
     let edge_taper = if density < c0.density {
         (density / c0.density).clamp(0.0, 1.0)
     } else if density > 0.45 {
@@ -341,13 +387,13 @@ fn interpolate_rates(
     } else {
         1.0
     };
-    let p_no_guess = (-playable * raw_hazard * edge_taper).exp().clamp(1e-6, 1.0);
+    let total_hazard = (board_hazard * small_board_taper + cell_hazard * playable) * edge_taper;
+    let p_no_guess = (-total_hazard).exp().clamp(1e-6, 1.0);
 
     let mut wave_rates = [0.0f64; DifficultyLevel::COUNT];
     for i in 0..DifficultyLevel::COUNT {
         let r0 = c0.wave_rates[i];
         let r1 = c1.wave_rates[i];
-        // Interpolate per-cell wave rate, scaling linearly with board area.
         let base_rate = if t <= 0.0 {
             let density_ratio = (density / c0.density).clamp(0.0, 1.0);
             r0 * density_ratio
@@ -356,7 +402,8 @@ fn interpolate_rates(
             let log_r1 = r1.max(1e-9).ln();
             (log_r0 + t * (log_r1 - log_r0)).exp()
         };
-        wave_rates[i] = (base_rate * area_scale).clamp(0.0, playable);
+        let scaled = base_rate * area_ratio.powf(LEVEL_AREA_EXPONENTS[i]);
+        wave_rates[i] = scaled.clamp(0.0, playable);
     }
 
     (p_no_guess, wave_rates)
@@ -437,21 +484,50 @@ fn effective_wave_bounds(criteria: HuntCriteria, level: DifficultyLevel) -> (u32
     (min_w, max_w)
 }
 
-fn pair_dispersion_shape(density: f64) -> f64 {
-    const SHAPES: [f64; 3] = [0.28, 0.95, 3.05];
-    if density <= CALIBRATION[0].density {
-        SHAPES[0]
+fn pair_dispersion_shape(density: f64, area: f64) -> f64 {
+    const SHAPES: [f64; 3] = [0.31, 0.94, 4.15];
+    let (base, ref_area) = if density <= CALIBRATION[0].density {
+        (SHAPES[0], REFERENCE_AREAS[0])
     } else if density <= CALIBRATION[1].density {
         let t =
             (density - CALIBRATION[0].density) / (CALIBRATION[1].density - CALIBRATION[0].density);
-        SHAPES[0] + t * (SHAPES[1] - SHAPES[0])
+        (
+            SHAPES[0] + t * (SHAPES[1] - SHAPES[0]),
+            REFERENCE_AREAS[0] + t * (REFERENCE_AREAS[1] - REFERENCE_AREAS[0]),
+        )
     } else if density <= CALIBRATION[2].density {
         let t =
             (density - CALIBRATION[1].density) / (CALIBRATION[2].density - CALIBRATION[1].density);
-        SHAPES[1] + t * (SHAPES[2] - SHAPES[1])
+        (
+            SHAPES[1] + t * (SHAPES[2] - SHAPES[1]),
+            REFERENCE_AREAS[1] + t * (REFERENCE_AREAS[2] - REFERENCE_AREAS[1]),
+        )
     } else {
-        SHAPES[2]
+        (SHAPES[2], REFERENCE_AREAS[2])
+    };
+    base * (area / ref_area).max(0.1).powf(0.42)
+}
+
+fn bernoulli_range_prob(p_hit: f64, min_k: u32, max_k: u32) -> f64 {
+    if min_k > max_k {
+        return 0.0;
     }
+    if min_k == 0 && max_k == u32::MAX {
+        return 1.0;
+    }
+    if min_k > 1 {
+        return 1e-18;
+    }
+    let p = p_hit.clamp(0.0, 0.999);
+    let q = 1.0 - p;
+    let mut prob = 0.0;
+    if min_k == 0 {
+        prob += q;
+    }
+    if max_k >= 1 {
+        prob += p;
+    }
+    prob.clamp(0.0, 1.0)
 }
 
 fn poisson_range_prob(lambda: f64, min_k: u32, max_k: u32) -> f64 {
@@ -548,9 +624,62 @@ fn normal_wave_range_prob(mean: f64, stdev: f64, min_k: u32, max_k: u32) -> f64 
     normal_interval_cdf(lo, hi, mean, stdev)
 }
 
+/// Expected score contribution `(mean_hundredths, var_hundredths_sq)` per wave of `level`,
+/// accounting for pattern bonuses (`Pair`/`TripleLinear`) and multi-cell chain bonuses.
+fn effective_level_score_moments(level: DifficultyLevel, density: f64) -> (f64, f64) {
+    let base = effort::base_wave_effort(level) as f64;
+    let density_t = ((density - CALIBRATION[0].density)
+        / (CALIBRATION[2].density - CALIBRATION[0].density))
+        .clamp(0.0, 1.0);
+    match level {
+        DifficultyLevel::Basic => (0.0, 0.0),
+        DifficultyLevel::Pair => {
+            // Corners, reductions, triangles, and holes raise mean Pair effort ~1.22..1.33x.
+            let mean = base
+                + (0.20 + 0.15 * density_t) * effort::PAIR_REDUCED_BONUS as f64
+                + 0.25 * effort::PAIR_CORNER_BONUS as f64
+                + 0.15 * effort::PAIR_TRIANGLE_BONUS as f64
+                + 0.05 * effort::PAIR_HOLE_BONUS as f64;
+            let stdev = 0.25 * base;
+            (mean, stdev * stdev)
+        }
+        DifficultyLevel::EndgameMineCount => (base, 0.0),
+        DifficultyLevel::TripleLinear => {
+            let mean = base
+                + 0.30 * effort::TRIPLE_LINEAR_REDUCED_BONUS as f64
+                + 0.45 * effort::TRIPLE_LINEAR_NON_COLLINEAR_BONUS as f64;
+            let stdev = 0.30 * base;
+            (mean, stdev * stdev)
+        }
+        DifficultyLevel::TripleCoupled => {
+            let mean = base + 1.5 * effort::CHAIN_CELL_BONUS as f64;
+            let stdev = 1.5 * effort::CHAIN_CELL_BONUS as f64;
+            (mean, stdev * stdev)
+        }
+        DifficultyLevel::Bifurcation => {
+            let mean = base + 1.5 * effort::CHAIN_CELL_BONUS as f64;
+            let stdev = 2.0 * effort::CHAIN_CELL_BONUS as f64;
+            (mean, stdev * stdev)
+        }
+        DifficultyLevel::MineCount => {
+            let extra_cells = 3.0 + 3.5 * density_t;
+            let mean = base + extra_cells * effort::CHAIN_CELL_BONUS as f64;
+            let stdev = 4.5 * effort::CHAIN_CELL_BONUS as f64;
+            (mean, stdev * stdev)
+        }
+        DifficultyLevel::Complex => {
+            let mean = base + 3.0 * effort::CHAIN_CELL_BONUS as f64;
+            let stdev = 3.0 * effort::CHAIN_CELL_BONUS as f64;
+            (mean, stdev * stdev)
+        }
+    }
+}
+
 fn estimate_score_prob(
     wave_rates: &[f64; DifficultyLevel::COUNT],
+    wave_bounds: &[(u32, u32); DifficultyLevel::COUNT],
     area: f64,
+    playable: f64,
     density: f64,
     min_score: Option<f64>,
     max_score: Option<f64>,
@@ -558,26 +687,46 @@ fn estimate_score_prob(
     if min_score.is_none() && max_score.is_none() {
         return 1.0;
     }
-    let norm = (area / 100.0).max(0.01);
+    let norm = effort::SQRT_DIVISOR_SCALE * playable.max(1.0).sqrt();
 
     let mut mean = 0.0f64;
     let mut var = 0.0f64;
-    let pair_r = pair_dispersion_shape(density);
+    let pair_r = pair_dispersion_shape(density, area);
     for level in DifficultyLevel::ALL {
-        let w = effort::level_score_weight(level) / norm;
+        let (min_w, max_w) = wave_bounds[level.index()];
+        if max_w == 0 {
+            continue;
+        }
         let lambda = wave_rates[level.index()];
-        let level_var = if level == DifficultyLevel::Pair {
-            lambda + (lambda * lambda) / pair_r
+        let (cond_mean_n, cond_var_n) = if min_w > 0 {
+            let lo = min_w as f64;
+            if max_w <= min_w {
+                (lo, 0.0)
+            } else {
+                // Rare conditioned tiers (e.g. TripleLinear >= 1) typically add ~1 wave.
+                let m = lo + (lambda / (lo + 1.0)).min(0.5 * lambda + 0.2);
+                (m, (lambda * 0.5).max(0.05))
+            }
+        } else if level == DifficultyLevel::Pair {
+            (lambda, lambda + (lambda * lambda) / pair_r)
+        } else if matches!(
+            level,
+            DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount
+        ) {
+            let p = lambda.min(0.99);
+            (p, p * (1.0 - p))
         } else {
-            lambda
+            (lambda, lambda)
         };
-        mean += w * lambda;
-        var += w * w * level_var;
+
+        let (eff_mean, eff_var) = effective_level_score_moments(level, density);
+        let w = eff_mean / norm;
+        let w_var = eff_var / (norm * norm);
+        mean += w * cond_mean_n;
+        var += w * w * cond_var_n + cond_mean_n * w_var;
     }
     let stdev = var.sqrt().max(0.25);
 
-    // Difficulty scores are right-skewed: exponential tail beyond +1 stdev gives a much more
-    // realistic tail probability for rare high-score queries than a pure Gaussian tail.
     let lo = min_score.unwrap_or(f64::NEG_INFINITY);
     let hi = max_score.unwrap_or(f64::INFINITY);
     if lo > hi {
@@ -599,10 +748,8 @@ fn skewed_score_cdf(x: f64, mean: f64, stdev: f64) -> f64 {
     if z <= 1.2 {
         normal_cdf(z)
     } else {
-        // Exponential tail anchored continuously at z = 1.2 (rate calibrated around observed
-        // Expert max ~12.7 in 2,000 samples: mean ~2.45, stdev ~1.38).
         let base_tail = 1.0 - normal_cdf(1.2);
-        let tail = base_tail * (-1.15 * (z - 1.2)).exp();
+        let tail = base_tail * (-1.48 * (z - 1.2)).exp();
         (1.0 - tail).clamp(0.0, 1.0)
     }
 }
@@ -637,11 +784,20 @@ fn normal_cdf(z: f64) -> f64 {
     0.5 * (1.0 + erf)
 }
 
-fn estimate_secs_per_attempt(area: f64, criteria: HuntCriteria, base_us_per_cell: f64) -> f64 {
-    // Release-mode empirical attempt cost: ~5.25 µs at 81 cells, ~15 µs at 256, ~31 µs at 480.
-    let mut us_per_attempt = base_us_per_cell * area;
+fn estimate_secs_per_attempt(
+    area: f64,
+    criteria: HuntCriteria,
+    custom_us_per_cell: Option<f64>,
+) -> f64 {
+    // Release-mode empirical attempt cost scales sublinearly (~A^0.72) because early candidate
+    // rejection stops after the first stall (~3.9 us at 81, ~11.2 us at 256, ~16.8 us at 480,
+    // ~23.2 us at 720, ~50.5 us at 2500).
+    let mut us_per_attempt = match custom_us_per_cell {
+        Some(us) if us.is_finite() && us > 0.0 => us * area,
+        _ => DEFAULT_US_PER_CELL * 480.0 * (area / 480.0).max(0.02).powf(0.72),
+    };
     if criteria.level_granularity() == LevelGranularity::Detailed {
-        us_per_attempt *= 1.35;
+        us_per_attempt *= 1.02;
     }
     if criteria.max_guesses() > 0 {
         us_per_attempt *= 2.0;
@@ -663,8 +819,20 @@ mod tests {
         let exp = BoardHunter::no_guess(BoardConfig::EXPERT).estimate();
 
         assert!((beg.expected_attempts() - 1.11).abs() < 0.05, "{beg:?}");
-        assert!((int.expected_attempts() - 1.41).abs() < 0.05, "{int:?}");
-        assert!((exp.expected_attempts() - 5.36).abs() < 0.25, "{exp:?}");
+        assert!((int.expected_attempts() - 1.43).abs() < 0.05, "{int:?}");
+        assert!((exp.expected_attempts() - 6.60).abs() < 0.25, "{exp:?}");
+
+        let large_50 = BoardConfig::new(50, 50, 525);
+        let ng_50 = HuntCriteria::no_guess().estimate_for(large_50);
+        let easy_50 = HuntCriteria::easy().estimate_for(large_50);
+        assert!(
+            (20.0..=45.0).contains(&ng_50.expected_attempts()),
+            "{ng_50:?}"
+        );
+        assert!(
+            (50.0..=110.0).contains(&easy_50.expected_attempts()),
+            "{easy_50:?}"
+        );
 
         assert!(beg.expected_attempts() < int.expected_attempts());
         assert!(int.expected_attempts() < exp.expected_attempts());

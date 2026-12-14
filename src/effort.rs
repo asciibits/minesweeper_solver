@@ -104,12 +104,6 @@ pub(crate) const fn base_wave_effort(level: DifficultyLevel) -> u64 {
     }
 }
 
-/// Returns the base score weight (`f64`, normalized to `1.0` = `100` hundredths) for `level`.
-#[inline]
-pub(crate) const fn level_score_weight(level: DifficultyLevel) -> f64 {
-    base_wave_effort(level) as f64 / 100.0
-}
-
 /// Returns `true` if a deduced cell sits inside an opened-frontier cavity / hole.
 #[inline]
 pub(crate) fn is_hole_target(cell: Cell) -> bool {
