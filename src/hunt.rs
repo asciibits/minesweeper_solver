@@ -1,6 +1,7 @@
 //! Automated board hunting to generate Minesweeper boards satisfying solver criteria.
 
 use std::{
+    cmp::Ordering,
     fmt::{self, Display, Formatter},
     ops::{Bound, ControlFlow, RangeBounds},
     time::Duration,
@@ -11,6 +12,7 @@ use crate::{
     LevelGranularity, MineField, Point, SolveLimits, SolveOptions, SolverError, StartConstraint,
     board::Board,
     cell::DifficultyLevel,
+    effort,
     game::Game,
     grid::DirectionSet,
     hunt_estimate::{self, estimate_hunt_with_us_per_cell},
@@ -23,6 +25,9 @@ const CANDIDATE_ATTEMPT_WORK: u64 = 16;
 /// Expert), keeping JS/WASM boundary crossings rare while staying well within a ~100 ms
 /// human-perception window for UI updates and cancellation.
 const PROGRESS_WORK_INTERVAL: u64 = 65_536;
+/// Warmup work units before disabling early-rejections for a single fallback capture when no
+/// `best_so_far` board has been recorded yet.
+const FALLBACK_WARMUP_WORK: u64 = 16_384;
 const MAX_GUIDED_REPAIRS: usize = 3;
 
 /// Strategy used by [`BoardHunter`] when a candidate board stalls on a guess.
@@ -524,14 +529,17 @@ fn resolve_f64_range(range: impl RangeBounds<f64>) -> (Option<f64>, Option<f64>)
 
 /// A generated Minesweeper [`Board`] satisfying a [`BoardHunter`]'s criteria, paired with hunt
 /// metadata (`start`, `attempts`, `guesses`, and [`InferenceStats`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HuntedBoard {
     board: Board,
     start: Option<Point>,
     attempts: u64,
     guesses: u32,
     inference_stats: InferenceStats,
+    criteria_distance: f64,
 }
+
+impl Eq for HuntedBoard {}
 
 impl From<HuntedBoard> for Board {
     fn from(hunted: HuntedBoard) -> Self {
@@ -651,6 +659,16 @@ impl HuntedBoard {
     pub fn into_game(self) -> Game {
         self.board.into_game()
     }
+
+    /// Monotonic distance from satisfying all configured [`HuntCriteria`] bounds.
+    ///
+    /// Returns `0.0` for qualifying boards and a positive penalty (`> 0.0`) for near-miss
+    /// `best_so_far` candidates, where smaller values are closer to qualifying (normalized across
+    /// `bbbv`, solver tier bounds, and `difficulty_score` bounds).
+    #[inline]
+    pub const fn criteria_distance(&self) -> f64 {
+        self.criteria_distance
+    }
 }
 
 impl AsRef<Board> for HuntedBoard {
@@ -669,25 +687,82 @@ impl Display for HuntedBoard {
 /// Progress snapshot passed to [`BoardHunter::hunt_with_progress`] and
 /// [`BoardHunter::hunt_hardest_with_progress`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HuntProgress {
+pub struct HuntProgress<'a> {
     attempts: u64,
     best_score: Option<f64>,
+    best_so_far: Option<&'a HuntedBoard>,
+    best_so_far_score: Option<f64>,
+    criteria_distance: Option<f64>,
+    has_new_best: bool,
     work_used: u64,
 }
 
-impl HuntProgress {
+impl<'a> HuntProgress<'a> {
+    #[inline]
+    fn snapshot(
+        attempts: u64,
+        best_score: Option<f64>,
+        best_so_far: Option<&'a HuntedBoard>,
+        playable_cells: u32,
+        has_new_best: bool,
+        work_used: u64,
+    ) -> Self {
+        Self {
+            attempts,
+            best_score,
+            best_so_far,
+            best_so_far_score: best_score.or_else(|| {
+                best_so_far.map(|board| board.inference_stats.difficulty_score(playable_cells))
+            }),
+            criteria_distance: best_so_far.map(HuntedBoard::criteria_distance),
+            has_new_best,
+            work_used,
+        }
+    }
+
     /// Number of candidate boards evaluated so far.
     #[inline]
     pub const fn attempts(&self) -> u64 {
         self.attempts
     }
 
-    /// Highest [`InferenceStats::difficulty_score`] found so far in
+    /// Highest [`InferenceStats::difficulty_score`] among qualifying boards found so far in
     /// [`BoardHunter::hunt_hardest_with_progress`], or `None` if no qualifying board has been
     /// found yet (always `None` in [`BoardHunter::hunt_with_progress`]).
     #[inline]
     pub const fn best_score(&self) -> Option<f64> {
         self.best_score
+    }
+
+    /// Best [`HuntedBoard`] seen so far (either the best qualifying board in
+    /// [`BoardHunter::hunt_hardest_with_progress`], or the closest guess-compliant near-miss if
+    /// no qualifying board has been found yet), or `None` if no guess-compliant board has been
+    /// completed yet.
+    #[inline]
+    pub const fn best_so_far(&self) -> Option<&'a HuntedBoard> {
+        self.best_so_far
+    }
+
+    /// [`InferenceStats::difficulty_score`] of the best candidate seen so far (either the best
+    /// qualifying board, or the closest guess-compliant near-miss if no qualifying board has been
+    /// found yet), or `None` if no guess-compliant board has been completed yet.
+    #[inline]
+    pub const fn best_so_far_score(&self) -> Option<f64> {
+        self.best_so_far_score
+    }
+
+    /// Monotonic [`HuntedBoard::criteria_distance`] of [`Self::best_so_far`] (`0.0` when
+    /// qualifying, positive near-miss penalty otherwise), or `None` if no guess-compliant board
+    /// has been completed yet.
+    #[inline]
+    pub const fn criteria_distance(&self) -> Option<f64> {
+        self.criteria_distance
+    }
+
+    /// Returns `true` if [`Self::best_so_far`] improved since the previous `on_progress` call.
+    #[inline]
+    pub const fn has_new_best(&self) -> bool {
+        self.has_new_best
     }
 
     /// Total solver work units consumed so far.
@@ -701,22 +776,74 @@ impl HuntProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntOutcome {
     board: Option<HuntedBoard>,
+    best_so_far: Option<HuntedBoard>,
     attempts: u64,
     interrupted: bool,
     limits: SolveLimits,
 }
 
 impl HuntOutcome {
+    /// Returns `true` if a qualifying [`HuntedBoard`] is present in [`Self::board`].
+    #[inline]
+    pub const fn has_board(&self) -> bool {
+        self.board.is_some()
+    }
+
     /// Returns the qualifying [`HuntedBoard`], if one was found before the budget expired.
     #[inline]
     pub const fn board(&self) -> Option<&HuntedBoard> {
         self.board.as_ref()
     }
 
+    /// Takes the qualifying [`HuntedBoard`] out of `self` without invalidating remaining fields
+    /// (such as [`Self::best_so_far`]) when `None`.
+    #[inline]
+    pub fn take_board(&mut self) -> Option<HuntedBoard> {
+        self.board.take()
+    }
+
     /// Consumes `self` and returns the qualifying [`HuntedBoard`], if one was found.
     #[inline]
     pub fn into_board(self) -> Option<HuntedBoard> {
         self.board
+    }
+
+    /// Returns `true` if either [`Self::board`] or a near-miss [`Self::best_so_far`] is present.
+    #[inline]
+    pub const fn has_best_so_far(&self) -> bool {
+        self.board.is_some() || self.best_so_far.is_some()
+    }
+
+    /// Returns the best [`HuntedBoard`] found so far: the qualifying [`Self::board`] if one was
+    /// found, or the closest guess-compliant candidate evaluated before early termination (if any).
+    #[inline]
+    pub const fn best_so_far(&self) -> Option<&HuntedBoard> {
+        match &self.board {
+            Some(board) => Some(board),
+            None => self.best_so_far.as_ref(),
+        }
+    }
+
+    /// Takes [`Self::best_so_far`] out of `self` without invalidating remaining fields when `None`.
+    #[inline]
+    pub fn take_best_so_far(&mut self) -> Option<HuntedBoard> {
+        self.board.take().or_else(|| self.best_so_far.take())
+    }
+
+    /// Consumes `self` and returns [`Self::best_so_far`].
+    #[inline]
+    pub fn into_best_so_far(self) -> Option<HuntedBoard> {
+        self.board.or(self.best_so_far)
+    }
+
+    /// Monotonic [`HuntedBoard::criteria_distance`] of [`Self::best_so_far`], or `None` if no
+    /// board or near-miss was recorded.
+    #[inline]
+    pub const fn criteria_distance(&self) -> Option<f64> {
+        match self.best_so_far() {
+            Some(board) => Some(board.criteria_distance()),
+            None => None,
+        }
     }
 
     /// Number of candidate boards evaluated during this hunt (including `attempts` prior to
@@ -1007,12 +1134,16 @@ impl BoardHunter {
         let mut attempts = 0u64;
         let mut next_progress_work = PROGRESS_WORK_INTERVAL;
         let mut best: Option<(f64, HuntedBoard)> = None;
+        let mut best_fallback: Option<(FallbackRank, HuntedBoard)> = None;
+        let mut has_new_best = false;
+        let prefer_higher = self.criteria.prefer_higher_fallback_score(true);
 
         let criteria_granularity = self.criteria.level_granularity();
         loop {
             if budget.check_exhausted() {
                 return Ok(HuntOutcome {
                     board: best.map(|(_, board)| board),
+                    best_so_far: best_fallback.map(|(_, board)| board),
                     attempts,
                     interrupted: true,
                     limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1021,14 +1152,23 @@ impl BoardHunter {
             let work_used = budget.work_used();
             if work_used >= next_progress_work {
                 next_progress_work = work_used.saturating_add(PROGRESS_WORK_INTERVAL);
-                let progress = HuntProgress {
-                    attempts,
-                    best_score: best.as_ref().map(|(score, _)| *score),
-                    work_used,
+                let (best_qualifying_score, best_so_far) = match &best {
+                    Some((score, board)) => (Some(*score), Some(board)),
+                    None => (None, best_fallback.as_ref().map(|(_, board)| board)),
                 };
+                let progress = HuntProgress::snapshot(
+                    attempts,
+                    best_qualifying_score,
+                    best_so_far,
+                    playable_cells,
+                    has_new_best,
+                    work_used,
+                );
+                has_new_best = false;
                 if on_progress(&progress).is_break() {
                     return Ok(HuntOutcome {
                         board: best.map(|(_, board)| board),
+                        best_so_far: best_fallback.map(|(_, board)| board),
                         attempts,
                         interrupted: true,
                         limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1049,7 +1189,11 @@ impl BoardHunter {
             if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
-            if self.criteria.strategy == HuntStrategy::UniformRejection
+            let allow_early_exit = best.is_some()
+                || best_fallback.is_some()
+                || budget.work_used() < FALLBACK_WARMUP_WORK;
+            if allow_early_exit
+                && self.criteria.strategy == HuntStrategy::UniformRejection
                 && self.criteria.has_bbbv_bounds()
                 && !self.criteria.matches_bbbv(self.game.board().bbbv())
             {
@@ -1063,6 +1207,7 @@ impl BoardHunter {
                 max_rounds,
                 self.criteria,
                 criteria_granularity,
+                allow_early_exit,
                 &mut budget,
                 &mut entropy,
             ) {
@@ -1071,6 +1216,31 @@ impl BoardHunter {
                         && self.criteria.has_bbbv_bounds()
                         && !self.criteria.matches_bbbv(self.game.board().bbbv())
                     {
+                        if best.is_none()
+                            && record_near_miss(
+                                &mut best_fallback,
+                                &mut has_new_best,
+                                &mut self.game,
+                                start,
+                                max_rounds,
+                                attempts,
+                                self.criteria,
+                                criteria_granularity,
+                                prefer_higher,
+                                fast_stats,
+                                fast_guesses,
+                                playable_cells,
+                                &mut budget,
+                            )?
+                        {
+                            return Ok(HuntOutcome {
+                                board: None,
+                                best_so_far: best_fallback.map(|(_, board)| board),
+                                attempts,
+                                interrupted: true,
+                                limits: budget.remaining_options_for(normalized_options).limits(),
+                            });
+                        }
                         continue;
                     }
                     let (inference_stats, guesses) =
@@ -1084,16 +1254,48 @@ impl BoardHunter {
                                 max_rounds,
                                 self.criteria,
                                 LevelGranularity::Detailed,
+                                true,
                                 &mut budget,
                                 &mut entropy,
                             ) {
                                 CandidateEval::Qualified(detailed_stats, detailed_guesses) => {
                                     (detailed_stats, detailed_guesses)
                                 }
+                                CandidateEval::NearMiss(detailed_stats, detailed_guesses) => {
+                                    if best.is_none()
+                                        && record_near_miss(
+                                            &mut best_fallback,
+                                            &mut has_new_best,
+                                            &mut self.game,
+                                            start,
+                                            max_rounds,
+                                            attempts,
+                                            self.criteria,
+                                            LevelGranularity::Detailed,
+                                            prefer_higher,
+                                            detailed_stats,
+                                            detailed_guesses,
+                                            playable_cells,
+                                            &mut budget,
+                                        )?
+                                    {
+                                        return Ok(HuntOutcome {
+                                            board: None,
+                                            best_so_far: best_fallback.map(|(_, board)| board),
+                                            attempts,
+                                            interrupted: true,
+                                            limits: budget
+                                                .remaining_options_for(normalized_options)
+                                                .limits(),
+                                        });
+                                    }
+                                    continue;
+                                }
                                 CandidateEval::Rejected => continue,
                                 CandidateEval::Interrupted => {
                                     return Ok(HuntOutcome {
                                         board: best.map(|(_, board)| board),
+                                        best_so_far: best_fallback.map(|(_, board)| board),
                                         attempts,
                                         interrupted: true,
                                         limits: budget
@@ -1108,6 +1310,7 @@ impl BoardHunter {
                         .as_ref()
                         .is_none_or(|(best_score, _)| score > *best_score)
                     {
+                        best_fallback = None;
                         best = Some((
                             score,
                             HuntedBoard {
@@ -1116,14 +1319,44 @@ impl BoardHunter {
                                 attempts,
                                 guesses,
                                 inference_stats,
+                                criteria_distance: 0.0,
                             },
                         ));
+                        has_new_best = true;
+                    }
+                }
+                CandidateEval::NearMiss(fast_stats, fast_guesses) => {
+                    if best.is_none()
+                        && record_near_miss(
+                            &mut best_fallback,
+                            &mut has_new_best,
+                            &mut self.game,
+                            start,
+                            max_rounds,
+                            attempts,
+                            self.criteria,
+                            criteria_granularity,
+                            prefer_higher,
+                            fast_stats,
+                            fast_guesses,
+                            playable_cells,
+                            &mut budget,
+                        )?
+                    {
+                        return Ok(HuntOutcome {
+                            board: None,
+                            best_so_far: best_fallback.map(|(_, board)| board),
+                            attempts,
+                            interrupted: true,
+                            limits: budget.remaining_options_for(normalized_options).limits(),
+                        });
                     }
                 }
                 CandidateEval::Rejected => {}
                 CandidateEval::Interrupted => {
                     return Ok(HuntOutcome {
                         board: best.map(|(_, board)| board),
+                        best_so_far: best_fallback.map(|(_, board)| board),
                         attempts,
                         interrupted: true,
                         limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1304,14 +1537,20 @@ impl BoardHunter {
 
         let normalized_options = SolveOptions::from(limits).normalize();
         let mut budget = SolveBudget::from_options(normalized_options);
-        let max_rounds = (self.width() * self.height()) as usize;
+        let playable_cells = self.board_config.area();
+        let max_rounds = playable_cells as usize;
         let mut attempts = 0u64;
         let mut next_progress_work = PROGRESS_WORK_INTERVAL;
+        let criteria_granularity = self.criteria.level_granularity();
+        let prefer_higher = self.criteria.prefer_higher_fallback_score(false);
+        let mut best_fallback: Option<(FallbackRank, HuntedBoard)> = None;
+        let mut has_new_best = false;
 
         loop {
             if budget.check_exhausted() {
                 return Ok(HuntOutcome {
                     board: None,
+                    best_so_far: best_fallback.map(|(_, board)| board),
                     attempts,
                     interrupted: true,
                     limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1320,14 +1559,19 @@ impl BoardHunter {
             let work_used = budget.work_used();
             if work_used >= next_progress_work {
                 next_progress_work = work_used.saturating_add(PROGRESS_WORK_INTERVAL);
-                let progress = HuntProgress {
+                let progress = HuntProgress::snapshot(
                     attempts,
-                    best_score: None,
+                    None,
+                    best_fallback.as_ref().map(|(_, board)| board),
+                    playable_cells,
+                    has_new_best,
                     work_used,
-                };
+                );
+                has_new_best = false;
                 if on_progress(&progress).is_break() {
                     return Ok(HuntOutcome {
                         board: None,
+                        best_so_far: best_fallback.map(|(_, board)| board),
                         attempts,
                         interrupted: true,
                         limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1349,7 +1593,10 @@ impl BoardHunter {
             if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
                 continue;
             }
-            if self.criteria.strategy == HuntStrategy::UniformRejection
+            let allow_early_exit =
+                best_fallback.is_some() || budget.work_used() < FALLBACK_WARMUP_WORK;
+            if allow_early_exit
+                && self.criteria.strategy == HuntStrategy::UniformRejection
                 && self.criteria.has_bbbv_bounds()
                 && !self.criteria.matches_bbbv(self.game.board().bbbv())
             {
@@ -1362,7 +1609,8 @@ impl BoardHunter {
                 start,
                 max_rounds,
                 self.criteria,
-                self.criteria.level_granularity(),
+                criteria_granularity,
+                allow_early_exit,
                 &mut budget,
                 &mut entropy,
             ) {
@@ -1371,6 +1619,29 @@ impl BoardHunter {
                         && self.criteria.has_bbbv_bounds()
                         && !self.criteria.matches_bbbv(self.game.board().bbbv())
                     {
+                        if record_near_miss(
+                            &mut best_fallback,
+                            &mut has_new_best,
+                            &mut self.game,
+                            start,
+                            max_rounds,
+                            attempts,
+                            self.criteria,
+                            criteria_granularity,
+                            prefer_higher,
+                            inference_stats,
+                            guesses,
+                            playable_cells,
+                            &mut budget,
+                        )? {
+                            return Ok(HuntOutcome {
+                                board: None,
+                                best_so_far: best_fallback.map(|(_, board)| board),
+                                attempts,
+                                interrupted: true,
+                                limits: budget.remaining_options_for(normalized_options).limits(),
+                            });
+                        }
                         continue;
                     }
                     let board = HuntedBoard {
@@ -1379,18 +1650,46 @@ impl BoardHunter {
                         attempts,
                         guesses,
                         inference_stats,
+                        criteria_distance: 0.0,
                     };
                     return Ok(HuntOutcome {
                         board: Some(board),
+                        best_so_far: None,
                         attempts,
                         interrupted: false,
                         limits: budget.remaining_options_for(normalized_options).limits(),
                     });
                 }
+                CandidateEval::NearMiss(stats, guesses) => {
+                    if record_near_miss(
+                        &mut best_fallback,
+                        &mut has_new_best,
+                        &mut self.game,
+                        start,
+                        max_rounds,
+                        attempts,
+                        self.criteria,
+                        criteria_granularity,
+                        prefer_higher,
+                        stats,
+                        guesses,
+                        playable_cells,
+                        &mut budget,
+                    )? {
+                        return Ok(HuntOutcome {
+                            board: None,
+                            best_so_far: best_fallback.map(|(_, board)| board),
+                            attempts,
+                            interrupted: true,
+                            limits: budget.remaining_options_for(normalized_options).limits(),
+                        });
+                    }
+                }
                 CandidateEval::Rejected => {}
                 CandidateEval::Interrupted => {
                     return Ok(HuntOutcome {
                         board: None,
+                        best_so_far: best_fallback.map(|(_, board)| board),
                         attempts,
                         interrupted: true,
                         limits: budget.remaining_options_for(normalized_options).limits(),
@@ -1403,8 +1702,194 @@ impl BoardHunter {
 
 enum CandidateEval {
     Qualified(InferenceStats, u32),
+    NearMiss(InferenceStats, u32),
     Rejected,
     Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FallbackRank {
+    total_penalty: f64,
+    tie_score: f64,
+}
+
+impl FallbackRank {
+    fn compute(
+        criteria: HuntCriteria,
+        board: &Board,
+        stats: &InferenceStats,
+        playable_cells: u32,
+        prefer_higher: bool,
+    ) -> Self {
+        // Scale 3BV misses into difficulty-score units (~10:1 on Expert 480 cells, so a miss of
+        // 20 on 3BV matches a miss of 2.0 on difficulty_score) while scaling naturally on
+        // smaller or larger boards.
+        let bbbv_penalty = if criteria.has_bbbv_bounds() {
+            let bbbv = board.bbbv();
+            let bbbv_dist = if bbbv < criteria.min_bbbv {
+                (criteria.min_bbbv - bbbv) as f64
+            } else if bbbv > criteria.max_bbbv {
+                (bbbv - criteria.max_bbbv) as f64
+            } else {
+                0.0
+            };
+            let bbbv_scale = (playable_cells as f64 / 48.0).max(3.0);
+            bbbv_dist / bbbv_scale
+        } else {
+            0.0
+        };
+
+        let mut level_penalty = 0.0f64;
+        for level in DifficultyLevel::ALL {
+            let wave_unit = effort::base_wave_effort(level).max(effort::PAIR_BASE / 2);
+            let waves = stats.wave_count(level);
+            let min_w = criteria.min_waves(level);
+            let max_w = criteria.max_waves(level);
+            let wave_miss = if waves < min_w {
+                min_w - waves
+            } else {
+                waves.saturating_sub(max_w)
+            };
+            let wave_pen = if wave_miss > 0 {
+                effort::difficulty_score(u64::from(wave_miss) * wave_unit, playable_cells)
+            } else {
+                0.0
+            };
+
+            let inf = stats.count(level);
+            let min_i = criteria.min_inferences(level);
+            let max_i = criteria.max_inferences(level);
+            let inf_miss = if inf < min_i {
+                min_i - inf
+            } else {
+                inf.saturating_sub(max_i)
+            };
+            let inf_pen = if inf_miss > 0 {
+                effort::difficulty_score(u64::from(inf_miss) * (wave_unit / 2), playable_cells)
+            } else {
+                0.0
+            };
+
+            level_penalty += wave_pen.max(inf_pen);
+        }
+
+        let score = stats.difficulty_score(playable_cells);
+        let score_penalty = if let Some(min_s) = criteria.min_difficulty_score
+            && score < min_s
+        {
+            min_s - score
+        } else if let Some(max_s) = criteria.max_difficulty_score
+            && score > max_s
+        {
+            score - max_s
+        } else {
+            0.0
+        };
+
+        let total_penalty = bbbv_penalty + level_penalty + score_penalty;
+        let tie_score = if prefer_higher { -score } else { score };
+        Self {
+            total_penalty,
+            tie_score,
+        }
+    }
+
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.total_penalty
+            .total_cmp(&other.total_penalty)
+            .then_with(|| self.tie_score.total_cmp(&other.tie_score))
+            == Ordering::Less
+    }
+}
+
+impl HuntCriteria {
+    fn prefer_higher_fallback_score(self, is_hardest: bool) -> bool {
+        if is_hardest || self.min_difficulty_score.is_some() {
+            return true;
+        }
+        if self.max_difficulty_score.is_some() {
+            return false;
+        }
+        for level in DifficultyLevel::ALL {
+            if level >= DifficultyLevel::TripleLinear
+                && (self.min_waves(level) > 0 || self.min_inferences(level) > 0)
+            {
+                return true;
+            }
+        }
+        for level in DifficultyLevel::ALL {
+            if level >= DifficultyLevel::Pair
+                && (self.max_waves(level) < u32::MAX || self.max_inferences(level) < u32::MAX)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_near_miss(
+    best_fallback: &mut Option<(FallbackRank, HuntedBoard)>,
+    has_new_best: &mut bool,
+    game: &mut Game,
+    start: Option<Point>,
+    max_rounds: usize,
+    attempts: u64,
+    criteria: HuntCriteria,
+    granularity: LevelGranularity,
+    prefer_higher: bool,
+    stats: InferenceStats,
+    guesses: u32,
+    playable_cells: u32,
+    budget: &mut SolveBudget,
+) -> Result<bool, SolverError> {
+    let rank = FallbackRank::compute(
+        criteria,
+        game.board(),
+        &stats,
+        playable_cells,
+        prefer_higher,
+    );
+    if !best_fallback
+        .as_ref()
+        .is_none_or(|(best_rank, _)| rank.is_better_than(best_rank))
+    {
+        return Ok(false);
+    }
+
+    let final_stats = if granularity == LevelGranularity::Fast && !budget.check_exhausted() {
+        game.reset_field_to_board()?;
+        match eval_candidate_no_repair(
+            game,
+            start,
+            max_rounds,
+            criteria,
+            LevelGranularity::Detailed,
+            false,
+            budget,
+        ) {
+            CandidateEval::Qualified(s, _) | CandidateEval::NearMiss(s, _) => s,
+            CandidateEval::Interrupted => return Ok(true),
+            CandidateEval::Rejected => stats,
+        }
+    } else {
+        stats
+    };
+
+    *best_fallback = Some((
+        rank,
+        HuntedBoard {
+            board: game.board().clone(),
+            start,
+            attempts,
+            guesses,
+            inference_stats: final_stats,
+            criteria_distance: rank.total_penalty,
+        },
+    ));
+    *has_new_best = true;
+    Ok(false)
 }
 
 /// Attempts an in-place incremental repair on a stalled [`Game`] by swapping a mine bordering
@@ -1542,12 +2027,14 @@ fn try_apply_guess(
 ///   repaired) or can no longer satisfy `criteria` before `budget` expires.
 /// - Returns `Interrupted` if `budget` expires during evaluation (so the caller should stop hunting
 ///   immediately rather than testing more candidates).
+#[allow(clippy::too_many_arguments)]
 fn eval_candidate(
     game: &mut Game,
     start: Option<Point>,
     max_rounds: usize,
     criteria: HuntCriteria,
     granularity: LevelGranularity,
+    allow_early_exit: bool,
     budget: &mut SolveBudget,
     entropy: &mut impl EntropySource,
 ) -> CandidateEval {
@@ -1575,6 +2062,7 @@ fn eval_candidate(
                     max_rounds,
                     criteria,
                     granularity,
+                    allow_early_exit,
                     budget,
                 );
             }
@@ -1587,10 +2075,11 @@ fn eval_candidate(
             {
                 CandidateEval::Qualified(stats, guesses)
             } else {
-                CandidateEval::Rejected
+                CandidateEval::NearMiss(stats, guesses)
             };
         }
-        if repairs == 0
+        if allow_early_exit
+            && repairs == 0
             && ((has_min_inferences
                 && criteria.remaining_deficit(field.inference_stats())
                     > field.remaining_inferable_count())
@@ -1641,6 +2130,7 @@ fn eval_candidate_no_repair(
     max_rounds: usize,
     criteria: HuntCriteria,
     granularity: LevelGranularity,
+    allow_early_exit: bool,
     budget: &mut SolveBudget,
 ) -> CandidateEval {
     let has_min_inferences = criteria.min_inferences.iter().any(|&c| c > 0);
@@ -1663,13 +2153,15 @@ fn eval_candidate_no_repair(
             {
                 CandidateEval::Qualified(stats, guesses)
             } else {
-                CandidateEval::Rejected
+                CandidateEval::NearMiss(stats, guesses)
             };
         }
-        if (has_min_inferences
-            && criteria.remaining_deficit(field.inference_stats())
-                > field.remaining_inferable_count())
-            || (has_max_bounds && criteria.exceeds_max(field.inference_stats(), max_rounds as u32))
+        if allow_early_exit
+            && ((has_min_inferences
+                && criteria.remaining_deficit(field.inference_stats())
+                    > field.remaining_inferable_count())
+                || (has_max_bounds
+                    && criteria.exceeds_max(field.inference_stats(), max_rounds as u32)))
         {
             return CandidateEval::Rejected;
         }
@@ -2129,6 +2621,7 @@ mod tests {
                         (w * h) as usize,
                         HuntCriteria::no_guess(),
                         LevelGranularity::Fast,
+                        true,
                         &mut budget,
                     );
                     assert!(
@@ -2354,5 +2847,298 @@ mod tests {
             invalid.hunt(0u64),
             Err(SolverError::InvalidSpec { .. })
         ));
+    }
+
+    #[test]
+    fn test_hunt_best_so_far_on_cancel_and_work_limit() {
+        // 1. `hunt_with_progress` cancelled on impossible score captures a valid `no_guess`
+        //    fallback.
+        let criteria = HuntCriteria::no_guess().with_difficulty_score(50.0..);
+        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, criteria);
+        let mut saw_progress_score = false;
+        let canceled = hunter
+            .hunt_with_progress(SolveLimits::new(), 11u64, |progress| {
+                assert_eq!(progress.best_score(), None);
+                saw_progress_score |= progress.best_so_far_score().is_some();
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert!(canceled.was_interrupted());
+        assert!(canceled.board().is_none());
+        assert!(saw_progress_score);
+        let fallback_board = {
+            let fallback = canceled.best_so_far().expect("expected fallback board");
+            assert_eq!(fallback.guesses(), 0);
+            verify_no_guess_playable_with_granularity(fallback, LevelGranularity::Detailed);
+            fallback.board().clone()
+        };
+        let owned = canceled
+            .into_best_so_far()
+            .expect("expected owned fallback");
+        assert_eq!(owned.board(), &fallback_board);
+
+        // 2. `hunt_with_limits` work limit expiration also exposes `best_so_far`.
+        let timed_out = hunter
+            .hunt_with_limits(SolveLimits::new().with_max_work(120_000), 19u64)
+            .unwrap();
+        assert!(timed_out.was_interrupted());
+        assert!(timed_out.board().is_none());
+        let lim_fallback = timed_out.best_so_far().expect("expected fallback on limit");
+        verify_no_guess_playable_with_granularity(lim_fallback, LevelGranularity::Detailed);
+
+        // 3. `hunt_hardest_with_progress` cancelled before any qualifying board still populates
+        //    `best_so_far` while keeping `board()` == `None`.
+        let hardest_missed = hunter
+            .hunt_hardest_with_progress(SolveLimits::new(), 23u64, |progress| {
+                assert_eq!(progress.best_score(), None);
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert!(hardest_missed.was_interrupted());
+        assert!(hardest_missed.board().is_none());
+        assert!(hardest_missed.best_so_far().is_some());
+
+        // 4. `trivial()` on Expert hits warmup fallback capture and returns a `no_guess` fallback.
+        let mut exp_trivial = BoardHunter::new(BoardConfig::EXPERT, HuntCriteria::trivial());
+        let trivial_limit = exp_trivial
+            .hunt_with_limits(SolveLimits::new().with_max_work(150_000), 5u64)
+            .unwrap();
+        if trivial_limit.board().is_none() {
+            let best = trivial_limit
+                .best_so_far()
+                .expect("expected warmup fallback for trivial Expert");
+            assert_eq!(best.guesses(), 0);
+            verify_no_guess_playable_with_granularity(best, LevelGranularity::Detailed);
+        }
+
+        // 5. Normal qualifying hunt returns the same board from `board()` and `best_so_far()`.
+        let mut easy = BoardHunter::no_guess(BoardConfig::BEGINNER);
+        let ok = easy.hunt_with_limits(SolveLimits::new(), 1u64).unwrap();
+        assert!(!ok.was_interrupted());
+        assert!(ok.board().is_some());
+        assert_eq!(ok.best_so_far(), ok.board());
+    }
+
+    #[test]
+    fn test_fallback_rank_range_proportionality() {
+        let expert_area = BoardConfig::EXPERT.area(); // 480 -> bbbv_scale = 10.0
+        let board = Board::from_points(
+            Dimensions::new(30, 16),
+            (0..99).map(|i| Point::new((i * 3) % 30, (i * 3) / 30)),
+        );
+        let bbbv_a = board.bbbv();
+        let mut stats_8 = InferenceStats::default();
+        // 480 cells -> 20 * sqrt(480) ~= 438.18; 3505 hundredths -> score ~= 8.00
+        stats_8.record_wave_effort(DifficultyLevel::Complex, 3_505);
+        let mut stats_4 = InferenceStats::default();
+        stats_4.record_wave_effort(DifficultyLevel::Complex, 1_752); // score ~= 4.00
+
+        let rank_small_bbbv_miss = FallbackRank::compute(
+            HuntCriteria::no_guess()
+                .with_bbbv((bbbv_a + 5)..)
+                .with_difficulty_score(8.0..),
+            &board,
+            &stats_8,
+            expert_area,
+            true,
+        );
+        let rank_large_score_miss = FallbackRank::compute(
+            HuntCriteria::no_guess()
+                .with_bbbv(bbbv_a..)
+                .with_difficulty_score(8.0..),
+            &board,
+            &stats_4,
+            expert_area,
+            true,
+        );
+        // 5/10 = 0.50 penalty vs 4.00 difficulty miss penalty: small 3BV miss wins!
+        assert!(rank_small_bbbv_miss.is_better_than(&rank_large_score_miss));
+
+        // 20 miss on 3BV (20/10 = 2.0) closely matches a 2.0 miss on difficulty_score.
+        let rank_20_bbbv = FallbackRank::compute(
+            HuntCriteria::no_guess()
+                .with_bbbv((bbbv_a + 20)..)
+                .with_difficulty_score(8.0..),
+            &board,
+            &stats_8,
+            expert_area,
+            true,
+        );
+        let mut stats_6 = InferenceStats::default();
+        stats_6.record_wave_effort(DifficultyLevel::Complex, 2_629); // score ~= 6.00 (miss 2.00)
+        let rank_2_score = FallbackRank::compute(
+            HuntCriteria::no_guess()
+                .with_bbbv(bbbv_a..)
+                .with_difficulty_score(8.0..),
+            &board,
+            &stats_6,
+            expert_area,
+            true,
+        );
+        assert!((rank_20_bbbv.total_penalty - rank_2_score.total_penalty).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_hunt_progress_and_outcome_take_apis() {
+        // 1. `hunt_with_progress`: near-miss `best_so_far`, `has_new_best`, and monotonic
+        //    `criteria_distance` across ticks, then `take_board()` / `take_best_so_far()`.
+        let near_miss_criteria = HuntCriteria::no_guess().with_difficulty_score(50.0..);
+        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, near_miss_criteria);
+        let mut new_best_ticks = 0u32;
+        let mut unchanged_ticks = 0u32;
+        let mut prev_dist: Option<f64> = None;
+        let mut captured_last_board = None;
+        let mut outcome = hunter
+            .hunt_with_progress(
+                SolveLimits::new().with_max_work(400_000),
+                77u64,
+                |progress| {
+                    if let Some(board) = progress.best_so_far() {
+                        let dist = progress.criteria_distance().expect("distance present");
+                        assert!(dist > 0.0);
+                        assert_eq!(board.criteria_distance(), dist);
+                        assert_eq!(progress.best_so_far_score(), Some(board.difficulty_score()));
+                        if let Some(prev) = prev_dist {
+                            assert!(dist <= prev + 1e-12);
+                        }
+                        prev_dist = Some(dist);
+                        if progress.has_new_best() {
+                            new_best_ticks += 1;
+                        } else {
+                            unchanged_ticks += 1;
+                        }
+                        captured_last_board = Some(board.board().clone());
+                    } else {
+                        assert!(!progress.has_new_best());
+                        assert_eq!(progress.criteria_distance(), None);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(outcome.was_interrupted());
+        assert!(new_best_ticks >= 1);
+        assert!(unchanged_ticks >= 1);
+        assert!(captured_last_board.is_some());
+        assert!(!outcome.has_board());
+        assert!(outcome.has_best_so_far());
+        assert!(outcome.criteria_distance().is_some_and(|d| d > 0.0));
+        // Taking `board` when absent leaves `best_so_far` intact.
+        assert!(outcome.take_board().is_none());
+        assert!(outcome.has_best_so_far());
+        let fallback = outcome.take_best_so_far().expect("expected fallback");
+        assert!(fallback.criteria_distance() > 0.0);
+        assert!(!outcome.has_best_so_far());
+        assert!(outcome.take_best_so_far().is_none());
+
+        // 2. `hunt_hardest_with_progress`: qualifying candidate has `criteria_distance() == 0.0` on
+        //    both `HuntProgress` and `HuntOutcome`, and `take_board()` empties outcome.
+        let mut easy_hardest = BoardHunter::no_guess(BoardConfig::BEGINNER);
+        let mut saw_qualifying_progress = false;
+        let mut hardest_outcome = easy_hardest
+            .hunt_hardest_with_progress(
+                SolveLimits::new().with_max_work(300_000),
+                31u64,
+                |progress| {
+                    if progress.best_score().is_some() {
+                        saw_qualifying_progress = true;
+                        assert_eq!(progress.criteria_distance(), Some(0.0));
+                        let best = progress.best_so_far().expect("expected qualifying board");
+                        assert_eq!(best.criteria_distance(), 0.0);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(saw_qualifying_progress);
+        assert!(hardest_outcome.has_board());
+        assert!(hardest_outcome.has_best_so_far());
+        assert_eq!(hardest_outcome.criteria_distance(), Some(0.0));
+        let taken = hardest_outcome.take_board().expect("expected board");
+        assert_eq!(taken.criteria_distance(), 0.0);
+        assert!(!hardest_outcome.has_board());
+        assert!(!hardest_outcome.has_best_so_far());
+    }
+
+    #[test]
+    fn test_hunt_progress_and_outcome_take_apis() {
+        // 1. `hunt_with_progress`: near-miss `best_so_far`, `has_new_best`, and monotonic
+        //    `criteria_distance` across ticks, then `take_board()` / `take_best_so_far()`.
+        let near_miss_criteria = HuntCriteria::no_guess().with_difficulty_score(50.0..);
+        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, near_miss_criteria);
+        let mut new_best_ticks = 0u32;
+        let mut unchanged_ticks = 0u32;
+        let mut prev_dist: Option<f64> = None;
+        let mut captured_last_board = None;
+        let mut outcome = hunter
+            .hunt_with_progress(
+                SolveLimits::new().with_max_work(400_000),
+                77u64,
+                |progress| {
+                    if let Some(board) = progress.best_so_far() {
+                        let dist = progress.criteria_distance().expect("distance present");
+                        assert!(dist > 0.0);
+                        assert_eq!(board.criteria_distance(), dist);
+                        assert_eq!(progress.best_so_far_score(), Some(board.difficulty_score()));
+                        if let Some(prev) = prev_dist {
+                            assert!(dist <= prev + 1e-12);
+                        }
+                        prev_dist = Some(dist);
+                        if progress.has_new_best() {
+                            new_best_ticks += 1;
+                        } else {
+                            unchanged_ticks += 1;
+                        }
+                        captured_last_board = Some(board.board().clone());
+                    } else {
+                        assert!(!progress.has_new_best());
+                        assert_eq!(progress.criteria_distance(), None);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(outcome.was_interrupted());
+        assert!(new_best_ticks >= 1);
+        assert!(unchanged_ticks >= 1);
+        assert!(captured_last_board.is_some());
+        assert!(!outcome.has_board());
+        assert!(outcome.has_best_so_far());
+        assert!(outcome.criteria_distance().is_some_and(|d| d > 0.0));
+        // Taking `board` when absent leaves `best_so_far` intact.
+        assert!(outcome.take_board().is_none());
+        assert!(outcome.has_best_so_far());
+        let fallback = outcome.take_best_so_far().expect("expected fallback");
+        assert!(fallback.criteria_distance() > 0.0);
+        assert!(!outcome.has_best_so_far());
+        assert!(outcome.take_best_so_far().is_none());
+
+        // 2. `hunt_hardest_with_progress`: qualifying candidate has `criteria_distance() == 0.0`
+        //    on both `HuntProgress` and `HuntOutcome`, and `take_board()` empties outcome.
+        let mut easy_hardest = BoardHunter::no_guess(BoardConfig::BEGINNER);
+        let mut saw_qualifying_progress = false;
+        let mut hardest_outcome = easy_hardest
+            .hunt_hardest_with_progress(
+                SolveLimits::new().with_max_work(300_000),
+                31u64,
+                |progress| {
+                    if progress.best_score().is_some() {
+                        saw_qualifying_progress = true;
+                        assert_eq!(progress.criteria_distance(), Some(0.0));
+                        let best = progress.best_so_far().expect("expected qualifying board");
+                        assert_eq!(best.criteria_distance(), 0.0);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(saw_qualifying_progress);
+        assert!(hardest_outcome.has_board());
+        assert!(hardest_outcome.has_best_so_far());
+        assert_eq!(hardest_outcome.criteria_distance(), Some(0.0));
+        let taken = hardest_outcome.take_board().expect("expected board");
+        assert_eq!(taken.criteria_distance(), 0.0);
+        assert!(!hardest_outcome.has_board());
+        assert!(!hardest_outcome.has_best_so_far());
     }
 }

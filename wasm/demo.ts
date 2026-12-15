@@ -41,7 +41,7 @@ async function main(): Promise<void> {
     }
   );
 
-  const hunted = outcome.into_board();
+  const hunted = outcome.take_board();
   if (!hunted) {
     console.log(`Hunt stopped before finding a board (attempts=${outcome.attempts()}).`);
     return;

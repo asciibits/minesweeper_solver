@@ -24,7 +24,11 @@ fn call_progress(on_progress: &Function, progress: &CoreHuntProgress) -> Control
     let js_progress = HuntProgress {
         attempts: progress.attempts() as f64,
         best_score: progress.best_score(),
+        best_so_far_score: progress.best_so_far_score(),
+        criteria_distance: progress.criteria_distance(),
+        has_new_best: progress.has_new_best(),
         work_used: progress.work_used() as f64,
+        best_so_far: progress.best_so_far().cloned(),
     };
     let keep_going = on_progress
         .call1(&JsValue::NULL, &JsValue::from(js_progress))
@@ -299,14 +303,43 @@ impl Default for HuntCriteria {
 
 /// Progress snapshot passed to `on_progress` callbacks during a hunt.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HuntProgress {
     /// Candidate boards evaluated so far.
     pub attempts: f64,
-    /// Best difficulty score found so far (during `hunt_hardest*` calls), or `undefined`.
+    /// Best difficulty score among qualifying boards found so far (`hunt_hardest*`), or
+    /// `undefined`.
     pub best_score: Option<f64>,
+    /// Difficulty score of the best candidate seen so far (either qualifying or closest
+    /// guess-compliant near-miss), or `undefined`.
+    pub best_so_far_score: Option<f64>,
+    /// Monotonic criteria closeness of [`Self::best_so_far`] (`0.0` when qualifying, smaller
+    /// `> 0.0` values are closer near-misses), or `undefined`.
+    pub criteria_distance: Option<f64>,
+    /// Returns `true` when [`Self::best_so_far`] improved since the previous `on_progress` call.
+    pub has_new_best: bool,
     /// Deterministic solver work units consumed so far.
     pub work_used: f64,
+    best_so_far: Option<CoreHuntedBoard>,
+}
+
+#[wasm_bindgen]
+impl HuntProgress {
+    /// Returns `true` if a qualifying or near-miss `best_so_far` board has been recorded so far.
+    pub fn has_best_so_far(&self) -> bool {
+        self.best_so_far.is_some()
+    }
+
+    /// Returns a clone of the best [`HuntedBoard`] seen so far, or `undefined`.
+    pub fn best_so_far(&self) -> Option<HuntedBoard> {
+        self.best_so_far.clone().map(|inner| HuntedBoard { inner })
+    }
+
+    /// Moves the best [`HuntedBoard`] seen so far out of this progress snapshot without cloning,
+    /// leaving `undefined` on subsequent calls.
+    pub fn take_best_so_far(&mut self) -> Option<HuntedBoard> {
+        self.best_so_far.take().map(|inner| HuntedBoard { inner })
+    }
 }
 
 /// Qualifying board returned by [`BoardHunter`].
@@ -373,6 +406,12 @@ impl HuntedBoard {
         self.inner.difficulty_score()
     }
 
+    /// Monotonic distance from satisfying all configured [`HuntCriteria`] bounds (`0.0` when
+    /// qualifying, `> 0.0` for near-misses where smaller values are closer).
+    pub fn criteria_distance(&self) -> f64 {
+        self.inner.criteria_distance()
+    }
+
     /// Creates a playable [`Game`] from a clone of this board.
     pub fn to_game(&self) -> Game {
         Game {
@@ -403,6 +442,11 @@ pub struct HuntOutcome {
 
 #[wasm_bindgen]
 impl HuntOutcome {
+    /// Returns `true` if a qualifying [`HuntedBoard`] was found.
+    pub fn has_board(&self) -> bool {
+        self.inner.has_board()
+    }
+
     /// Returns a clone of the qualifying [`HuntedBoard`], if one was found.
     pub fn board(&self) -> Option<HuntedBoard> {
         self.inner
@@ -411,9 +455,56 @@ impl HuntOutcome {
             .map(|inner| HuntedBoard { inner })
     }
 
+    /// Moves the qualifying [`HuntedBoard`] out of this [`HuntOutcome`] without invalidating `self`
+    /// (safe to call before [`Self::take_best_so_far`], [`Self::attempts`], or `free()`).
+    pub fn take_board(&mut self) -> Option<HuntedBoard> {
+        self.inner.take_board().map(|inner| HuntedBoard { inner })
+    }
+
     /// Consumes this [`HuntOutcome`] and returns the qualifying [`HuntedBoard`] without cloning.
+    ///
+    /// **JS warning:** `into_*` consumes `self` unconditionally even when returning `undefined`,
+    /// freeing the wrapper pointer. Prefer [`Self::take_board`] unless `self` will not be used
+    /// afterwards.
     pub fn into_board(self) -> Option<HuntedBoard> {
         self.inner.into_board().map(|inner| HuntedBoard { inner })
+    }
+
+    /// Returns `true` if either [`Self::board`] or a near-miss [`Self::best_so_far`] is present.
+    pub fn has_best_so_far(&self) -> bool {
+        self.inner.has_best_so_far()
+    }
+
+    /// Returns a clone of the best [`HuntedBoard`] found so far: the qualifying [`Self::board`] if
+    /// found, or the closest guess-compliant candidate seen before early termination.
+    pub fn best_so_far(&self) -> Option<HuntedBoard> {
+        self.inner
+            .best_so_far()
+            .cloned()
+            .map(|inner| HuntedBoard { inner })
+    }
+
+    /// Moves [`Self::best_so_far`] out of this [`HuntOutcome`] without invalidating remaining
+    /// metadata fields (`attempts()`, `was_interrupted()`, `remaining_limits()`, `free()`).
+    pub fn take_best_so_far(&mut self) -> Option<HuntedBoard> {
+        self.inner
+            .take_best_so_far()
+            .map(|inner| HuntedBoard { inner })
+    }
+
+    /// Consumes this [`HuntOutcome`] and returns [`Self::best_so_far`] without cloning.
+    ///
+    /// **JS warning:** `into_*` consumes `self` unconditionally even when returning `undefined`.
+    /// Prefer [`Self::take_best_so_far`] if you still need to inspect or `free()` this outcome.
+    pub fn into_best_so_far(self) -> Option<HuntedBoard> {
+        self.inner
+            .into_best_so_far()
+            .map(|inner| HuntedBoard { inner })
+    }
+
+    /// Monotonic [`HuntedBoard::criteria_distance`] of [`Self::best_so_far`], or `undefined`.
+    pub fn criteria_distance(&self) -> Option<f64> {
+        self.inner.criteria_distance()
     }
 
     /// Total candidate boards evaluated during this hunt call.

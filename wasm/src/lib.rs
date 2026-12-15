@@ -100,4 +100,37 @@ mod tests {
         game.expand_point(2, 0).unwrap();
         assert_eq!(game.visible_cells(), vec![-1, 1, 0, -1, 1, 0]);
     }
+
+    #[test]
+    fn hunt_outcome_take_and_criteria_distance() {
+        let config = BoardConfig::beginner();
+        let mut criteria = HuntCriteria::no_guess();
+        criteria.with_difficulty_score(Some(50.0), None);
+        let mut hunter = BoardHunter::new(&config, &criteria).unwrap();
+        let mut limits = SolveLimits::new();
+        limits.with_max_work(120_000.0).unwrap();
+
+        let mut outcome = hunter.hunt_with_limits_seeded(&limits, 19).unwrap();
+        assert!(outcome.was_interrupted());
+        assert!(!outcome.has_board());
+        assert!(outcome.has_best_so_far());
+        assert!(outcome.criteria_distance().is_some_and(|d| d > 0.0));
+        assert!(outcome.take_board().is_none());
+        assert!(outcome.has_best_so_far());
+        let fallback = outcome.take_best_so_far().expect("expected fallback board");
+        assert!(fallback.criteria_distance() > 0.0);
+        assert!(!outcome.has_best_so_far());
+        assert!(outcome.take_best_so_far().is_none());
+
+        let mut qualifying_hunter = BoardHunter::new(&config, &HuntCriteria::no_guess()).unwrap();
+        let mut ok_outcome = qualifying_hunter
+            .hunt_with_limits_seeded(&SolveLimits::new(), 1)
+            .unwrap();
+        assert!(ok_outcome.has_board());
+        assert_eq!(ok_outcome.criteria_distance(), Some(0.0));
+        let ok_board = ok_outcome.take_board().expect("expected qualifying board");
+        assert_eq!(ok_board.criteria_distance(), 0.0);
+        assert!(!ok_outcome.has_board());
+        assert!(!ok_outcome.has_best_so_far());
+    }
 }
