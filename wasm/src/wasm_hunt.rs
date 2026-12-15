@@ -306,19 +306,25 @@ impl Default for HuntCriteria {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HuntProgress {
     /// Candidate boards evaluated so far.
+    #[wasm_bindgen(readonly)]
     pub attempts: f64,
     /// Best difficulty score among qualifying boards found so far (`hunt_hardest*`), or
     /// `undefined`.
+    #[wasm_bindgen(readonly)]
     pub best_score: Option<f64>,
     /// Difficulty score of the best candidate seen so far (either qualifying or closest
     /// guess-compliant near-miss), or `undefined`.
+    #[wasm_bindgen(readonly)]
     pub best_so_far_score: Option<f64>,
     /// Monotonic criteria closeness of [`Self::best_so_far`] (`0.0` when qualifying, smaller
     /// `> 0.0` values are closer near-misses), or `undefined`.
+    #[wasm_bindgen(readonly)]
     pub criteria_distance: Option<f64>,
     /// Returns `true` when [`Self::best_so_far`] improved since the previous `on_progress` call.
+    #[wasm_bindgen(readonly)]
     pub has_new_best: bool,
     /// Deterministic solver work units consumed so far.
+    #[wasm_bindgen(readonly)]
     pub work_used: f64,
     best_so_far: Option<CoreHuntedBoard>,
 }
