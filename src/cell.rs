@@ -427,6 +427,11 @@ impl InferenceStats {
     }
 
     #[inline]
+    pub(crate) fn record_safe(&mut self, level: DifficultyLevel) {
+        self.safe_by_level[level.index()] += 1;
+    }
+
+    #[inline]
     pub(crate) fn record_wave(&mut self, level: DifficultyLevel) {
         self.record_wave_effort(level, effort::base_wave_effort(level));
     }

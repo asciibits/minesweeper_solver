@@ -847,6 +847,7 @@ impl MineField {
                 budget,
                 &mut summary,
                 max_level,
+                true,
             );
             found_cleared |= cleared;
             made_progress |= inferred;
@@ -1382,6 +1383,14 @@ impl MineField {
         let options = SolveOptions::new()
             .with_return_early(true)
             .with_level_granularity(granularity);
+        let (_, interrupted, _, has_safe_cell) = self.solve_with_budget(options, true, budget);
+        (has_safe_cell, interrupted)
+    }
+
+    pub(crate) fn solve_basic_with_budget(&mut self, budget: &mut SolveBudget) -> (bool, bool) {
+        let options = SolveOptions::new()
+            .with_solve_depth(SolveDepth::Basic)
+            .with_return_early(true);
         let (_, interrupted, _, has_safe_cell) = self.solve_with_budget(options, true, budget);
         (has_safe_cell, interrupted)
     }
@@ -2396,6 +2405,19 @@ impl MineField {
             });
         let use_forced_only = forced_only && opts.return_early && can_skip_global;
 
+        if opts.return_early
+            && opts.level_granularity == LevelGranularity::Detailed
+            && !calculate_probabilities
+        {
+            return self.solve_complete_detailed_return_early(
+                opts,
+                use_forced_only,
+                can_skip_global,
+                exhausted_before_complete,
+                budget,
+            );
+        }
+
         if opts.return_early || (budget.is_limited() && self.partitions.len() > 1) {
             let mut ordered = std::mem::take(&mut self.partition_order_buf);
             ordered.clear();
@@ -2423,6 +2445,8 @@ impl MineField {
                         opts.level_granularity,
                         budget,
                         &mut summary,
+                        DifficultyLevel::Complex,
+                        opts.return_early,
                     )
                 } else {
                     self.solve_partition_entry(
@@ -2431,6 +2455,7 @@ impl MineField {
                         budget,
                         &mut summary,
                         DifficultyLevel::Complex,
+                        opts.return_early,
                     )
                 };
                 found_cleared |= cleared;
@@ -2452,6 +2477,7 @@ impl MineField {
                     budget,
                     &mut summary,
                     DifficultyLevel::Complex,
+                    opts.return_early,
                 );
                 found_cleared |= cleared;
                 made_progress |= inferred;
@@ -2495,6 +2521,162 @@ impl MineField {
             }
         }
 
+        self.finish_partition_solve();
+        if !exited_early && summary.interrupted == 0 && !use_forced_only {
+            self.complete_logical_summary = Some(summary);
+        } else if made_progress {
+            self.complete_logical_summary = None;
+        }
+        SolvePassOutcome {
+            found_safe: found_cleared || self.has_inferred_safe_cells(),
+            made_progress,
+            exited_early,
+            summary,
+        }
+    }
+
+    /// Global level-ordered `return_early` complete pass for `LevelGranularity::Detailed`.
+    ///
+    /// Escalates `[EndgameMineCount, TripleLinear, TripleCoupled, Bifurcation, MineCount,
+    /// Complex]` across all partitions and global constraints, returning immediately as soon as any
+    /// safe cell is deduced at the lowest possible [`DifficultyLevel`] bottleneck.
+    fn solve_complete_detailed_return_early(
+        &mut self,
+        opts: SolveOptions,
+        use_forced_only: bool,
+        can_skip_global: bool,
+        exhausted_before_complete: bool,
+        budget: &mut SolveBudget,
+    ) -> SolvePassOutcome {
+        const LEVELS: [DifficultyLevel; 6] = [
+            DifficultyLevel::EndgameMineCount,
+            DifficultyLevel::TripleLinear,
+            DifficultyLevel::TripleCoupled,
+            DifficultyLevel::Bifurcation,
+            DifficultyLevel::MineCount,
+            DifficultyLevel::Complex,
+        ];
+
+        let mut summary = PartitionSolveSummary::default();
+        let mut found_cleared = false;
+        let mut made_progress = false;
+        let mut exited_early = false;
+        let mut ordered = std::mem::take(&mut self.partition_order_buf);
+        ordered.clear();
+        ordered.extend(self.partitions.iter().map(|(pid, p)| (p.len(), pid)));
+        ordered.sort_unstable();
+
+        for &level in &LEVELS {
+            if matches!(
+                level,
+                DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount
+            ) && (can_skip_global || self.mine_count.is_none())
+            {
+                continue;
+            }
+
+            let part_max_level = match level {
+                DifficultyLevel::EndgameMineCount => DifficultyLevel::Pair,
+                DifficultyLevel::MineCount => DifficultyLevel::Bifurcation,
+                _ => level,
+            };
+
+            if !ordered.is_empty() {
+                let mut partitions = std::mem::take(&mut self.partitions);
+                let prev_skipped = summary.skipped_too_large;
+                let prev_interrupted = summary.interrupted;
+                let mut idx = 0usize;
+                while idx < ordered.len() {
+                    let pid = ordered[idx].1;
+                    let p = partitions.get_mut(&pid).unwrap();
+                    let (cleared, inferred) = if use_forced_only {
+                        self.solve_partition_forced_entry(
+                            p,
+                            LevelGranularity::Detailed,
+                            budget,
+                            &mut summary,
+                            part_max_level,
+                            true,
+                        )
+                    } else {
+                        self.solve_partition_entry(
+                            p,
+                            LevelGranularity::Detailed,
+                            budget,
+                            &mut summary,
+                            part_max_level,
+                            true,
+                        )
+                    };
+                    found_cleared |= cleared;
+                    made_progress |= inferred;
+                    if cleared {
+                        exited_early = true;
+                        break;
+                    }
+                    if summary.interrupted > prev_interrupted {
+                        break;
+                    }
+                    // If `p` solved exhaustively (cached stats/forced) with zero pending forced
+                    // cells, or was skipped as TooLarge, skip re-visiting it on higher levels.
+                    let prune_this = summary.skipped_too_large > prev_skipped
+                        || (!inferred
+                            && level != DifficultyLevel::EndgameMineCount
+                            && !p.has_pending_forced_cells(&self.cells));
+                    if prune_this {
+                        ordered.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                self.partitions = partitions;
+                if exited_early || summary.interrupted > prev_interrupted {
+                    break;
+                }
+            }
+
+            if !can_skip_global
+                && matches!(
+                    level,
+                    DifficultyLevel::EndgameMineCount
+                        | DifficultyLevel::MineCount
+                        | DifficultyLevel::Complex
+                )
+            {
+                let needs_global = self.mine_count.is_some_and(|total_mines| {
+                    let part_unknowns: usize = self
+                        .partitions
+                        .values()
+                        .map(|p| p.unknown_count(&self.cells))
+                        .sum();
+                    let ext_unknowns = (self.unknown_count as usize).saturating_sub(part_unknowns);
+                    let rem = total_mines as i64 - self.known_mine_count as i64;
+                    !(rem > part_unknowns as i64 && rem < ext_unknowns as i64)
+                });
+                if needs_global {
+                    if exhausted_before_complete || budget.check_exhausted() {
+                        if summary.interrupted == 0 {
+                            summary.interrupted += 1;
+                        }
+                        break;
+                    }
+                    let t_prob = self.metrics.start_timer();
+                    let (global_cleared, global_inferred) =
+                        self.populate_global_outcome(opts.fallback_density, None, level);
+                    found_cleared |= global_cleared;
+                    made_progress |= global_inferred;
+                    self.metrics
+                        .record_duration(Activity::GlobalDeduction, t_prob);
+                    if global_cleared {
+                        exited_early = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        ordered.clear();
+        self.partition_order_buf = ordered;
         self.finish_partition_solve();
         if !exited_early && summary.interrupted == 0 && !use_forced_only {
             self.complete_logical_summary = Some(summary);
@@ -2942,6 +3124,7 @@ impl MineField {
         &mut self,
         mut pending: Vec<(CellIdx, CellValue)>,
         max_level: DifficultyLevel,
+        return_early: bool,
     ) -> (bool, bool) {
         let mut found_cleared = false;
         let mut made_progress = false;
@@ -2967,6 +3150,17 @@ impl MineField {
                     &mut found_cleared,
                     &mut made_progress,
                 ) {
+                    if return_early && found_cleared {
+                        while self.commit_partition_level_wave(
+                            &mut pending,
+                            &mut matched,
+                            &mut bifurcation_scratch,
+                            DifficultyLevel::Basic,
+                            &mut found_cleared,
+                            &mut made_progress,
+                        ) {}
+                        break 'outer;
+                    }
                     continue 'outer;
                 }
             }
@@ -2994,6 +3188,7 @@ impl MineField {
         budget: &mut SolveBudget,
         summary: &mut PartitionSolveSummary,
         max_level: DifficultyLevel,
+        return_early: bool,
     ) -> (bool, bool) {
         let was_cached = p.stats().is_some();
         let part_len = p.len();
@@ -3044,7 +3239,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced, max_level)
+                        self.apply_partition_forced_detailed(forced, max_level, return_early)
                     }
                 }
             },
@@ -3067,6 +3262,8 @@ impl MineField {
         granularity: LevelGranularity,
         budget: &mut SolveBudget,
         summary: &mut PartitionSolveSummary,
+        max_level: DifficultyLevel,
+        return_early: bool,
     ) -> (bool, bool) {
         let was_cached = p.has_cached_logical_solve();
         let part_len = p.len();
@@ -3117,7 +3314,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced, DifficultyLevel::Complex)
+                        self.apply_partition_forced_detailed(forced, max_level, return_early)
                     }
                 }
             },
@@ -3146,7 +3343,7 @@ impl MineField {
                     if forced.is_empty() {
                         (false, false)
                     } else {
-                        self.apply_partition_forced_detailed(forced, DifficultyLevel::Complex)
+                        self.apply_partition_forced_detailed(forced, max_level, return_early)
                     }
                 }
             },
@@ -8425,5 +8622,31 @@ mod tests {
                 > 2
         );
         assert!(short_complex_score < chain_complex_score);
+    }
+
+    #[test]
+    fn test_solve_until_safe_detailed_level_ordered_across_partitions() {
+        // Smaller partition requires `Complex`, while larger partition yields a `TripleLinear`
+        // safe cell. Under `Detailed` + `return_early`, the solver must find the `TripleLinear`
+        // safe cell first without prematurely recording or committing `Complex`.
+        let mut field = MineField::from_spec(
+            "1.@.1@1.3.1
+             @.3.@@.....
+             @...@
+             @1@.@",
+        );
+        let outcome = field.solve_with_options(
+            SolveOptions::new()
+                .with_return_early(true)
+                .with_level_granularity(LevelGranularity::Detailed),
+        );
+        assert!(outcome.has_safe_cell());
+        assert!(
+            field
+                .inference_stats()
+                .safe_count(DifficultyLevel::TripleLinear)
+                > 0
+        );
+        assert_eq!(field.inference_stats().count(DifficultyLevel::Complex), 0);
     }
 }

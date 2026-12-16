@@ -16,6 +16,7 @@ use crate::{
     game::Game,
     grid::DirectionSet,
     hunt_estimate::{self, estimate_hunt_with_us_per_cell},
+    mine_field::HintKind,
     options::SolveBudget,
     time::Instant,
 };
@@ -425,6 +426,26 @@ impl HuntCriteria {
             i += 1;
         }
         false
+    }
+
+    #[inline]
+    const fn has_min_bounds(&self) -> bool {
+        if self.min_difficulty_score.is_some() {
+            return true;
+        }
+        let mut i = 0;
+        while i < DifficultyLevel::COUNT {
+            if self.min_inferences[i] > 0 || self.min_waves[i] > 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    const fn requires_human_playthrough(&self) -> bool {
+        matches!(self.level_granularity(), LevelGranularity::Detailed) || self.has_min_bounds()
     }
 
     #[inline]
@@ -1306,6 +1327,59 @@ impl BoardHunter {
                                 }
                             }
                         };
+                    if self.criteria.requires_human_playthrough() {
+                        match verify_human_playthrough(
+                            &mut self.game,
+                            start,
+                            max_rounds,
+                            self.criteria,
+                            playable_cells,
+                            &mut budget,
+                        )? {
+                            HumanVerify::Qualified => {}
+                            HumanVerify::Interrupted => {
+                                return Ok(HuntOutcome {
+                                    board: best.map(|(_, board)| board),
+                                    best_so_far: best_fallback.map(|(_, board)| board),
+                                    attempts,
+                                    interrupted: true,
+                                    limits: budget
+                                        .remaining_options_for(normalized_options)
+                                        .limits(),
+                                });
+                            }
+                            HumanVerify::Rejected(human_stats) => {
+                                if best.is_none()
+                                    && record_near_miss(
+                                        &mut best_fallback,
+                                        &mut has_new_best,
+                                        &mut self.game,
+                                        start,
+                                        max_rounds,
+                                        attempts,
+                                        self.criteria,
+                                        LevelGranularity::Detailed,
+                                        prefer_higher,
+                                        human_stats,
+                                        guesses,
+                                        playable_cells,
+                                        &mut budget,
+                                    )?
+                                {
+                                    return Ok(HuntOutcome {
+                                        board: None,
+                                        best_so_far: best_fallback.map(|(_, board)| board),
+                                        attempts,
+                                        interrupted: true,
+                                        limits: budget
+                                            .remaining_options_for(normalized_options)
+                                            .limits(),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let score = inference_stats.difficulty_score(playable_cells);
                     if best
                         .as_ref()
@@ -1645,6 +1719,57 @@ impl BoardHunter {
                         }
                         continue;
                     }
+                    if self.criteria.requires_human_playthrough() {
+                        match verify_human_playthrough(
+                            &mut self.game,
+                            start,
+                            max_rounds,
+                            self.criteria,
+                            playable_cells,
+                            &mut budget,
+                        )? {
+                            HumanVerify::Qualified => {}
+                            HumanVerify::Interrupted => {
+                                return Ok(HuntOutcome {
+                                    board: None,
+                                    best_so_far: best_fallback.map(|(_, board)| board),
+                                    attempts,
+                                    interrupted: true,
+                                    limits: budget
+                                        .remaining_options_for(normalized_options)
+                                        .limits(),
+                                });
+                            }
+                            HumanVerify::Rejected(human_stats) => {
+                                if record_near_miss(
+                                    &mut best_fallback,
+                                    &mut has_new_best,
+                                    &mut self.game,
+                                    start,
+                                    max_rounds,
+                                    attempts,
+                                    self.criteria,
+                                    LevelGranularity::Detailed,
+                                    prefer_higher,
+                                    human_stats,
+                                    guesses,
+                                    playable_cells,
+                                    &mut budget,
+                                )? {
+                                    return Ok(HuntOutcome {
+                                        board: None,
+                                        best_so_far: best_fallback.map(|(_, board)| board),
+                                        attempts,
+                                        interrupted: true,
+                                        limits: budget
+                                            .remaining_options_for(normalized_options)
+                                            .limits(),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let board = HuntedBoard {
                         board: self.game.board().clone(),
                         start,
@@ -1827,6 +1952,141 @@ impl HuntCriteria {
         }
         true
     }
+}
+
+enum HumanVerify {
+    Qualified,
+    Rejected(InferenceStats),
+    Interrupted,
+}
+
+fn human_play_matches_criteria(
+    criteria: HuntCriteria,
+    stats: &InferenceStats,
+    guesses: u32,
+    playable_cells: u32,
+) -> bool {
+    if guesses < criteria.min_guesses || guesses > criteria.max_guesses {
+        return false;
+    }
+    for level in DifficultyLevel::ALL {
+        if stats.wave_count(level) < criteria.min_waves(level)
+            || stats.count(level) < criteria.min_inferences(level)
+        {
+            return false;
+        }
+        if criteria.max_waves(level) == 0 && stats.wave_count(level) > 0 {
+            return false;
+        }
+        if criteria.max_inferences(level) == 0 && stats.count(level) > 0 {
+            return false;
+        }
+    }
+    if let Some(min_score) = criteria.min_difficulty_score
+        && stats.difficulty_score(playable_cells) < min_score
+    {
+        return false;
+    }
+    true
+}
+
+/// Verifies that `game`'s current board still satisfies `criteria`'s difficulty bottlenecks when
+/// played in single-cell `easiest_hint` human order (draining confluent `Basic` steps cleanly and
+/// revealing one `easiest_hint` cell per higher-tier step).
+fn verify_human_playthrough(
+    game: &mut Game,
+    start: Option<Point>,
+    max_rounds: usize,
+    criteria: HuntCriteria,
+    playable_cells: u32,
+    budget: &mut SolveBudget,
+) -> Result<HumanVerify, SolverError> {
+    game.reset_field_to_board()?;
+    if let Some(start) = start {
+        game.expand_points([start]);
+    }
+
+    let mut single_cell_stats = InferenceStats::default();
+    let mut human_guesses = 0u32;
+
+    for _ in 0..max_rounds {
+        if game.mine_field().is_won() {
+            let basic_stats = *game.mine_field().inference_stats();
+            let basic_idx = DifficultyLevel::Basic.index();
+            single_cell_stats.safe_by_level[basic_idx] = basic_stats.safe_by_level[basic_idx];
+            single_cell_stats.mine_by_level[basic_idx] = basic_stats.mine_by_level[basic_idx];
+            single_cell_stats.waves_by_level[basic_idx] = basic_stats.waves_by_level[basic_idx];
+            single_cell_stats.effort_hundredths += basic_stats.effort_hundredths;
+
+            return Ok(
+                if human_play_matches_criteria(
+                    criteria,
+                    &single_cell_stats,
+                    human_guesses,
+                    playable_cells,
+                ) {
+                    HumanVerify::Qualified
+                } else {
+                    HumanVerify::Rejected(single_cell_stats)
+                },
+            );
+        }
+        if budget.check_exhausted() {
+            return Ok(HumanVerify::Interrupted);
+        }
+
+        if game.mine_field().has_inferred_safe_cells() {
+            if !game.expand_inferred_safe() {
+                return Ok(HumanVerify::Rejected(single_cell_stats));
+            }
+            continue;
+        }
+
+        let (found_basic, interrupted) = game.mine_field_mut().solve_basic_with_budget(budget);
+        if interrupted {
+            return Ok(HumanVerify::Interrupted);
+        }
+        if found_basic {
+            if !game.expand_inferred_safe() {
+                return Ok(HumanVerify::Rejected(single_cell_stats));
+            }
+            continue;
+        }
+
+        let Some(hint) = game
+            .mine_field()
+            .easiest_hint_with_budget_and_predicate(budget, |_| true)
+        else {
+            return Ok(if budget.check_exhausted() {
+                HumanVerify::Interrupted
+            } else {
+                HumanVerify::Rejected(single_cell_stats)
+            });
+        };
+
+        match hint.kind {
+            HintKind::Logical(level) => {
+                single_cell_stats.record_safe(level);
+                single_cell_stats.record_wave_effort(
+                    level,
+                    effort::wave_effort(level, effort::base_wave_effort(level), 1),
+                );
+                if criteria.max_waves(level) == 0 || criteria.max_inferences(level) == 0 {
+                    return Ok(HumanVerify::Rejected(single_cell_stats));
+                }
+                game.expand_points([hint.point]);
+            }
+            HintKind::Probabilistic(_) => {
+                human_guesses += 1;
+                if human_guesses > criteria.max_guesses || game.board().is_mine(hint.point) {
+                    return Ok(HumanVerify::Rejected(single_cell_stats));
+                }
+                game.expand_points([hint.point]);
+            }
+        }
+    }
+
+    Ok(HumanVerify::Rejected(single_cell_stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2435,10 +2695,9 @@ mod tests {
         assert_eq!(criteria.level_granularity(), LevelGranularity::Detailed);
         assert_ne!(criteria, HuntCriteria::no_guess());
 
-        // Hunt a dense 12x12/32 board with at least 4 Pair inferences and 1 Complex inference.
-        let dense_config = BoardConfig::new(12, 12, 32);
-        let mut hunter = BoardHunter::new(dense_config, criteria);
-        let board_a = hunter.hunt(0u64).unwrap();
+        // Hunt a 30x16/99 board with at least 4 Pair inferences and 1 Complex inference.
+        let mut hunter = BoardHunter::new(BoardConfig::EXPERT, criteria);
+        let board_a = hunter.hunt(158u64).unwrap();
         assert!(board_a.inference_stats().count(DifficultyLevel::Pair) >= 4);
         assert!(board_a.inference_stats().count(DifficultyLevel::Complex) >= 1);
         verify_no_guess_playable_with_granularity(&board_a, LevelGranularity::Detailed);
@@ -2461,14 +2720,14 @@ mod tests {
         );
         verify_no_guess_playable_with_granularity(&triple_board, LevelGranularity::Detailed);
 
-        let mut hunter_b = BoardHunter::new(dense_config, criteria);
-        let board_b = hunter_b.hunt(0u64).unwrap();
+        let mut hunter_b = BoardHunter::new(BoardConfig::EXPERT, criteria);
+        let board_b = hunter_b.hunt(158u64).unwrap();
         assert_eq!(board_a, board_b);
 
         // Updating criteria via set_criteria on an existing hunter works cleanly too.
-        let mut relaxed = BoardHunter::no_guess(dense_config);
+        let mut relaxed = BoardHunter::no_guess(BoardConfig::EXPERT);
         relaxed.set_criteria(criteria);
-        let board_c = relaxed.hunt(0u64).unwrap();
+        let board_c = relaxed.hunt(158u64).unwrap();
         assert_eq!(board_c, board_a);
 
         // `with_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
@@ -3061,5 +3320,42 @@ mod tests {
         assert_eq!(taken.criteria_distance(), 0.0);
         assert!(!hardest_outcome.has_board());
         assert!(!hardest_outcome.has_best_so_far());
+    }
+
+    #[test]
+    fn test_hunt_complex_forces_easiest_hint_level() {
+        let criteria = HuntCriteria::no_guess()
+            .with_strategy(HuntStrategy::GuidedRepair)
+            .with_waves(DifficultyLevel::Complex, 1..);
+        let config = BoardConfig::EXPERT;
+        let mut hunter = BoardHunter::new(config, criteria);
+        for seed in [158u64, 165u64, 106u64] {
+            let board = hunter.hunt(seed).unwrap();
+            let mut game = board.to_game();
+            if let Some(start) = board.start() {
+                game.expand_points([start]);
+            }
+            let mut complex_hits = 0u32;
+            while !game.mine_field().is_won() {
+                let hint = game
+                    .easiest_hint()
+                    .expect("no-guess board must yield logical easiest_hint");
+                match hint.kind {
+                    HintKind::Logical(level) => {
+                        if level == DifficultyLevel::Complex {
+                            complex_hits += 1;
+                        }
+                        game.expand_points([hint.point]);
+                    }
+                    HintKind::Probabilistic(_) => {
+                        panic!("no-guess board fell back to guess under easiest_hint");
+                    }
+                }
+            }
+            assert!(
+                complex_hits >= 1,
+                "seed {seed} hunted Complex board solved without Complex under easiest_hint"
+            );
+        }
     }
 }

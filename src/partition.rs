@@ -102,6 +102,24 @@ impl Partition {
         self.forced_cells.is_some() || self.stats.is_some()
     }
 
+    pub(crate) fn has_pending_forced_cells(&self, cells: &[Cell]) -> bool {
+        if let Some(forced) = &self.forced_cells {
+            return forced
+                .iter()
+                .any(|&(idx, _)| cells[idx].value == CellValue::UNKNOWN);
+        }
+        if let Some(stats) = &self.stats {
+            let mut has_pending = false;
+            stats.visit_forced_cells(|idx, _| {
+                if cells[idx].value == CellValue::UNKNOWN {
+                    has_pending = true;
+                }
+            });
+            return has_pending;
+        }
+        true
+    }
+
     pub(crate) fn unknown_count(&self, cells: &[Cell]) -> usize {
         self.unknown_members
             .iter()
