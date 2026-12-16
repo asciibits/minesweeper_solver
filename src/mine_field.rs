@@ -717,18 +717,40 @@ impl MineField {
     pub(crate) fn easiest_hint_with_budget_and_predicate(
         &self,
         budget: &mut SolveBudget,
-        mut predicate: impl FnMut(Point) -> bool,
+        predicate: impl FnMut(Point) -> bool,
     ) -> Option<EasiestHint> {
-        if budget.check_exhausted() {
-            return None;
-        }
+        self.easiest_hint_with_effort_and_budget(budget, predicate)
+            .0
+    }
 
+    pub(crate) fn easiest_hint_with_effort_and_budget(
+        &self,
+        budget: &mut SolveBudget,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, u64) {
+        if budget.check_exhausted() {
+            return (None, 0);
+        }
         let mut scratch = match self.mine_count {
             Some(mines) => {
                 MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
             }
             None => MineField::new(self.dimensions()),
         };
+        self.easiest_hint_with_scratch_effort_and_budget(&mut scratch, budget, predicate)
+    }
+
+    pub(crate) fn easiest_hint_with_scratch_effort_and_budget(
+        &self,
+        scratch: &mut MineField,
+        budget: &mut SolveBudget,
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, u64) {
+        if budget.check_exhausted() {
+            return (None, 0);
+        }
+
+        let _ = scratch.reset(self.mine_count);
         let visible_cells = self.dimensions().points().filter_map(|point| {
             let cell = self.cells[self.cell_idx(point)];
             if cell.value.is_opened() {
@@ -756,15 +778,23 @@ impl MineField {
         if basic_prefix.found_safe
             && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
         {
-            return Some(EasiestHint {
-                point,
-                kind: HintKind::Logical(DifficultyLevel::Basic),
-            });
+            let effort = scratch
+                .inference_stats()
+                .effort_hundredths
+                .max(effort::base_wave_effort(DifficultyLevel::Basic));
+            return (
+                Some(EasiestHint {
+                    point,
+                    kind: HintKind::Logical(DifficultyLevel::Basic),
+                }),
+                effort,
+            );
         }
         if basic_prefix.interrupted || budget.check_exhausted() {
-            return None;
+            return (None, 0);
         }
 
+        let pair_prev_effort = scratch.inference_stats().effort_hundredths;
         let pair_opts = SolveOptions::new()
             .with_solve_depth(SolveDepth::Pair)
             .with_return_early(true);
@@ -772,13 +802,21 @@ impl MineField {
         if pair_prefix.found_safe
             && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
         {
-            return Some(EasiestHint {
-                point,
-                kind: HintKind::Logical(DifficultyLevel::Pair),
-            });
+            let effort = scratch
+                .inference_stats()
+                .effort_hundredths
+                .saturating_sub(pair_prev_effort)
+                .max(effort::base_wave_effort(DifficultyLevel::Pair));
+            return (
+                Some(EasiestHint {
+                    point,
+                    kind: HintKind::Logical(DifficultyLevel::Pair),
+                }),
+                effort,
+            );
         }
         if pair_prefix.interrupted || budget.check_exhausted() {
-            return None;
+            return (None, 0);
         }
 
         for level in [
@@ -789,19 +827,28 @@ impl MineField {
             DifficultyLevel::MineCount,
             DifficultyLevel::Complex,
         ] {
+            let level_prev_effort = scratch.inference_stats().effort_hundredths;
             let mut first_iter = true;
             loop {
                 let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, budget);
                 if prefix.found_safe
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
-                    return Some(EasiestHint {
-                        point,
-                        kind: HintKind::Logical(level),
-                    });
+                    let effort = scratch
+                        .inference_stats()
+                        .effort_hundredths
+                        .saturating_sub(level_prev_effort)
+                        .max(effort::base_wave_effort(level));
+                    return (
+                        Some(EasiestHint {
+                            point,
+                            kind: HintKind::Logical(level),
+                        }),
+                        effort,
+                    );
                 }
                 if prefix.interrupted || budget.check_exhausted() {
-                    return None;
+                    return (None, 0);
                 }
                 if !first_iter && !prefix.made_progress {
                     break;
@@ -812,21 +859,29 @@ impl MineField {
                 if found_cleared
                     && let Some(point) = scratch.inferred_safe_cells().find(|&pt| predicate(pt))
                 {
-                    return Some(EasiestHint {
-                        point,
-                        kind: HintKind::Logical(level),
-                    });
+                    let effort = scratch
+                        .inference_stats()
+                        .effort_hundredths
+                        .saturating_sub(level_prev_effort)
+                        .max(effort::base_wave_effort(level));
+                    return (
+                        Some(EasiestHint {
+                            point,
+                            kind: HintKind::Logical(level),
+                        }),
+                        effort,
+                    );
                 }
                 if !made_progress || budget.check_exhausted() {
                     break;
                 }
             }
             if budget.check_exhausted() {
-                return None;
+                return (None, 0);
             }
         }
 
-        None
+        (None, 0)
     }
 
     fn solve_complete_up_to_level(

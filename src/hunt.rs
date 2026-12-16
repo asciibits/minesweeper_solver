@@ -460,6 +460,40 @@ impl HuntCriteria {
     }
 
     #[inline]
+    fn matches_wave_prefilter(&self, stats: &InferenceStats, playable_cells: u32) -> bool {
+        if !self.requires_human_playthrough() {
+            return self.matches(stats, playable_cells);
+        }
+        if let Some(min_score) = self.min_difficulty_score
+            && min_score > 0.0
+            && stats.difficulty_score(playable_cells) < min_score * 0.15
+        {
+            return false;
+        }
+        DifficultyLevel::ALL.into_iter().all(|level| {
+            let idx = level.index();
+            let count = stats.count(level);
+            let waves = stats.wave_count(level);
+            let needs_any = self.min_inferences[idx] > 0 || self.min_waves[idx] > 0;
+            (!needs_any || count > 0)
+                && (self.max_inferences[idx] > 0 || count == 0)
+                && (self.max_waves[idx] > 0 || waves == 0)
+        })
+    }
+
+    #[inline]
+    fn exceeds_wave_prefilter(&self, stats: &InferenceStats, playable_cells: u32) -> bool {
+        if !self.requires_human_playthrough() {
+            return self.exceeds_max(stats, playable_cells);
+        }
+        DifficultyLevel::ALL.into_iter().any(|level| {
+            let idx = level.index();
+            (self.max_inferences[idx] == 0 && stats.count(level) > 0)
+                || (self.max_waves[idx] == 0 && stats.wave_count(level) > 0)
+        })
+    }
+
+    #[inline]
     fn matches(&self, stats: &InferenceStats, playable_cells: u32) -> bool {
         if self.min_difficulty_score.is_some() || self.max_difficulty_score.is_some() {
             let score = stats.difficulty_score(playable_cells);
@@ -1248,6 +1282,7 @@ impl BoardHunter {
                                 attempts,
                                 self.criteria,
                                 criteria_granularity,
+                                false,
                                 prefer_higher,
                                 fast_stats,
                                 fast_guesses,
@@ -1265,7 +1300,7 @@ impl BoardHunter {
                         }
                         continue;
                     }
-                    let (inference_stats, guesses) =
+                    let (mut inference_stats, guesses) =
                         if criteria_granularity == LevelGranularity::Detailed {
                             (fast_stats, fast_guesses)
                         } else {
@@ -1294,6 +1329,7 @@ impl BoardHunter {
                                             attempts,
                                             self.criteria,
                                             LevelGranularity::Detailed,
+                                            false,
                                             prefer_higher,
                                             detailed_stats,
                                             detailed_guesses,
@@ -1336,7 +1372,9 @@ impl BoardHunter {
                             playable_cells,
                             &mut budget,
                         )? {
-                            HumanVerify::Qualified => {}
+                            HumanVerify::Qualified(human_stats) => {
+                                inference_stats = human_stats;
+                            }
                             HumanVerify::Interrupted => {
                                 return Ok(HuntOutcome {
                                     board: best.map(|(_, board)| board),
@@ -1359,6 +1397,7 @@ impl BoardHunter {
                                         attempts,
                                         self.criteria,
                                         LevelGranularity::Detailed,
+                                        true,
                                         prefer_higher,
                                         human_stats,
                                         guesses,
@@ -1411,6 +1450,7 @@ impl BoardHunter {
                             attempts,
                             self.criteria,
                             criteria_granularity,
+                            false,
                             prefer_higher,
                             fast_stats,
                             fast_guesses,
@@ -1689,7 +1729,7 @@ impl BoardHunter {
                 &mut budget,
                 &mut entropy,
             ) {
-                CandidateEval::Qualified(inference_stats, guesses) => {
+                CandidateEval::Qualified(mut inference_stats, guesses) => {
                     if self.criteria.strategy == HuntStrategy::GuidedRepair
                         && self.criteria.has_bbbv_bounds()
                         && !self.criteria.matches_bbbv(self.game.board().bbbv())
@@ -1703,6 +1743,7 @@ impl BoardHunter {
                             attempts,
                             self.criteria,
                             criteria_granularity,
+                            false,
                             prefer_higher,
                             inference_stats,
                             guesses,
@@ -1728,7 +1769,9 @@ impl BoardHunter {
                             playable_cells,
                             &mut budget,
                         )? {
-                            HumanVerify::Qualified => {}
+                            HumanVerify::Qualified(human_stats) => {
+                                inference_stats = human_stats;
+                            }
                             HumanVerify::Interrupted => {
                                 return Ok(HuntOutcome {
                                     board: None,
@@ -1750,6 +1793,7 @@ impl BoardHunter {
                                     attempts,
                                     self.criteria,
                                     LevelGranularity::Detailed,
+                                    true,
                                     prefer_higher,
                                     human_stats,
                                     guesses,
@@ -1796,6 +1840,7 @@ impl BoardHunter {
                         attempts,
                         self.criteria,
                         criteria_granularity,
+                        false,
                         prefer_higher,
                         stats,
                         guesses,
@@ -1955,7 +2000,7 @@ impl HuntCriteria {
 }
 
 enum HumanVerify {
-    Qualified,
+    Qualified(InferenceStats),
     Rejected(InferenceStats),
     Interrupted,
 }
@@ -1966,33 +2011,15 @@ fn human_play_matches_criteria(
     guesses: u32,
     playable_cells: u32,
 ) -> bool {
-    if guesses < criteria.min_guesses || guesses > criteria.max_guesses {
-        return false;
-    }
-    for level in DifficultyLevel::ALL {
-        if stats.wave_count(level) < criteria.min_waves(level)
-            || stats.count(level) < criteria.min_inferences(level)
-        {
-            return false;
-        }
-        if criteria.max_waves(level) == 0 && stats.wave_count(level) > 0 {
-            return false;
-        }
-        if criteria.max_inferences(level) == 0 && stats.count(level) > 0 {
-            return false;
-        }
-    }
-    if let Some(min_score) = criteria.min_difficulty_score
-        && stats.difficulty_score(playable_cells) < min_score
-    {
-        return false;
-    }
-    true
+    guesses >= criteria.min_guesses
+        && guesses <= criteria.max_guesses
+        && criteria.matches(stats, playable_cells)
 }
 
 /// Verifies that `game`'s current board still satisfies `criteria`'s difficulty bottlenecks when
 /// played in single-cell `easiest_hint` human order (draining confluent `Basic` steps cleanly and
-/// revealing one `easiest_hint` cell per higher-tier step).
+/// revealing one `easiest_hint` cell per higher-tier step), returning the `easiest_hint`-derived
+/// [`InferenceStats`].
 fn verify_human_playthrough(
     game: &mut Game,
     start: Option<Point>,
@@ -2008,6 +2035,10 @@ fn verify_human_playthrough(
 
     let mut single_cell_stats = InferenceStats::default();
     let mut human_guesses = 0u32;
+    let mut scratch = MineField::with_mine_count(BoardConfig::from_dimensions(
+        game.board().dimensions(),
+        game.board().mine_count(),
+    ));
 
     for _ in 0..max_rounds {
         if game.mine_field().is_won() {
@@ -2025,7 +2056,7 @@ fn verify_human_playthrough(
                     human_guesses,
                     playable_cells,
                 ) {
-                    HumanVerify::Qualified
+                    HumanVerify::Qualified(single_cell_stats)
                 } else {
                     HumanVerify::Rejected(single_cell_stats)
                 },
@@ -2053,9 +2084,9 @@ fn verify_human_playthrough(
             continue;
         }
 
-        let Some(hint) = game
+        let (Some(hint), step_effort) = game
             .mine_field()
-            .easiest_hint_with_budget_and_predicate(budget, |_| true)
+            .easiest_hint_with_scratch_effort_and_budget(&mut scratch, budget, |_| true)
         else {
             return Ok(if budget.check_exhausted() {
                 HumanVerify::Interrupted
@@ -2067,13 +2098,7 @@ fn verify_human_playthrough(
         match hint.kind {
             HintKind::Logical(level) => {
                 single_cell_stats.record_safe(level);
-                single_cell_stats.record_wave_effort(
-                    level,
-                    effort::wave_effort(level, effort::base_wave_effort(level), 1),
-                );
-                if criteria.max_waves(level) == 0 || criteria.max_inferences(level) == 0 {
-                    return Ok(HumanVerify::Rejected(single_cell_stats));
-                }
+                single_cell_stats.record_wave_effort(level, step_effort);
                 game.expand_points([hint.point]);
             }
             HintKind::Probabilistic(_) => {
@@ -2099,13 +2124,14 @@ fn record_near_miss(
     attempts: u64,
     criteria: HuntCriteria,
     granularity: LevelGranularity,
+    stats_are_human: bool,
     prefer_higher: bool,
     stats: InferenceStats,
     guesses: u32,
     playable_cells: u32,
     budget: &mut SolveBudget,
 ) -> Result<bool, SolverError> {
-    let rank = FallbackRank::compute(
+    let pre_rank = FallbackRank::compute(
         criteria,
         game.board(),
         &stats,
@@ -2114,12 +2140,20 @@ fn record_near_miss(
     );
     if !best_fallback
         .as_ref()
-        .is_none_or(|(best_rank, _)| rank.is_better_than(best_rank))
+        .is_none_or(|(best_rank, _)| pre_rank.is_better_than(best_rank))
     {
         return Ok(false);
     }
 
-    let final_stats = if granularity == LevelGranularity::Fast && !budget.check_exhausted() {
+    let final_stats = if !stats_are_human
+        && criteria.requires_human_playthrough()
+        && !budget.check_exhausted()
+    {
+        match verify_human_playthrough(game, start, max_rounds, criteria, playable_cells, budget)? {
+            HumanVerify::Qualified(s) | HumanVerify::Rejected(s) => s,
+            HumanVerify::Interrupted => return Ok(true),
+        }
+    } else if granularity == LevelGranularity::Fast && !budget.check_exhausted() {
         game.reset_field_to_board()?;
         match eval_candidate_no_repair(
             game,
@@ -2138,19 +2172,38 @@ fn record_near_miss(
         stats
     };
 
+    let final_rank = FallbackRank::compute(
+        criteria,
+        game.board(),
+        &final_stats,
+        playable_cells,
+        prefer_higher,
+    );
+    if !best_fallback
+        .as_ref()
+        .is_none_or(|(best_rank, _)| final_rank.is_better_than(best_rank))
+    {
+        return Ok(false);
+    }
+
     *best_fallback = Some((
-        rank,
+        final_rank,
         HuntedBoard {
             board: game.board().clone(),
             start,
             attempts,
             guesses,
             inference_stats: final_stats,
-            criteria_distance: rank.total_penalty,
+            criteria_distance: final_rank.total_penalty,
         },
     ));
     *has_new_best = true;
     Ok(false)
+}
+
+#[inline]
+const fn playable_mul(area: u32, num: u32, den: u32) -> u32 {
+    (area * num).div_ceil(den)
 }
 
 /// Attempts an in-place incremental repair on a stalled [`Game`] by swapping a mine bordering
@@ -2158,26 +2211,35 @@ fn record_near_miss(
 /// and updating only the affected `Opened` neighbors on the [`MineField`].
 ///
 /// Returns `true` if the repair succeeded and solving can resume in place, or `false` if fewer
-/// than 70% of playable cells are opened or no valid frontier-mine / exterior-safe pair exists.
+/// than `min_opened` cells are opened or no valid frontier-mine / exterior-safe pair exists.
 fn try_incremental_repair(
     game: &mut Game,
     start: Option<Point>,
+    min_opened: u32,
     entropy: &mut impl EntropySource,
 ) -> bool {
     let Some(start) = start else {
         return false;
     };
-    let playable = game.board().dimensions().area();
     let opened = game.mine_field().opened_count();
-    if opened * 10 < playable * 7 {
+    if opened < min_opened {
         return false;
     }
 
-    let frontier_mine = game
-        .mine_field()
-        .frontier_cells()
-        .find_map(|fc| game.board().is_mine(fc.point).then_some(fc.point));
-    let Some(mine_pt) = frontier_mine else {
+    let mut frontier_mine_count = 0usize;
+    let mut mine_pt = None;
+    let frontier_pick = entropy.next_u64();
+    for fc in game.mine_field().frontier_cells() {
+        if game.board().is_mine(fc.point) {
+            frontier_mine_count += 1;
+            if frontier_mine_count == 1
+                || (frontier_pick as usize).is_multiple_of(frontier_mine_count)
+            {
+                mine_pt = Some(fc.point);
+            }
+        }
+    }
+    let Some(mine_pt) = mine_pt else {
         return false;
     };
 
@@ -2305,13 +2367,28 @@ fn eval_candidate(
     let has_max_bounds = criteria.has_max_bounds();
     let mut repairs = 0usize;
     let mut guesses = 0u32;
+    let min_inferences_gate = !criteria.requires_human_playthrough() && has_min_inferences;
+    let min_repair_opened = if has_min_bounds {
+        playable_mul(game.board().dimensions().area(), 5, 10)
+    } else {
+        playable_mul(game.board().dimensions().area(), 7, 10)
+    };
     if let Some(start) = start {
         game.expand_points([start]);
     }
     for _ in 0..max_rounds {
         let field = game.mine_field_mut();
         if field.is_won() {
+            let stats = *field.inference_stats();
+            let stats_match = (!has_min_bounds && !has_max_bounds)
+                || criteria.matches_wave_prefilter(&stats, max_rounds as u32);
             if repairs > 0 {
+                if !stats_match && allow_early_exit {
+                    return CandidateEval::Rejected;
+                }
+                if criteria.requires_human_playthrough() && stats_match {
+                    return CandidateEval::Qualified(stats, guesses);
+                }
                 // Re-verify cleanly from `start` once for accurate `InferenceStats`, `guesses`, and
                 // guaranteed end-to-end replay soundness.
                 if game.reset_field_to_board().is_err() {
@@ -2330,10 +2407,7 @@ fn eval_candidate(
             if guesses < criteria.min_guesses || guesses > criteria.max_guesses {
                 return CandidateEval::Rejected;
             }
-            let stats = *field.inference_stats();
-            return if (!has_min_bounds && !has_max_bounds)
-                || criteria.matches(&stats, max_rounds as u32)
-            {
+            return if stats_match {
                 CandidateEval::Qualified(stats, guesses)
             } else {
                 CandidateEval::NearMiss(stats, guesses)
@@ -2341,11 +2415,11 @@ fn eval_candidate(
         }
         if allow_early_exit
             && repairs == 0
-            && ((has_min_inferences
+            && ((min_inferences_gate
                 && criteria.remaining_deficit(field.inference_stats())
                     > field.remaining_inferable_count())
                 || (has_max_bounds
-                    && criteria.exceeds_max(field.inference_stats(), max_rounds as u32)))
+                    && criteria.exceeds_wave_prefilter(field.inference_stats(), max_rounds as u32)))
         {
             return CandidateEval::Rejected;
         }
@@ -2364,7 +2438,7 @@ fn eval_candidate(
                         if criteria.strategy == HuntStrategy::GuidedRepair
                             && repairs < MAX_GUIDED_REPAIRS
                             && !budget.check_exhausted()
-                            && try_incremental_repair(game, start, entropy)
+                            && try_incremental_repair(game, start, min_repair_opened, entropy)
                         {
                             repairs += 1;
                             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
@@ -2398,6 +2472,7 @@ fn eval_candidate_no_repair(
     let has_min_bounds =
         has_min_inferences || criteria.has_min_waves() || criteria.min_difficulty_score.is_some();
     let has_max_bounds = criteria.has_max_bounds();
+    let min_inferences_gate = !criteria.requires_human_playthrough() && has_min_inferences;
     let mut guesses = 0u32;
     if let Some(start) = start {
         game.expand_points([start]);
@@ -2410,7 +2485,7 @@ fn eval_candidate_no_repair(
             }
             let stats = *field.inference_stats();
             return if (!has_min_bounds && !has_max_bounds)
-                || criteria.matches(&stats, max_rounds as u32)
+                || criteria.matches_wave_prefilter(&stats, max_rounds as u32)
             {
                 CandidateEval::Qualified(stats, guesses)
             } else {
@@ -2418,11 +2493,11 @@ fn eval_candidate_no_repair(
             };
         }
         if allow_early_exit
-            && ((has_min_inferences
+            && ((min_inferences_gate
                 && criteria.remaining_deficit(field.inference_stats())
                     > field.remaining_inferable_count())
                 || (has_max_bounds
-                    && criteria.exceeds_max(field.inference_stats(), max_rounds as u32)))
+                    && criteria.exceeds_wave_prefilter(field.inference_stats(), max_rounds as u32)))
         {
             return CandidateEval::Rejected;
         }
@@ -2498,6 +2573,35 @@ mod tests {
 
     fn verify_no_guess_playable(board: &HuntedBoard) {
         verify_no_guess_playable_with_granularity(board, LevelGranularity::Fast);
+    }
+
+    fn verify_no_guess_playable_human(board: &HuntedBoard) {
+        if let Some(start) = board.start() {
+            assert_eq!(board.cell_value(start), CellValue::Opened(0));
+        }
+        assert_eq!(board.mines().count(), board.mine_count() as usize);
+        let mut game = board.to_game();
+        let max_rounds = board.dimensions().area() as usize;
+        let mut budget = SolveBudget::from_options(SolveOptions::new());
+        let res = verify_human_playthrough(
+            &mut game,
+            board.start(),
+            max_rounds,
+            HuntCriteria::no_guess(),
+            board.dimensions().area(),
+            &mut budget,
+        )
+        .unwrap();
+        match res {
+            HumanVerify::Qualified(human_stats) => {
+                assert_eq!(&human_stats, board.inference_stats());
+                assert_eq!(
+                    human_stats.difficulty_score(board.dimensions().area()),
+                    board.difficulty_score()
+                );
+            }
+            _ => panic!("expected no-guess board to pass human playthrough"),
+        }
     }
 
     #[test]
@@ -2686,7 +2790,6 @@ mod tests {
     #[test]
     fn test_hunt_criteria_min_inferences_by_level_and_validation() {
         let criteria = HuntCriteria::no_guess()
-            .with_strategy(HuntStrategy::GuidedRepair)
             .with_inferences(DifficultyLevel::Pair, 4..)
             .with_inferences(DifficultyLevel::Complex, 1..);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Basic), 0);
@@ -2697,10 +2800,10 @@ mod tests {
 
         // Hunt a 30x16/99 board with at least 4 Pair inferences and 1 Complex inference.
         let mut hunter = BoardHunter::new(BoardConfig::EXPERT, criteria);
-        let board_a = hunter.hunt(158u64).unwrap();
+        let board_a = hunter.hunt(94u64).unwrap();
         assert!(board_a.inference_stats().count(DifficultyLevel::Pair) >= 4);
         assert!(board_a.inference_stats().count(DifficultyLevel::Complex) >= 1);
-        verify_no_guess_playable_with_granularity(&board_a, LevelGranularity::Detailed);
+        verify_no_guess_playable_human(&board_a);
 
         // Requesting TripleLinear automatically enables Detailed attribution granularity during
         // hunting.
@@ -2718,16 +2821,16 @@ mod tests {
                 .count(DifficultyLevel::TripleLinear)
                 >= 1
         );
-        verify_no_guess_playable_with_granularity(&triple_board, LevelGranularity::Detailed);
+        verify_no_guess_playable_human(&triple_board);
 
         let mut hunter_b = BoardHunter::new(BoardConfig::EXPERT, criteria);
-        let board_b = hunter_b.hunt(158u64).unwrap();
+        let board_b = hunter_b.hunt(94u64).unwrap();
         assert_eq!(board_a, board_b);
 
         // Updating criteria via set_criteria on an existing hunter works cleanly too.
         let mut relaxed = BoardHunter::no_guess(BoardConfig::EXPERT);
         relaxed.set_criteria(criteria);
-        let board_c = relaxed.hunt(158u64).unwrap();
+        let board_c = relaxed.hunt(94u64).unwrap();
         assert_eq!(board_c, board_a);
 
         // `with_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
@@ -2763,7 +2866,7 @@ mod tests {
                 .count(DifficultyLevel::Complex)
                 <= 4
         );
-        verify_no_guess_playable_with_granularity(&capped_board, LevelGranularity::Detailed);
+        verify_no_guess_playable_human(&capped_board);
 
         // `min > max` returns `SolverError::InvalidSpec` instead of looping forever.
         let mut invalid_range = BoardHunter::new(
@@ -2938,7 +3041,7 @@ mod tests {
         let board = hunter.hunt(7u64).unwrap();
         let score = board.inference_stats().difficulty_score(81);
         assert!((1.0..=10.0).contains(&score), "score was {score}");
-        verify_no_guess_playable_with_granularity(&board, LevelGranularity::Detailed);
+        verify_no_guess_playable_human(&board);
 
         let mut invalid = BoardHunter::new(
             BoardConfig::BEGINNER,
@@ -3131,7 +3234,7 @@ mod tests {
         let fallback_board = {
             let fallback = canceled.best_so_far().expect("expected fallback board");
             assert_eq!(fallback.guesses(), 0);
-            verify_no_guess_playable_with_granularity(fallback, LevelGranularity::Detailed);
+            verify_no_guess_playable_human(fallback);
             fallback.board().clone()
         };
         let owned = canceled
@@ -3146,7 +3249,7 @@ mod tests {
         assert!(timed_out.was_interrupted());
         assert!(timed_out.board().is_none());
         let lim_fallback = timed_out.best_so_far().expect("expected fallback on limit");
-        verify_no_guess_playable_with_granularity(lim_fallback, LevelGranularity::Detailed);
+        verify_no_guess_playable_human(lim_fallback);
 
         // 3. `hunt_hardest_with_progress` cancelled before any qualifying board still populates
         //    `best_so_far` while keeping `board()` == `None`.
@@ -3170,7 +3273,7 @@ mod tests {
                 .best_so_far()
                 .expect("expected warmup fallback for trivial Expert");
             assert_eq!(best.guesses(), 0);
-            verify_no_guess_playable_with_granularity(best, LevelGranularity::Detailed);
+            verify_no_guess_playable_human(best);
         }
 
         // 5. Normal qualifying hunt returns the same board from `board()` and `best_so_far()`.
@@ -3324,12 +3427,10 @@ mod tests {
 
     #[test]
     fn test_hunt_complex_forces_easiest_hint_level() {
-        let criteria = HuntCriteria::no_guess()
-            .with_strategy(HuntStrategy::GuidedRepair)
-            .with_waves(DifficultyLevel::Complex, 1..);
+        let criteria = HuntCriteria::no_guess().with_waves(DifficultyLevel::Complex, 1..);
         let config = BoardConfig::EXPERT;
         let mut hunter = BoardHunter::new(config, criteria);
-        for seed in [158u64, 165u64, 106u64] {
+        for seed in [94u64, 250u64, 19u64] {
             let board = hunter.hunt(seed).unwrap();
             let mut game = board.to_game();
             if let Some(start) = board.start() {
@@ -3356,6 +3457,28 @@ mod tests {
                 complex_hits >= 1,
                 "seed {seed} hunted Complex board solved without Complex under easiest_hint"
             );
+            assert_eq!(
+                board.inference_stats().wave_count(DifficultyLevel::Complex),
+                complex_hits
+            );
+            verify_no_guess_playable_human(&board);
+        }
+    }
+
+    #[test]
+    fn test_hunt_high_score_prefilter_and_guided_repair_soundness() {
+        for strategy in [HuntStrategy::UniformRejection, HuntStrategy::GuidedRepair] {
+            let criteria = HuntCriteria::no_guess()
+                .with_strategy(strategy)
+                .with_difficulty_score(18.0..);
+            let mut hunter = BoardHunter::new(BoardConfig::EXPERT, criteria);
+            let board = hunter.hunt(1u64).unwrap();
+            assert!(
+                board.difficulty_score() >= 18.0,
+                "expected score >= 18.0, got {}",
+                board.difficulty_score()
+            );
+            verify_no_guess_playable_human(&board);
         }
     }
 }

@@ -35,14 +35,14 @@ const CALIBRATION: [CalibrationPoint; 3] = [
         no_guess_board_hazard: 0.056,
         no_guess_cell_hazard: 0.00070,
         wave_rates: [
-            4.246,   // Basic
-            0.6820,  // Pair
-            0.0084,  // EndgameMineCount
-            0.0028,  // TripleLinear
-            0.00003, // TripleCoupled (rare prior)
-            0.0011,  // Bifurcation
-            0.0620,  // MineCount
-            0.00003, // Complex (rare prior)
+            4.2897,   // Basic
+            1.0431,   // Pair (single-cell easiest_hint steps)
+            0.0089,   // EndgameMineCount
+            0.0035,   // TripleLinear
+            0.00002,  // TripleCoupled (rare prior)
+            0.0016,   // Bifurcation
+            0.0669,   // MineCount
+            0.000005, // Complex (rare prior)
         ],
     },
     // Intermediate: 16x16/40 (playable=247, density=0.15625, ng=70.04%)
@@ -51,14 +51,14 @@ const CALIBRATION: [CalibrationPoint; 3] = [
         no_guess_board_hazard: 0.185,
         no_guess_cell_hazard: 0.00069,
         wave_rates: [
-            11.242,  // Basic
-            1.8182,  // Pair
-            0.0264,  // EndgameMineCount
-            0.0116,  // TripleLinear
-            0.00005, // TripleCoupled (rare prior)
-            0.0044,  // Bifurcation
-            0.1176,  // MineCount
-            0.00010, // Complex
+            11.3129, // Basic
+            2.8403,  // Pair
+            0.0296,  // EndgameMineCount
+            0.0176,  // TripleLinear
+            0.00004, // TripleCoupled (rare prior)
+            0.0065,  // Bifurcation
+            0.1365,  // MineCount
+            0.00004, // Complex
         ],
     },
     // Expert: 30x16/99 (playable=471, density=0.20625, ng=15.14%)
@@ -67,14 +67,14 @@ const CALIBRATION: [CalibrationPoint; 3] = [
         no_guess_board_hazard: 1.563,
         no_guess_cell_hazard: 0.00069,
         wave_rates: [
-            32.720,  // Basic
-            9.0090,  // Pair
-            0.0774,  // EndgameMineCount
-            0.0853,  // TripleLinear
-            0.00008, // TripleCoupled
-            0.0296,  // Bifurcation
-            0.2565,  // MineCount
-            0.00080, // Complex
+            32.8392,  // Basic
+            15.0469,  // Pair
+            0.1061,   // EndgameMineCount
+            0.1358,   // TripleLinear
+            0.00033,  // TripleCoupled
+            0.0445,   // Bifurcation
+            0.3319,   // MineCount
+            0.000133, // Complex
         ],
     },
 ];
@@ -87,12 +87,12 @@ const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
 /// and `EndgameMineCount` is at most once per board).
 const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
     0.78, // Basic
-    0.75, // Pair
-    0.00, // EndgameMineCount
-    0.48, // TripleLinear
+    0.73, // Pair
+    0.22, // EndgameMineCount
+    0.45, // TripleLinear
     0.50, // TripleCoupled
-    0.50, // Bifurcation
-    0.27, // MineCount
+    0.40, // Bifurcation
+    0.34, // MineCount
     0.50, // Complex
 ];
 
@@ -245,15 +245,9 @@ fn estimate_hunt_inner(
                 normal_wave_range_prob(lambda, (lambda * 1.5).max(1.0).sqrt(), min_w, max_w)
             }
             DifficultyLevel::EndgameMineCount => bernoulli_range_prob(lambda, min_w, max_w),
-            DifficultyLevel::MineCount => {
-                // MineCount almost always triggers at most once per board; blend Bernoulli for <=1
-                // with Poisson tail if min_w >= 2.
-                if max_w <= 1 || min_w <= 1 && max_w == u32::MAX {
-                    bernoulli_range_prob(lambda, min_w, max_w)
-                } else {
-                    poisson_range_prob(lambda, min_w, max_w)
-                }
-            }
+            DifficultyLevel::TripleLinear => neg_binom_range_prob(lambda, 0.14, min_w, max_w),
+            DifficultyLevel::Bifurcation => neg_binom_range_prob(lambda, 0.06, min_w, max_w),
+            DifficultyLevel::MineCount => neg_binom_range_prob(lambda, 1.5, min_w, max_w),
             _ => poisson_range_prob(lambda, min_w, max_w),
         };
         p_levels *= p_level;
@@ -485,7 +479,7 @@ fn effective_wave_bounds(criteria: HuntCriteria, level: DifficultyLevel) -> (u32
 }
 
 fn pair_dispersion_shape(density: f64, area: f64) -> f64 {
-    const SHAPES: [f64; 3] = [0.31, 0.94, 4.15];
+    const SHAPES: [f64; 3] = [0.22, 0.58, 2.39];
     let (base, ref_area) = if density <= CALIBRATION[0].density {
         (SHAPES[0], REFERENCE_AREAS[0])
     } else if density <= CALIBRATION[1].density {
@@ -745,11 +739,11 @@ fn skewed_score_cdf(x: f64, mean: f64, stdev: f64) -> f64 {
         return 1.0;
     }
     let z = (x - mean) / stdev;
-    if z <= 1.2 {
+    if z <= 0.45 {
         normal_cdf(z)
     } else {
-        let base_tail = 1.0 - normal_cdf(1.2);
-        let tail = base_tail * (-1.48 * (z - 1.2)).exp();
+        let base_tail = 1.0 - normal_cdf(0.45);
+        let tail = base_tail * (-0.66 * (z - 0.45)).exp();
         (1.0 - tail).clamp(0.0, 1.0)
     }
 }
