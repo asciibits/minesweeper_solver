@@ -6,7 +6,6 @@ import init, {
   Dimensions,
   HuntCriteria,
   HuntProgress,
-  HuntStrategy,
   MineField,
   Point,
   SolveLimits,
@@ -24,7 +23,6 @@ async function main(): Promise<void> {
   // 1. Hunt a no-guess Expert (30x16, 99 mines) board with criteria, limits, and progress
   const config = BoardConfig.expert();
   const criteria = HuntCriteria.no_guess();
-  criteria.with_strategy(HuntStrategy.GuidedRepair);
   criteria.with_waves(DifficultyLevel.Pair, 1, undefined);
 
   const limits = new SolveLimits();

@@ -1,9 +1,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy};
+use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria};
 
 fn main() {
-    let hunt_criteria = HuntCriteria::no_guess().with_strategy(HuntStrategy::GuidedRepair);
+    let hunt_criteria = HuntCriteria::no_guess();
     let mut board_hunter = BoardHunter::new(BoardConfig::EXPERT, hunt_criteria);
 
     let hard = board_hunter

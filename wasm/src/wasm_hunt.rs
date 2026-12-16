@@ -4,8 +4,8 @@ use js_sys::Function;
 use minesweeper_solver::{
     Board as CoreBoard, BoardHunter as CoreBoardHunter, HuntCriteria as CoreHuntCriteria,
     HuntEstimate as CoreHuntEstimate, HuntOutcome as CoreHuntOutcome,
-    HuntProgress as CoreHuntProgress, HuntStart as CoreHuntStart, HuntStrategy as CoreHuntStrategy,
-    HuntedBoard as CoreHuntedBoard, StartConstraint as CoreStartConstraint,
+    HuntProgress as CoreHuntProgress, HuntStart as CoreHuntStart, HuntedBoard as CoreHuntedBoard,
+    StartConstraint as CoreStartConstraint,
 };
 use wasm_bindgen::prelude::*;
 
@@ -39,34 +39,6 @@ fn call_progress(on_progress: &Function, progress: &CoreHuntProgress) -> Control
         ControlFlow::Continue(())
     } else {
         ControlFlow::Break(())
-    }
-}
-
-/// Strategy used by [`BoardHunter`] when a candidate board stalls on a guess.
-#[wasm_bindgen]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HuntStrategy {
-    /// Discard any stalled candidate and sample a fresh random board.
-    UniformRejection = 0,
-    /// Relocate a frontier mine to an unrevealed exterior safe cell when stalled >= 70% solved.
-    GuidedRepair = 1,
-}
-
-impl From<CoreHuntStrategy> for HuntStrategy {
-    fn from(s: CoreHuntStrategy) -> Self {
-        match s {
-            CoreHuntStrategy::UniformRejection => Self::UniformRejection,
-            CoreHuntStrategy::GuidedRepair => Self::GuidedRepair,
-        }
-    }
-}
-
-impl From<HuntStrategy> for CoreHuntStrategy {
-    fn from(s: HuntStrategy) -> Self {
-        match s {
-            HuntStrategy::UniformRejection => Self::UniformRejection,
-            HuntStrategy::GuidedRepair => Self::GuidedRepair,
-        }
     }
 }
 
@@ -219,16 +191,6 @@ impl HuntCriteria {
     /// Returns the configured maximum 3BV bound (`u32::MAX` when unbounded).
     pub fn max_bbbv(&self) -> u32 {
         self.inner.max_bbbv()
-    }
-
-    /// Configures the [`HuntStrategy`] used when a candidate stalls on a guess.
-    pub fn with_strategy(&mut self, strategy: HuntStrategy) {
-        self.inner = self.inner.with_strategy(strategy.into());
-    }
-
-    /// Returns the configured [`HuntStrategy`].
-    pub fn strategy(&self) -> HuntStrategy {
-        self.inner.strategy().into()
     }
 
     /// Picks a random starting cell per candidate with a mine-free 3×3 region (default).

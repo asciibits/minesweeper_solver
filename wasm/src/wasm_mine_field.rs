@@ -1,7 +1,8 @@
 use js_sys::Function;
 use minesweeper_solver::{
     BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, EasiestHint as CoreEasiestHint,
-    HintKind as CoreHintKind, MineField as CoreMineField, Point as CorePoint,
+    EasiestHintWithMines as CoreEasiestHintWithMines, HintKind as CoreHintKind,
+    HintMineScope as CoreHintMineScope, MineField as CoreMineField, Point as CorePoint,
 };
 use wasm_bindgen::prelude::*;
 
@@ -56,6 +57,82 @@ impl EasiestHint {
 
 impl From<CoreEasiestHint> for EasiestHint {
     fn from(inner: CoreEasiestHint) -> Self {
+        Self { inner }
+    }
+}
+
+/// Controls which inferred mines (`<=` the hinted cell's difficulty level) are returned by
+/// `easiest_hint_with_mines_and_options`.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintMineScope {
+    /// Only inferred mines in the same clue-connected frontier component as the hinted cell
+    /// (falling back to all inferred mines for `EndgameMineCount` / `MineCount`).
+    ConnectedComponent,
+    /// All mines inferred across the board at or below the hinted cell's difficulty level.
+    AllAtOrBelowLevel,
+}
+
+impl From<HintMineScope> for CoreHintMineScope {
+    fn from(scope: HintMineScope) -> Self {
+        match scope {
+            HintMineScope::ConnectedComponent => CoreHintMineScope::ConnectedComponent,
+            HintMineScope::AllAtOrBelowLevel => CoreHintMineScope::AllAtOrBelowLevel,
+        }
+    }
+}
+
+/// `EasiestHint` paired with associated mines deduced at or below the hinted cell's difficulty
+/// level.
+#[wasm_bindgen]
+#[derive(Debug, Clone, PartialEq)]
+pub struct EasiestHintWithMines {
+    inner: CoreEasiestHintWithMines,
+}
+
+#[wasm_bindgen]
+impl EasiestHintWithMines {
+    /// Underlying `EasiestHint`.
+    pub fn hint(&self) -> EasiestHint {
+        self.inner.hint.into()
+    }
+
+    /// Coordinate of the deduced cell to open.
+    pub fn point(&self) -> Point {
+        self.inner.hint.point.into()
+    }
+
+    /// Returns `true` if this hint is backed by a logical deduction.
+    pub fn is_logical(&self) -> bool {
+        matches!(self.inner.hint.kind, CoreHintKind::Logical(_))
+    }
+
+    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `undefined` when
+    /// `Game.easiest_hint_with_mines()` fell back to a probability-based guess.
+    pub fn level(&self) -> Option<DifficultyLevel> {
+        match self.inner.hint.kind {
+            CoreHintKind::Logical(level) => Some(level.into()),
+            CoreHintKind::Probabilistic(_) => None,
+        }
+    }
+
+    /// Mine probability of the cell when `Game.easiest_hint_with_mines()` fell back to a
+    /// probabilistic guess, or `undefined` for logical deductions.
+    pub fn probability(&self) -> Option<f64> {
+        match self.inner.hint.kind {
+            CoreHintKind::Logical(_) => None,
+            CoreHintKind::Probabilistic(prob) => prob.value(),
+        }
+    }
+
+    /// Associated mines deduced at or below the hinted cell's difficulty level.
+    pub fn mines(&self) -> Vec<Point> {
+        self.inner.mines.iter().copied().map(Into::into).collect()
+    }
+}
+
+impl From<CoreEasiestHintWithMines> for EasiestHintWithMines {
+    fn from(inner: CoreEasiestHintWithMines) -> Self {
         Self { inner }
     }
 }
@@ -382,6 +459,35 @@ impl MineField {
     pub fn easiest_hint_with_options(&self, options: &SolveOptions) -> Option<EasiestHint> {
         self.inner
             .easiest_hint_with_options(options.inner)
+            .map(Into::into)
+    }
+
+    /// Like `easiest_hint`, also returning associated mines deduced at or below the hinted
+    /// cell's difficulty level (`ConnectedComponent` scope).
+    pub fn easiest_hint_with_mines(&self) -> Option<EasiestHintWithMines> {
+        self.inner.easiest_hint_with_mines().map(Into::into)
+    }
+
+    /// Like `easiest_hint_with_mines`, bounding search to `timeout_ms` milliseconds.
+    pub fn easiest_hint_with_mines_and_timeout(
+        &self,
+        timeout_ms: f64,
+    ) -> Result<Option<EasiestHintWithMines>, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(self
+            .inner
+            .easiest_hint_with_mines_and_timeout(dur)
+            .map(Into::into))
+    }
+
+    /// Like `easiest_hint_with_mines`, governed by `options` and `scope`.
+    pub fn easiest_hint_with_mines_and_options(
+        &self,
+        options: &SolveOptions,
+        scope: HintMineScope,
+    ) -> Option<EasiestHintWithMines> {
+        self.inner
+            .easiest_hint_with_mines_and_options(options.inner, scope.into())
             .map(Into::into)
     }
 

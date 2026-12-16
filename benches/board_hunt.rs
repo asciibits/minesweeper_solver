@@ -2,7 +2,7 @@
 
 extern crate test;
 
-use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria, HuntStrategy};
+use minesweeper_solver::{BoardConfig, BoardHunter, HuntCriteria};
 use std::hint::black_box;
 use test::Bencher;
 
@@ -42,31 +42,15 @@ fn bench_hunt_no_guess_expert_25_boards(b: &mut Bencher) {
 }
 
 #[bench]
-fn bench_hunt_no_guess_expert_25_boards_guided_repair(b: &mut Bencher) {
-    let board_count = 25;
-    let hunt_strategy = HuntCriteria::no_guess().with_strategy(HuntStrategy::GuidedRepair);
-    let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, hunt_strategy, board_count);
-    let rate = 100.0 * found as f64 / attempts as f64;
-    eprintln!(
-        "[hunt no-guess expert {}] found {found}/{attempts} boards ({rate:.1}%)",
-        BoardConfig::EXPERT
-    );
-
-    b.iter(|| black_box(hunt_no_guess_boards(HUNT_SEED, hunt_strategy, board_count)));
-}
-
-#[bench]
-fn bench_hunt_hard_expert_2_boards_guided_repair(b: &mut Bencher) {
+fn bench_hunt_hard_expert_2_boards(b: &mut Bencher) {
     let board_count = 2;
-    let hunt_strategy = HuntCriteria::no_guess()
-        .with_difficulty_score(7.0..)
-        .with_strategy(HuntStrategy::GuidedRepair);
-    let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, hunt_strategy, board_count);
+    let hunt_criteria = HuntCriteria::no_guess().with_difficulty_score(7.0..);
+    let (found, attempts) = hunt_no_guess_boards(HUNT_SEED, hunt_criteria, board_count);
     let rate = 100.0 * found as f64 / attempts as f64;
     eprintln!(
-        "[hunt insane expert {}] found {found}/{attempts} boards ({rate:.1}%)",
+        "[hunt hard expert {}] found {found}/{attempts} boards ({rate:.1}%)",
         BoardConfig::EXPERT
     );
 
-    b.iter(|| black_box(hunt_no_guess_boards(HUNT_SEED, hunt_strategy, board_count)));
+    b.iter(|| black_box(hunt_no_guess_boards(HUNT_SEED, hunt_criteria, board_count)));
 }

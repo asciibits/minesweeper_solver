@@ -88,12 +88,10 @@ pub use cell::api::{
 };
 pub use game::Game;
 pub use grid::{BoardConfig, Dimensions, Point};
-pub use hunt::{
-    BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntStrategy, HuntedBoard,
-};
+pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntedBoard};
 pub use hunt_estimate::HuntEstimate;
 pub use metrics::{AggregatedMetrics, Metrics};
-pub use mine_field::{EasiestHint, HintKind, MineField};
+pub use mine_field::{EasiestHint, EasiestHintWithMines, HintKind, HintMineScope, MineField};
 pub use options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome, SolverError};
 pub use probability::{CellProbability, FrontierCell};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

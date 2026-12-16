@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{BoardConfig, DifficultyLevel, HuntCriteria, HuntStrategy, LevelGranularity, effort};
+use crate::{BoardConfig, DifficultyLevel, HuntCriteria, LevelGranularity, effort};
 
 /// Reference calibration anchors measured across Beginner (`9×9/10`), Intermediate
 /// (`16×16/40`), and Expert (`30×16/99`) with [`LevelGranularity::Detailed`], plus asymptotic
@@ -217,7 +217,6 @@ fn estimate_hunt_inner(
         density,
         criteria.min_guesses(),
         criteria.max_guesses(),
-        criteria.strategy(),
     );
     if p_guesses <= 0.0 {
         return impossible_estimate();
@@ -409,29 +408,23 @@ fn estimate_guess_prob(
     density: f64,
     min_guesses: u32,
     max_guesses: u32,
-    strategy: HuntStrategy,
 ) -> f64 {
-    let effective_p_ng = match strategy {
-        HuntStrategy::UniformRejection => p_no_guess,
-        HuntStrategy::GuidedRepair => (1.0 - (1.0 - p_no_guess) * 0.45).clamp(p_no_guess, 0.999),
-    };
-
     if min_guesses == 0 && max_guesses == 0 {
-        return effective_p_ng;
+        return p_no_guess;
     }
     if min_guesses == 0 && max_guesses == u32::MAX {
         return 1.0;
     }
 
-    // Conditional on stalling (prob 1 - effective_p_ng), model extra guesses geometrically
+    // Conditional on stalling (prob 1 - p_no_guess), model extra guesses geometrically
     // with mean 1 / q growing mildly with density * playable.
     let extra_mean = 0.25 + (playable * density) / 120.0;
     let q = (1.0 / (1.0 + extra_mean)).clamp(0.05, 0.9);
-    let p_stall = 1.0 - effective_p_ng;
+    let p_stall = 1.0 - p_no_guess;
 
     let mut prob = 0.0;
     if min_guesses == 0 {
-        prob += effective_p_ng;
+        prob += p_no_guess;
     }
     if max_guesses >= 1 {
         let k_lo = min_guesses.max(1);
@@ -796,15 +789,12 @@ fn estimate_secs_per_attempt(
     if criteria.max_guesses() > 0 {
         us_per_attempt *= 2.0;
     }
-    if criteria.strategy() == HuntStrategy::GuidedRepair {
-        us_per_attempt *= 1.25;
-    }
     us_per_attempt * 1e-6
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria, HuntStrategy};
+    use crate::{BoardConfig, BoardHunter, DifficultyLevel, HuntCriteria};
 
     #[test]
     fn test_estimate_standard_no_guess_baselines() {
@@ -874,17 +864,12 @@ mod tests {
     }
 
     #[test]
-    fn test_estimate_strategies_guesses_and_edge_cases() {
-        let uniform = HuntCriteria::no_guess().estimate_for(BoardConfig::EXPERT);
-        let guided = HuntCriteria::no_guess()
-            .with_strategy(HuntStrategy::GuidedRepair)
-            .estimate_for(BoardConfig::EXPERT);
+    fn test_estimate_guesses_and_edge_cases() {
         let unbounded_guesses = HuntCriteria::new().estimate_for(BoardConfig::EXPERT);
         let some_guesses = HuntCriteria::new()
             .with_guesses(1..=2)
             .estimate_for(BoardConfig::EXPERT);
 
-        assert!(guided.expected_attempts() < uniform.expected_attempts());
         assert!((unbounded_guesses.expected_attempts() - 1.0).abs() < 1e-9);
         assert!(some_guesses.expected_attempts() > 1.0);
 

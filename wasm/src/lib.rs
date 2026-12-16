@@ -20,9 +20,9 @@ pub use wasm_cell::{
 pub use wasm_game::Game;
 pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
-    BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntStrategy, HuntedBoard,
+    BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntedBoard,
 };
-pub use wasm_mine_field::{EasiestHint, MineField};
+pub use wasm_mine_field::{EasiestHint, EasiestHintWithMines, HintMineScope, MineField};
 pub use wasm_options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome};
 pub use wasm_probability::{CellProbability, FrontierCell};
 
@@ -38,7 +38,6 @@ mod tests {
         criteria.with_waves(DifficultyLevel::Pair, Some(0), Some(5));
         criteria.with_inferences(DifficultyLevel::Complex, Some(0), Some(10));
         criteria.with_difficulty_score(Some(0.0), Some(50.0));
-        criteria.with_strategy(HuntStrategy::GuidedRepair);
         criteria.with_fixed_zero_region(&Point::new(0, 0));
 
         assert_eq!(criteria.min_guesses(), 0);
@@ -132,5 +131,48 @@ mod tests {
         assert_eq!(ok_board.criteria_distance(), 0.0);
         assert!(!ok_outcome.has_board());
         assert!(!ok_outcome.has_best_so_far());
+    }
+
+    #[test]
+    fn easiest_hint_with_mines_wasm_round_trip() {
+        let dims = Dimensions::new(6, 2);
+        let board = Board::from_points_with_walls(
+            &dims,
+            vec![Point::new(0, 0), Point::new(2, 0), Point::new(5, 0)],
+            vec![
+                Point::new(3, 0),
+                Point::new(4, 0),
+                Point::new(3, 1),
+                Point::new(4, 1),
+            ],
+        )
+        .unwrap();
+        let mut game = Game::from_board_with_exposed(
+            board,
+            vec![
+                Point::new(0, 1),
+                Point::new(1, 1),
+                Point::new(2, 1),
+                Point::new(5, 1),
+            ],
+        )
+        .unwrap();
+
+        let local = game
+            .easiest_hint_with_mines()
+            .expect("expected Pair hint with mines");
+        assert!(local.is_logical());
+        assert_eq!(local.level(), Some(DifficultyLevel::Pair));
+        assert_eq!(local.point(), Point::new(1, 0));
+        assert!(local.mines().contains(&Point::new(2, 0)));
+        assert!(!local.mines().contains(&Point::new(5, 0)));
+
+        let all = game
+            .easiest_hint_with_mines_and_options(
+                &SolveOptions::new(),
+                HintMineScope::AllAtOrBelowLevel,
+            )
+            .expect("expected Pair hint with all <= Pair mines");
+        assert!(all.mines().contains(&Point::new(5, 0)));
     }
 }

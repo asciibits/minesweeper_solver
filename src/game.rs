@@ -6,8 +6,9 @@ use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
 use crate::{
-    BoardConfig, Dimensions, EasiestHint, EntropySource, HintKind, InferredValue, LevelGranularity,
-    MineField, Point, SolveOptions, StartConstraint,
+    BoardConfig, Dimensions, EasiestHint, EasiestHintWithMines, EntropySource, HintKind,
+    HintMineScope, InferredValue, LevelGranularity, MineField, Point, SolveOptions,
+    StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
     options::{SolveBudget, SolverError},
@@ -374,10 +375,6 @@ impl Game {
         Self::try_random(config, start, entropy).unwrap()
     }
 
-    pub(crate) fn board_mut(&mut self) -> &mut Board {
-        &mut self.board
-    }
-
     pub(crate) fn reset_board_only(
         &mut self,
         mine_count: u32,
@@ -739,6 +736,60 @@ impl Game {
             .map(|point| EasiestHint {
                 point,
                 kind: HintKind::Probabilistic(self.field.cell_probability(point)),
+            })
+    }
+
+    /// Like [`Game::easiest_hint`], also returning associated mines deduced at or below the
+    /// hinted cell's difficulty level (scoped to [`HintMineScope::ConnectedComponent`]).
+    ///
+    /// Returns empty `mines` when falling back to a probabilistic guess.
+    pub fn easiest_hint_with_mines(&mut self) -> Option<EasiestHintWithMines> {
+        self.easiest_hint_with_mines_and_options(
+            SolveOptions::new(),
+            HintMineScope::ConnectedComponent,
+        )
+    }
+
+    /// Like [`Game::easiest_hint_with_mines`], bounding both logical search and probabilistic
+    /// fallback to `timeout`.
+    pub fn easiest_hint_with_mines_and_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<EasiestHintWithMines> {
+        self.easiest_hint_with_mines_and_options(
+            SolveOptions::new().with_max_duration(timeout),
+            HintMineScope::ConnectedComponent,
+        )
+    }
+
+    /// Like [`Game::easiest_hint_with_mines`], governed by `options` and `scope`.
+    pub fn easiest_hint_with_mines_and_options(
+        &mut self,
+        options: SolveOptions,
+        scope: HintMineScope,
+    ) -> Option<EasiestHintWithMines> {
+        let mut budget = SolveBudget::from_options(options);
+        if let Some(result) =
+            self.field
+                .easiest_hint_with_mines_budget_and_predicate(&mut budget, scope, |pt| {
+                    !self.board.is_mine(pt)
+                })
+        {
+            return Some(result);
+        }
+        let fallback_opts = budget
+            .remaining_options_for(options)
+            .with_level_granularity(LevelGranularity::Detailed);
+        self.field
+            .calculate_probabilities_with_options(fallback_opts);
+        self.field
+            .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
+            .map(|point| EasiestHintWithMines {
+                hint: EasiestHint {
+                    point,
+                    kind: HintKind::Probabilistic(self.field.cell_probability(point)),
+                },
+                mines: Vec::new(),
             })
     }
 
@@ -1836,5 +1887,45 @@ mod tests {
         game.expand_points([h1.point]);
         let h2 = game.easiest_hint_with_timeout(Duration::from_millis(150));
         assert!(h2.is_some());
+    }
+
+    #[test]
+    fn test_game_easiest_hint_with_mines_scopes_and_guess_fallback() {
+        let spec = "\
+*.*@@*
+121@@1
+======
+...@@.
+121@@1";
+        let mut game = Game::from_spec(spec);
+
+        let local = game
+            .easiest_hint_with_mines()
+            .expect("expected Pair hint with local mines");
+        assert_eq!(local.hint.point, Point::new(1, 0));
+        assert_eq!(
+            local.hint.kind,
+            HintKind::Logical(crate::DifficultyLevel::Pair)
+        );
+        assert!(local.mines.contains(&Point::new(2, 0)));
+        assert!(!local.mines.contains(&Point::new(5, 0)));
+
+        let all = game
+            .easiest_hint_with_mines_and_options(
+                SolveOptions::new(),
+                HintMineScope::AllAtOrBelowLevel,
+            )
+            .expect("expected Pair hint with all <= Pair mines");
+        assert_eq!(all.hint, local.hint);
+        assert!(all.mines.contains(&Point::new(2, 0)));
+        assert!(all.mines.contains(&Point::new(5, 0)));
+
+        // Probabilistic fallback returns empty mines.
+        let mut guess_game = Game::from_spec("1.\n.*\n==\n1.\n..");
+        let guess = guess_game
+            .easiest_hint_with_mines()
+            .expect("expected probabilistic guess");
+        assert!(matches!(guess.hint.kind, HintKind::Probabilistic(_)));
+        assert!(guess.mines.is_empty());
     }
 }

@@ -1,6 +1,7 @@
 //! Core Minesweeper solver state and partition orchestration.
 use std::{
     cmp::max,
+    collections::VecDeque,
     fmt::{self, Debug, Display},
     time::Duration,
 };
@@ -714,6 +715,73 @@ impl MineField {
         self.easiest_hint_with_budget_and_predicate(&mut budget, predicate)
     }
 
+    /// Like [`MineField::easiest_hint`], also returning mines deduced at or below the hinted
+    /// cell's difficulty level (scoped to [`HintMineScope::ConnectedComponent`]).
+    ///
+    /// Returns `None` if no logical safe deduction exists (a guess is required).
+    pub fn easiest_hint_with_mines(&self) -> Option<EasiestHintWithMines> {
+        self.easiest_hint_with_mines_and_options(
+            SolveOptions::new(),
+            HintMineScope::ConnectedComponent,
+        )
+    }
+
+    /// Like [`MineField::easiest_hint_with_mines`], bounding search to `timeout`.
+    pub fn easiest_hint_with_mines_and_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Option<EasiestHintWithMines> {
+        self.easiest_hint_with_mines_and_options(
+            SolveOptions::new().with_max_duration(timeout),
+            HintMineScope::ConnectedComponent,
+        )
+    }
+
+    /// Like [`MineField::easiest_hint_with_mines`], governed by `options` and `scope`.
+    pub fn easiest_hint_with_mines_and_options(
+        &self,
+        options: SolveOptions,
+        scope: HintMineScope,
+    ) -> Option<EasiestHintWithMines> {
+        self.easiest_hint_with_mines_and_predicate(options, scope, |_| true)
+    }
+
+    /// Like [`MineField::easiest_hint_with_mines_and_options`], restricted to safe cells
+    /// satisfying `predicate`.
+    pub fn easiest_hint_with_mines_and_predicate(
+        &self,
+        options: SolveOptions,
+        scope: HintMineScope,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHintWithMines> {
+        let mut budget = SolveBudget::from_options(options);
+        self.easiest_hint_with_mines_budget_and_predicate(&mut budget, scope, predicate)
+    }
+
+    pub(crate) fn easiest_hint_with_mines_budget_and_predicate(
+        &self,
+        budget: &mut SolveBudget,
+        scope: HintMineScope,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHintWithMines> {
+        if budget.check_exhausted() {
+            return None;
+        }
+        let mut scratch = match self.mine_count {
+            Some(mines) => {
+                MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
+            }
+            None => MineField::new(self.dimensions()),
+        };
+        let (hint, mines, _) = self.easiest_hint_with_scratch_mines_effort_and_budget(
+            &mut scratch,
+            budget,
+            Some(scope),
+            predicate,
+        );
+        hint.map(|hint| EasiestHintWithMines { hint, mines })
+    }
+
     pub(crate) fn easiest_hint_with_budget_and_predicate(
         &self,
         budget: &mut SolveBudget,
@@ -744,10 +812,22 @@ impl MineField {
         &self,
         scratch: &mut MineField,
         budget: &mut SolveBudget,
-        mut predicate: impl FnMut(Point) -> bool,
+        predicate: impl FnMut(Point) -> bool,
     ) -> (Option<EasiestHint>, u64) {
+        let (hint, _, effort) = self
+            .easiest_hint_with_scratch_mines_effort_and_budget(scratch, budget, None, predicate);
+        (hint, effort)
+    }
+
+    fn easiest_hint_with_scratch_mines_effort_and_budget(
+        &self,
+        scratch: &mut MineField,
+        budget: &mut SolveBudget,
+        mine_scope: Option<HintMineScope>,
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, Vec<Point>, u64) {
         if budget.check_exhausted() {
-            return (None, 0);
+            return (None, Vec::new(), 0);
         }
 
         let _ = scratch.reset(self.mine_count);
@@ -782,16 +862,17 @@ impl MineField {
                 .inference_stats()
                 .effort_hundredths
                 .max(effort::base_wave_effort(DifficultyLevel::Basic));
-            return (
-                Some(EasiestHint {
-                    point,
-                    kind: HintKind::Logical(DifficultyLevel::Basic),
-                }),
-                effort,
-            );
+            let hint = EasiestHint {
+                point,
+                kind: HintKind::Logical(DifficultyLevel::Basic),
+            };
+            let mines = mine_scope
+                .map(|scope| scratch.collect_hint_mines(hint, scope))
+                .unwrap_or_default();
+            return (Some(hint), mines, effort);
         }
         if basic_prefix.interrupted || budget.check_exhausted() {
-            return (None, 0);
+            return (None, Vec::new(), 0);
         }
 
         let pair_prev_effort = scratch.inference_stats().effort_hundredths;
@@ -807,16 +888,17 @@ impl MineField {
                 .effort_hundredths
                 .saturating_sub(pair_prev_effort)
                 .max(effort::base_wave_effort(DifficultyLevel::Pair));
-            return (
-                Some(EasiestHint {
-                    point,
-                    kind: HintKind::Logical(DifficultyLevel::Pair),
-                }),
-                effort,
-            );
+            let hint = EasiestHint {
+                point,
+                kind: HintKind::Logical(DifficultyLevel::Pair),
+            };
+            let mines = mine_scope
+                .map(|scope| scratch.collect_hint_mines(hint, scope))
+                .unwrap_or_default();
+            return (Some(hint), mines, effort);
         }
         if pair_prefix.interrupted || budget.check_exhausted() {
-            return (None, 0);
+            return (None, Vec::new(), 0);
         }
 
         for level in [
@@ -839,16 +921,17 @@ impl MineField {
                         .effort_hundredths
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
-                    return (
-                        Some(EasiestHint {
-                            point,
-                            kind: HintKind::Logical(level),
-                        }),
-                        effort,
-                    );
+                    let hint = EasiestHint {
+                        point,
+                        kind: HintKind::Logical(level),
+                    };
+                    let mines = mine_scope
+                        .map(|scope| scratch.collect_hint_mines(hint, scope))
+                        .unwrap_or_default();
+                    return (Some(hint), mines, effort);
                 }
                 if prefix.interrupted || budget.check_exhausted() {
-                    return (None, 0);
+                    return (None, Vec::new(), 0);
                 }
                 if !first_iter && !prefix.made_progress {
                     break;
@@ -864,24 +947,84 @@ impl MineField {
                         .effort_hundredths
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
-                    return (
-                        Some(EasiestHint {
-                            point,
-                            kind: HintKind::Logical(level),
-                        }),
-                        effort,
-                    );
+                    let hint = EasiestHint {
+                        point,
+                        kind: HintKind::Logical(level),
+                    };
+                    let mines = mine_scope
+                        .map(|scope| scratch.collect_hint_mines(hint, scope))
+                        .unwrap_or_default();
+                    return (Some(hint), mines, effort);
                 }
                 if !made_progress || budget.check_exhausted() {
                     break;
                 }
             }
             if budget.check_exhausted() {
-                return (None, 0);
+                return (None, Vec::new(), 0);
             }
         }
 
-        (None, 0)
+        (None, Vec::new(), 0)
+    }
+
+    fn collect_hint_mines(&self, hint: EasiestHint, scope: HintMineScope) -> Vec<Point> {
+        let HintKind::Logical(level) = hint.kind else {
+            return Vec::new();
+        };
+        if !self.has_inferred_mine_cells() {
+            return Vec::new();
+        }
+        let mut mines: Vec<Point> = if scope == HintMineScope::AllAtOrBelowLevel
+            || matches!(
+                level,
+                DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount
+            ) {
+            self.inferred_mine_cells().collect()
+        } else {
+            let dims = self.dimensions();
+            let area = dims.area() as usize;
+            let point_pos = |pt: Point| (pt.y as usize) * (dims.width as usize) + (pt.x as usize);
+            let mut visited_cells = vec![false; area];
+            let mut visited_clues = vec![false; area];
+            let mut queue = VecDeque::new();
+
+            visited_cells[point_pos(hint.point)] = true;
+            queue.push_back(hint.point);
+
+            let mut component_mines = Vec::new();
+            while let Some(pt) = queue.pop_front() {
+                for dir in DirectionSet::all_neighbors(pt, dims) {
+                    let clue_pt = pt.neighbor(dir);
+                    let clue_pos = point_pos(clue_pt);
+                    if visited_clues[clue_pos]
+                        || !self.cells[self.cell_idx(clue_pt)].value.is_opened()
+                    {
+                        continue;
+                    }
+                    visited_clues[clue_pos] = true;
+                    for nbr_dir in DirectionSet::all_neighbors(clue_pt, dims) {
+                        let nbr_pt = clue_pt.neighbor(nbr_dir);
+                        let nbr_pos = point_pos(nbr_pt);
+                        if visited_cells[nbr_pos] {
+                            continue;
+                        }
+                        let val = self.cells[self.cell_idx(nbr_pt)].value;
+                        if val.is_opened() || val.is_wall() || val == CellValue::MINE {
+                            continue;
+                        }
+                        visited_cells[nbr_pos] = true;
+                        if val == CellValue::INF_MINE {
+                            component_mines.push(nbr_pt);
+                        }
+                        queue.push_back(nbr_pt);
+                    }
+                }
+            }
+            component_mines
+        };
+        mines.sort_unstable_by_key(|pt| (pt.y, pt.x));
+        mines
     }
 
     fn solve_complete_up_to_level(
@@ -942,6 +1085,32 @@ pub struct EasiestHint {
     /// Why this cell was chosen (either a logical [`DifficultyLevel`] or a fallback
     /// [`CellProbability`]).
     pub kind: HintKind,
+}
+
+/// Controls which inferred mines (`<=` the hinted cell's [`DifficultyLevel`]) are included by
+/// [`MineField::easiest_hint_with_mines_and_options`] and
+/// [`Game::easiest_hint_with_mines_and_options`](crate::Game::easiest_hint_with_mines_and_options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HintMineScope {
+    /// Only inferred mines in the same clue-connected frontier component as the hinted cell
+    /// (falling back to all inferred mines when the hint used global `EndgameMineCount` or
+    /// `MineCount` logic).
+    #[default]
+    ConnectedComponent,
+    /// All mines inferred across the board at or below the hinted cell's [`DifficultyLevel`] up
+    /// to the point the hint was found.
+    AllAtOrBelowLevel,
+}
+
+/// [`EasiestHint`] paired with associated mines deduced at or below the hinted cell's difficulty
+/// level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EasiestHintWithMines {
+    /// Safest-to-find hint.
+    pub hint: EasiestHint,
+    /// Inferred mines deduced at or below `hint`'s [`DifficultyLevel`] (empty when `hint.kind` is
+    /// [`HintKind::Probabilistic`]).
+    pub mines: Vec<Point>,
 }
 
 impl MineField {

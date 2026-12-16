@@ -43,7 +43,6 @@
         Cell,
         Dimensions,
         HuntCriteria,
-        HuntStrategy,
         MineField,
         Point,
         SolveLimits,
@@ -67,7 +66,6 @@
         output.textContent = "Hunting Expert no-guess board...";
         const config = BoardConfig.expert();
         const criteria = HuntCriteria.no_guess();
-        criteria.with_strategy(HuntStrategy.GuidedRepair);
 
         const limits = new SolveLimits();
         limits.with_max_duration_ms(100);
