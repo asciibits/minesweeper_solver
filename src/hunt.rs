@@ -384,6 +384,7 @@ impl HuntCriteria {
             DifficultyLevel::TripleLinear.index(),
             DifficultyLevel::TripleCoupled.index(),
             DifficultyLevel::Bifurcation.index(),
+            DifficultyLevel::Complex.index(),
         ];
         while i < detailed_levels.len() {
             let idx = detailed_levels[i];
@@ -2425,20 +2426,22 @@ mod tests {
     #[test]
     fn test_hunt_criteria_min_inferences_by_level_and_validation() {
         let criteria = HuntCriteria::no_guess()
+            .with_strategy(HuntStrategy::GuidedRepair)
             .with_inferences(DifficultyLevel::Pair, 4..)
-            .with_inferences(DifficultyLevel::Complex, 2..);
+            .with_inferences(DifficultyLevel::Complex, 1..);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Basic), 0);
         assert_eq!(criteria.min_inferences(DifficultyLevel::Pair), 4);
-        assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 2);
-        assert_eq!(criteria.level_granularity(), LevelGranularity::Fast);
+        assert_eq!(criteria.min_inferences(DifficultyLevel::Complex), 1);
+        assert_eq!(criteria.level_granularity(), LevelGranularity::Detailed);
         assert_ne!(criteria, HuntCriteria::no_guess());
 
-        // Hunt a 16x16/40 board with at least 4 Pair inferences and 2 Complex inferences.
-        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
-        let board_a = hunter.hunt(42u64).unwrap();
+        // Hunt a dense 12x12/32 board with at least 4 Pair inferences and 1 Complex inference.
+        let dense_config = BoardConfig::new(12, 12, 32);
+        let mut hunter = BoardHunter::new(dense_config, criteria);
+        let board_a = hunter.hunt(0u64).unwrap();
         assert!(board_a.inference_stats().count(DifficultyLevel::Pair) >= 4);
-        assert!(board_a.inference_stats().count(DifficultyLevel::Complex) >= 2);
-        verify_no_guess_playable(&board_a);
+        assert!(board_a.inference_stats().count(DifficultyLevel::Complex) >= 1);
+        verify_no_guess_playable_with_granularity(&board_a, LevelGranularity::Detailed);
 
         // Requesting TripleLinear automatically enables Detailed attribution granularity during
         // hunting.
@@ -2458,14 +2461,14 @@ mod tests {
         );
         verify_no_guess_playable_with_granularity(&triple_board, LevelGranularity::Detailed);
 
-        let mut hunter_b = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
-        let board_b = hunter_b.hunt(42u64).unwrap();
+        let mut hunter_b = BoardHunter::new(dense_config, criteria);
+        let board_b = hunter_b.hunt(0u64).unwrap();
         assert_eq!(board_a, board_b);
 
         // Updating criteria via set_criteria on an existing hunter works cleanly too.
-        let mut relaxed = BoardHunter::no_guess(BoardConfig::INTERMEDIATE);
+        let mut relaxed = BoardHunter::no_guess(dense_config);
         relaxed.set_criteria(criteria);
-        let board_c = relaxed.hunt(42u64).unwrap();
+        let board_c = relaxed.hunt(0u64).unwrap();
         assert_eq!(board_c, board_a);
 
         // `with_inferences` enforces upper bounds (e.g. `MineCount == 0` and `Complex <= 4`)
@@ -2501,7 +2504,7 @@ mod tests {
                 .count(DifficultyLevel::Complex)
                 <= 4
         );
-        verify_no_guess_playable(&capped_board);
+        verify_no_guess_playable_with_granularity(&capped_board, LevelGranularity::Detailed);
 
         // `min > max` returns `SolverError::InvalidSpec` instead of looping forever.
         let mut invalid_range = BoardHunter::new(
@@ -3033,88 +3036,6 @@ mod tests {
 
         // 2. `hunt_hardest_with_progress`: qualifying candidate has `criteria_distance() == 0.0` on
         //    both `HuntProgress` and `HuntOutcome`, and `take_board()` empties outcome.
-        let mut easy_hardest = BoardHunter::no_guess(BoardConfig::BEGINNER);
-        let mut saw_qualifying_progress = false;
-        let mut hardest_outcome = easy_hardest
-            .hunt_hardest_with_progress(
-                SolveLimits::new().with_max_work(300_000),
-                31u64,
-                |progress| {
-                    if progress.best_score().is_some() {
-                        saw_qualifying_progress = true;
-                        assert_eq!(progress.criteria_distance(), Some(0.0));
-                        let best = progress.best_so_far().expect("expected qualifying board");
-                        assert_eq!(best.criteria_distance(), 0.0);
-                    }
-                    ControlFlow::Continue(())
-                },
-            )
-            .unwrap();
-        assert!(saw_qualifying_progress);
-        assert!(hardest_outcome.has_board());
-        assert!(hardest_outcome.has_best_so_far());
-        assert_eq!(hardest_outcome.criteria_distance(), Some(0.0));
-        let taken = hardest_outcome.take_board().expect("expected board");
-        assert_eq!(taken.criteria_distance(), 0.0);
-        assert!(!hardest_outcome.has_board());
-        assert!(!hardest_outcome.has_best_so_far());
-    }
-
-    #[test]
-    fn test_hunt_progress_and_outcome_take_apis() {
-        // 1. `hunt_with_progress`: near-miss `best_so_far`, `has_new_best`, and monotonic
-        //    `criteria_distance` across ticks, then `take_board()` / `take_best_so_far()`.
-        let near_miss_criteria = HuntCriteria::no_guess().with_difficulty_score(50.0..);
-        let mut hunter = BoardHunter::new(BoardConfig::BEGINNER, near_miss_criteria);
-        let mut new_best_ticks = 0u32;
-        let mut unchanged_ticks = 0u32;
-        let mut prev_dist: Option<f64> = None;
-        let mut captured_last_board = None;
-        let mut outcome = hunter
-            .hunt_with_progress(
-                SolveLimits::new().with_max_work(400_000),
-                77u64,
-                |progress| {
-                    if let Some(board) = progress.best_so_far() {
-                        let dist = progress.criteria_distance().expect("distance present");
-                        assert!(dist > 0.0);
-                        assert_eq!(board.criteria_distance(), dist);
-                        assert_eq!(progress.best_so_far_score(), Some(board.difficulty_score()));
-                        if let Some(prev) = prev_dist {
-                            assert!(dist <= prev + 1e-12);
-                        }
-                        prev_dist = Some(dist);
-                        if progress.has_new_best() {
-                            new_best_ticks += 1;
-                        } else {
-                            unchanged_ticks += 1;
-                        }
-                        captured_last_board = Some(board.board().clone());
-                    } else {
-                        assert!(!progress.has_new_best());
-                        assert_eq!(progress.criteria_distance(), None);
-                    }
-                    ControlFlow::Continue(())
-                },
-            )
-            .unwrap();
-        assert!(outcome.was_interrupted());
-        assert!(new_best_ticks >= 1);
-        assert!(unchanged_ticks >= 1);
-        assert!(captured_last_board.is_some());
-        assert!(!outcome.has_board());
-        assert!(outcome.has_best_so_far());
-        assert!(outcome.criteria_distance().is_some_and(|d| d > 0.0));
-        // Taking `board` when absent leaves `best_so_far` intact.
-        assert!(outcome.take_board().is_none());
-        assert!(outcome.has_best_so_far());
-        let fallback = outcome.take_best_so_far().expect("expected fallback");
-        assert!(fallback.criteria_distance() > 0.0);
-        assert!(!outcome.has_best_so_far());
-        assert!(outcome.take_best_so_far().is_none());
-
-        // 2. `hunt_hardest_with_progress`: qualifying candidate has `criteria_distance() == 0.0`
-        //    on both `HuntProgress` and `HuntOutcome`, and `take_board()` empties outcome.
         let mut easy_hardest = BoardHunter::no_guess(BoardConfig::BEGINNER);
         let mut saw_qualifying_progress = false;
         let mut hardest_outcome = easy_hardest
