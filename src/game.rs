@@ -6,9 +6,8 @@ use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
 use crate::{
-    BoardConfig, Dimensions, EasiestHint, EasiestHintWithMines, EntropySource, HintKind,
-    HintMineScope, InferredValue, LevelGranularity, MineField, Point, SolveOptions,
-    StartConstraint,
+    BoardConfig, Dimensions, EasiestHint, EntropySource, HintKind, InferredValue, LevelGranularity,
+    MineField, PlayerHint, Point, SolveOptions, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
     options::{SolveBudget, SolverError},
@@ -726,6 +725,43 @@ impl Game {
         {
             return Some(hint);
         }
+        self.probabilistic_guess_hint(options, &budget)
+    }
+
+    /// Returns the next natural human move for a skilled player, prioritizing ready chords,
+    /// click-saving Basic/Pair flag-and-chord sequences, single Basic/Pair openings, and finally
+    /// falling back to [`Game::easiest_hint`].
+    pub fn player_hint(&mut self) -> Option<PlayerHint> {
+        self.player_hint_with_options(SolveOptions::new())
+    }
+
+    /// Like [`Game::player_hint`], bounding both logical search and probabilistic fallback to
+    /// `timeout`.
+    pub fn player_hint_with_timeout(&mut self, timeout: Duration) -> Option<PlayerHint> {
+        self.player_hint_with_options(SolveOptions::new().with_max_duration(timeout))
+    }
+
+    /// Like [`Game::player_hint`], governed by `options`.
+    pub fn player_hint_with_options(&mut self, options: SolveOptions) -> Option<PlayerHint> {
+        let mut budget = SolveBudget::from_options(options);
+        if let Some(hint) = self
+            .field
+            .player_hint_with_budget_and_predicate(&mut budget, |pt| !self.board.is_mine(pt))
+        {
+            return Some(hint);
+        }
+        self.probabilistic_guess_hint(options, &budget)
+            .map(|hint| PlayerHint::Open {
+                point: hint.point,
+                kind: hint.kind,
+            })
+    }
+
+    fn probabilistic_guess_hint(
+        &mut self,
+        options: SolveOptions,
+        budget: &SolveBudget,
+    ) -> Option<EasiestHint> {
         let fallback_opts = budget
             .remaining_options_for(options)
             .with_level_granularity(LevelGranularity::Detailed);
@@ -736,60 +772,6 @@ impl Game {
             .map(|point| EasiestHint {
                 point,
                 kind: HintKind::Probabilistic(self.field.cell_probability(point)),
-            })
-    }
-
-    /// Like [`Game::easiest_hint`], also returning associated mines deduced at or below the
-    /// hinted cell's difficulty level (scoped to [`HintMineScope::ConnectedComponent`]).
-    ///
-    /// Returns empty `mines` when falling back to a probabilistic guess.
-    pub fn easiest_hint_with_mines(&mut self) -> Option<EasiestHintWithMines> {
-        self.easiest_hint_with_mines_and_options(
-            SolveOptions::new(),
-            HintMineScope::ConnectedComponent,
-        )
-    }
-
-    /// Like [`Game::easiest_hint_with_mines`], bounding both logical search and probabilistic
-    /// fallback to `timeout`.
-    pub fn easiest_hint_with_mines_and_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> Option<EasiestHintWithMines> {
-        self.easiest_hint_with_mines_and_options(
-            SolveOptions::new().with_max_duration(timeout),
-            HintMineScope::ConnectedComponent,
-        )
-    }
-
-    /// Like [`Game::easiest_hint_with_mines`], governed by `options` and `scope`.
-    pub fn easiest_hint_with_mines_and_options(
-        &mut self,
-        options: SolveOptions,
-        scope: HintMineScope,
-    ) -> Option<EasiestHintWithMines> {
-        let mut budget = SolveBudget::from_options(options);
-        if let Some(result) =
-            self.field
-                .easiest_hint_with_mines_budget_and_predicate(&mut budget, scope, |pt| {
-                    !self.board.is_mine(pt)
-                })
-        {
-            return Some(result);
-        }
-        let fallback_opts = budget
-            .remaining_options_for(options)
-            .with_level_granularity(LevelGranularity::Detailed);
-        self.field
-            .calculate_probabilities_with_options(fallback_opts);
-        self.field
-            .best_guess_fast_with_predicate(|fc| !self.board.is_mine(fc))
-            .map(|point| EasiestHintWithMines {
-                hint: EasiestHint {
-                    point,
-                    kind: HintKind::Probabilistic(self.field.cell_probability(point)),
-                },
-                mines: Vec::new(),
             })
     }
 
@@ -1890,42 +1872,207 @@ mod tests {
     }
 
     #[test]
-    fn test_game_easiest_hint_with_mines_scopes_and_guess_fallback() {
-        let spec = "\
-*.*@@*
-121@@1
-======
-...@@.
-121@@1";
-        let mut game = Game::from_spec(spec);
-
-        let local = game
-            .easiest_hint_with_mines()
-            .expect("expected Pair hint with local mines");
-        assert_eq!(local.hint.point, Point::new(1, 0));
-        assert_eq!(
-            local.hint.kind,
-            HintKind::Logical(crate::DifficultyLevel::Pair)
+    fn test_game_player_hint_rule1_and_rule2_tie_breakers() {
+        // Rule 1: two ready chords both opening 2 unknowns; lowest mine_count (1 < 2) wins.
+        let mut rule1_mine_count = Game::from_spec(
+            "\
+*..@..*
+*2@.@1@
+=======
+*..@..*
+*2@.@1@",
         );
-        assert!(local.mines.contains(&Point::new(2, 0)));
-        assert!(!local.mines.contains(&Point::new(5, 0)));
+        assert_eq!(
+            rule1_mine_count.player_hint(),
+            Some(PlayerHint::Chord {
+                target: Point::new(5, 1),
+                mines: Vec::new(),
+                level: crate::DifficultyLevel::Basic,
+            })
+        );
 
-        let all = game
-            .easiest_hint_with_mines_and_options(
-                SolveOptions::new(),
-                HintMineScope::AllAtOrBelowLevel,
-            )
-            .expect("expected Pair hint with all <= Pair mines");
-        assert_eq!(all.hint, local.hint);
-        assert!(all.mines.contains(&Point::new(2, 0)));
-        assert!(all.mines.contains(&Point::new(5, 0)));
+        // Rule 1: more opened neighbors (3 > 2) beats lower mine_count.
+        let mut rule1_most_opened = Game::from_spec(
+            "\
+*..@..*
+@1@.*2.
+=======
+*..@..*
+@1@.*2.",
+        );
+        assert_eq!(
+            rule1_most_opened.player_hint(),
+            Some(PlayerHint::Chord {
+                target: Point::new(5, 1),
+                mines: Vec::new(),
+                level: crate::DifficultyLevel::Basic,
+            })
+        );
 
-        // Probabilistic fallback returns empty mines.
+        // Rule 2: Direct Basic flag+chord.
+        // Left: (0,0)=1 forces (0,1)=*; (1,1)=1 has 1 Basic mine + 2 safe -> clicks=2, opened=2
+        // (saves 0). Right: (4,0)=1 forces (4,1)=*; (5,1)=1 has 1 Basic mine + 3 safe -> clicks=2,
+        // opened=3 (saves 1).
+        let mut rule2_saves = Game::from_spec(
+            "\
+1@@@1@..
+*1.@*1..
+@@.@.@..
+========
+1@@@1@..
+.1.@.1..
+@@.@.@..",
+        );
+        assert_eq!(
+            rule2_saves.player_hint(),
+            Some(PlayerHint::Chord {
+                target: Point::new(5, 1),
+                mines: vec![Point::new(4, 1)],
+                level: crate::DifficultyLevel::Basic,
+            })
+        );
+
+        // Rule 2 tie on clicks saved (both save 0): fewest clicks (2 < 3) wins.
+        // Left: (0,0)=1 forces (0,1)=*, (2,0)=1 forces (2,1)=*; (1,1)=2 has 2 Basic mines + 3 safe
+        // -> clicks=3, opened=3 (saves 0). Right: (4,0)=1 forces (4,1)=*; (5,1)=1 has 1 Basic mine
+        // + 2 safe -> clicks=2, opened=2 (saves 0).
+        let mut rule2_fewest_clicks = Game::from_spec(
+            "\
+1@1@1@@.
+*2*@*1..
+...@.@..
+========
+1@1@1@@.
+.2.@.1..
+...@@@..",
+        );
+        assert_eq!(
+            rule2_fewest_clicks.player_hint(),
+            Some(PlayerHint::Chord {
+                target: Point::new(5, 1),
+                mines: vec![Point::new(4, 1)],
+                level: crate::DifficultyLevel::Basic,
+            })
+        );
+
+        // Rule 2: Direct Basic only (cascaded Basic mines unlocked via unrevealed safe cells do not
+        // trigger Rule 2).
+        let mut cascaded_basic = Game::from_spec(
+            "\
+1.1*...
+*@@1...
+=======
+1.1....
+*@@1...",
+        );
+        assert_eq!(
+            cascaded_basic.player_hint(),
+            Some(PlayerHint::Open {
+                point: Point::new(1, 0),
+                kind: HintKind::Logical(crate::DifficultyLevel::Basic),
+            })
+        );
+    }
+
+    #[test]
+    fn test_game_player_hint_rule3_rule4_rule5_and_rule6() {
+        // Rule 3 beats Rule 4:
+        // Left region: Pair((0,1)=1, (1,1)=3) forces Pair mines at (2,0) & (2,2), allowing
+        // click-even chord on (2,1)=2 (2 flags + 1 chord = 3 clicks, opens 3 cells).
+        // Right region: Basic open at (5,2) forced by (6,2)=1 with known mine (6,1)=*.
+        let mut rule3_over_rule4 = Game::from_spec(
+            "\
+*@*...@
+132..@*
+.@*..@.
+=======
+.@....@
+132..@*
+.@....1",
+        );
+        assert_eq!(
+            rule3_over_rule4.player_hint(),
+            Some(PlayerHint::Chord {
+                target: Point::new(2, 1),
+                mines: vec![Point::new(2, 0), Point::new(2, 2)],
+                level: crate::DifficultyLevel::Pair,
+            })
+        );
+
+        // Rule 4: fewest unknown neighbors on forcing cell beats lower mine_count.
+        // Left (1,0)=2 has unknown {(1,1)} (unk_len=1, mine_count=2).
+        // Right (5,0)=1 has Direct Basic mine (5,1)=* and safe (6,0) (unk_len=2, mine_count=1).
+        let mut rule4_unk_first = Game::from_spec(
+            "\
+*2*@@1.
+@.@@@*@
+@@@@1@@
+=======
+*2*@@1.
+@.@@@.@
+@@@@1@@",
+        );
+        assert_eq!(
+            rule4_unk_first.player_hint(),
+            Some(PlayerHint::Open {
+                point: Point::new(1, 1),
+                kind: HintKind::Logical(crate::DifficultyLevel::Basic),
+            })
+        );
+
+        // Rule 5: Pair safe cell tie-breaker uses max(remaining_mines) first, then max(raw
+        // mine_count). Left Pair((0,1)=1, (1,1)=3) with known (2,0)=*, (2,2)=* has rem=(1,1),
+        // raw=(1,3), clearing (2,1). Right Pair((4,1)=2, (5,1)=2) has rem=(2,2), raw=(2,2),
+        // clearing (6,0).
+        let mut rule5_rem_vs_raw = Game::from_spec(
+            "\
+*@*@.*..
+13.@22@@
+.@*@*@@@
+========
+.@*@....
+13.@22@@
+.@*@.@@@",
+        );
+        assert_eq!(
+            rule5_rem_vs_raw.player_hint(),
+            Some(PlayerHint::Open {
+                point: Point::new(2, 1),
+                kind: HintKind::Logical(crate::DifficultyLevel::Pair),
+            })
+        );
+
+        // Rule 5 tie on max(remaining_mines): lowest max(raw mine_count) wins.
+        // Left Pair((0,1)=1, (1,1)=3) has rem=(1,1), raw=(1,3) -> (2,1).
+        // Right Pair((4,1)=1, (5,1)=2) with known (6,2)=* has rem=(1,1), raw=(1,2) -> (6,0).
+        let mut rule5_raw_tiebreak = Game::from_spec(
+            "\
+*@*@....
+13.@12@@
+.@*@*@*@
+========
+.@*@....
+13.@12@@
+.@*@.@*@",
+        );
+        assert_eq!(
+            rule5_raw_tiebreak.player_hint(),
+            Some(PlayerHint::Open {
+                point: Point::new(6, 0),
+                kind: HintKind::Logical(crate::DifficultyLevel::Pair),
+            })
+        );
+
+        // Rule 6: Falls back to `easiest_hint` (including MineCount/Triple or Game Probabilistic
+        // guess).
         let mut guess_game = Game::from_spec("1.\n.*\n==\n1.\n..");
         let guess = guess_game
-            .easiest_hint_with_mines()
+            .player_hint()
             .expect("expected probabilistic guess");
-        assert!(matches!(guess.hint.kind, HintKind::Probabilistic(_)));
-        assert!(guess.mines.is_empty());
+        assert!(!guess.is_chord());
+        assert!(!guess.is_logical());
+        assert_eq!(guess.level(), None);
+        assert!(guess.probability().is_some());
+        assert!(guess.mines().is_empty());
     }
 }

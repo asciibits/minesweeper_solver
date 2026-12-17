@@ -22,7 +22,7 @@ pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
     BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntedBoard,
 };
-pub use wasm_mine_field::{EasiestHint, EasiestHintWithMines, HintMineScope, MineField};
+pub use wasm_mine_field::{EasiestHint, MineField, PlayerHint};
 pub use wasm_options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome};
 pub use wasm_probability::{CellProbability, FrontierCell};
 
@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn easiest_hint_with_mines_wasm_round_trip() {
+    fn player_hint_wasm_round_trip() {
         let dims = Dimensions::new(6, 2);
         let board = Board::from_points_with_walls(
             &dims,
@@ -158,21 +158,19 @@ mod tests {
         )
         .unwrap();
 
-        let local = game
-            .easiest_hint_with_mines()
-            .expect("expected Pair hint with mines");
-        assert!(local.is_logical());
-        assert_eq!(local.level(), Some(DifficultyLevel::Pair));
-        assert_eq!(local.point(), Point::new(1, 0));
-        assert!(local.mines().contains(&Point::new(2, 0)));
-        assert!(!local.mines().contains(&Point::new(5, 0)));
+        // Direct Basic mine at (5,0) doesn't qualify for Rule 2 chord (5,1 has only 1 unknown),
+        // Rule 3 checks Pair mines around (1,1): (2,0) is a Pair mine, but (1,1) has 2 mines and 1
+        // safe cell so clicks (3) > opened (1). Falls through to Rule 5 direct Pair opening at
+        // (1,0).
+        let hint = game.player_hint().expect("expected Pair opening");
+        assert!(!hint.is_chord());
+        assert!(hint.is_logical());
+        assert_eq!(hint.level(), Some(DifficultyLevel::Pair));
+        assert_eq!(hint.point(), Point::new(1, 0));
+        assert!(hint.mines().is_empty());
 
-        let all = game
-            .easiest_hint_with_mines_and_options(
-                &SolveOptions::new(),
-                HintMineScope::AllAtOrBelowLevel,
-            )
-            .expect("expected Pair hint with all <= Pair mines");
-        assert!(all.mines().contains(&Point::new(5, 0)));
+        // Marking (5,0) and (2,0) and checking a ready chord via options API compiles & works.
+        let with_opts = game.player_hint_with_options(&SolveOptions::new()).unwrap();
+        assert_eq!(with_opts.point(), Point::new(1, 0));
     }
 }

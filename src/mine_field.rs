@@ -1,7 +1,6 @@
 //! Core Minesweeper solver state and partition orchestration.
 use std::{
-    cmp::max,
-    collections::VecDeque,
+    cmp::{Reverse, max},
     fmt::{self, Debug, Display},
     time::Duration,
 };
@@ -715,121 +714,362 @@ impl MineField {
         self.easiest_hint_with_budget_and_predicate(&mut budget, predicate)
     }
 
-    /// Like [`MineField::easiest_hint`], also returning mines deduced at or below the hinted
-    /// cell's difficulty level (scoped to [`HintMineScope::ConnectedComponent`]).
+    /// Returns the next natural human move for a skilled player, prioritizing ready chords,
+    /// click-saving Basic/Pair flag-and-chord sequences, single Basic/Pair openings, and finally
+    /// falling back to [`MineField::easiest_hint`].
     ///
     /// Returns `None` if no logical safe deduction exists (a guess is required).
-    pub fn easiest_hint_with_mines(&self) -> Option<EasiestHintWithMines> {
-        self.easiest_hint_with_mines_and_options(
-            SolveOptions::new(),
-            HintMineScope::ConnectedComponent,
-        )
+    pub fn player_hint(&self) -> Option<PlayerHint> {
+        self.player_hint_with_options(SolveOptions::new())
     }
 
-    /// Like [`MineField::easiest_hint_with_mines`], bounding search to `timeout`.
-    pub fn easiest_hint_with_mines_and_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Option<EasiestHintWithMines> {
-        self.easiest_hint_with_mines_and_options(
-            SolveOptions::new().with_max_duration(timeout),
-            HintMineScope::ConnectedComponent,
-        )
+    /// Like [`MineField::player_hint`], bounding search to `timeout`.
+    pub fn player_hint_with_timeout(&self, timeout: Duration) -> Option<PlayerHint> {
+        self.player_hint_with_options(SolveOptions::new().with_max_duration(timeout))
     }
 
-    /// Like [`MineField::easiest_hint_with_mines`], governed by `options` and `scope`.
-    pub fn easiest_hint_with_mines_and_options(
-        &self,
-        options: SolveOptions,
-        scope: HintMineScope,
-    ) -> Option<EasiestHintWithMines> {
-        self.easiest_hint_with_mines_and_predicate(options, scope, |_| true)
+    /// Like [`MineField::player_hint`], governed by `options`.
+    pub fn player_hint_with_options(&self, options: SolveOptions) -> Option<PlayerHint> {
+        self.player_hint_with_options_and_predicate(options, |_| true)
     }
 
-    /// Like [`MineField::easiest_hint_with_mines_and_options`], restricted to safe cells
-    /// satisfying `predicate`.
-    pub fn easiest_hint_with_mines_and_predicate(
+    /// Like [`MineField::player_hint`], restricted to safe cells satisfying `predicate`.
+    pub fn player_hint_with_predicate(
         &self,
-        options: SolveOptions,
-        scope: HintMineScope,
         predicate: impl FnMut(Point) -> bool,
-    ) -> Option<EasiestHintWithMines> {
-        let mut budget = SolveBudget::from_options(options);
-        self.easiest_hint_with_mines_budget_and_predicate(&mut budget, scope, predicate)
+    ) -> Option<PlayerHint> {
+        self.player_hint_with_options_and_predicate(SolveOptions::new(), predicate)
     }
 
-    pub(crate) fn easiest_hint_with_mines_budget_and_predicate(
+    /// Like [`MineField::player_hint_with_options`], restricted to safe cells satisfying
+    /// `predicate`.
+    pub fn player_hint_with_options_and_predicate(
+        &self,
+        options: SolveOptions,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<PlayerHint> {
+        let mut budget = SolveBudget::from_options(options);
+        self.player_hint_with_budget_and_predicate(&mut budget, predicate)
+    }
+
+    pub(crate) fn player_hint_with_budget_and_predicate(
         &self,
         budget: &mut SolveBudget,
-        scope: HintMineScope,
-        predicate: impl FnMut(Point) -> bool,
-    ) -> Option<EasiestHintWithMines> {
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> Option<PlayerHint> {
         if budget.check_exhausted() {
             return None;
         }
+        let mut scratch = self.new_scratch_from_visible();
+        let dims = scratch.dimensions();
+        let area = dims.area() as usize;
+        let width_with_border = scratch.width_with_border;
+        let pos = |pt: Point| (pt.y as usize) * (dims.width as usize) + (pt.x as usize);
+
+        // Rule 1: Ready chord (remaining_mines == 0 and >= 2 unknown neighbors).
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct ReadyChordKey {
+            opened: Reverse<usize>,
+            mine_count: u8,
+            y: u32,
+            x: u32,
+        }
+        let mut best_ready: Option<(ReadyChordKey, Point)> = None;
+        for pt in dims.points() {
+            let idx = scratch.cell_idx(pt);
+            let cell = scratch.cells[idx];
+            if !cell.value.is_opened() || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            let unknown = cell.neighbors.unknown();
+            let unk_len = usize::from(unknown.len());
+            if cell.remaining_mines() == 0
+                && unk_len >= 2
+                && idx
+                    .neighbor_iter(&scratch.neighbor_offsets, unknown)
+                    .all(|n_idx| predicate(scratch.coordinates(n_idx)))
+            {
+                let key = ReadyChordKey {
+                    opened: Reverse(unk_len),
+                    mine_count: cell.value.mine_count(),
+                    y: pt.y,
+                    x: pt.x,
+                };
+                if best_ready.is_none_or(|(best_key, _)| key < best_key) {
+                    best_ready = Some((key, pt));
+                }
+            }
+        }
+        if let Some((_, target)) = best_ready {
+            return Some(PlayerHint::Chord {
+                target,
+                mines: Vec::new(),
+                level: DifficultyLevel::Basic,
+            });
+        }
+
+        // Collect direct Basic mines (remaining_mines == unknown.len()).
+        let mut direct_basic_mines = vec![false; area];
+        for pt in dims.points() {
+            let idx = scratch.cell_idx(pt);
+            let cell = scratch.cells[idx];
+            if !cell.value.is_opened() || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            let rem = cell.remaining_mines();
+            let unknown = cell.neighbors.unknown();
+            if rem > 0 && rem as usize == usize::from(unknown.len()) {
+                for n_idx in idx.neighbor_iter(&scratch.neighbor_offsets, unknown) {
+                    direct_basic_mines[pos(scratch.coordinates(n_idx))] = true;
+                }
+            }
+        }
+
+        // Rule 2: Basic flag + chord when total clicks (flags + chord) <= cells opened.
+        if let Some((target, mines)) =
+            Self::best_chord_for_mine_mask(&scratch, &direct_basic_mines, &mut predicate)
+        {
+            return Some(PlayerHint::Chord {
+                target,
+                mines,
+                level: DifficultyLevel::Basic,
+            });
+        }
+
+        // Collect direct 2-cell Pair mines and safe cells.
+        let mut pair_or_basic_mines = direct_basic_mines.clone();
+        let mut pair_safe_scores: Vec<Option<(i8, u8, i8, u8)>> = vec![None; area];
+        for pt in dims.points() {
+            let idx = scratch.cell_idx(pt);
+            let cell = scratch.cells[idx];
+            if !cell.value.is_opened() || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            let unknown = cell.neighbors.unknown();
+            if unknown.len() < 2 {
+                continue;
+            }
+            let (_, siblings_in_grid) = scratch.sibling_boards_around(idx, unknown);
+            if siblings_in_grid.is_empty() {
+                continue;
+            }
+            let cell_unknown = BitBoard::at_center(unknown);
+            let cell_rem = cell.remaining_mines();
+            let cell_raw = cell.value.mine_count();
+
+            for sibling_grid_idx in siblings_in_grid.iter() {
+                let sibling_idx = sibling_grid_idx.cell_idx_from_center(idx, width_with_border);
+                if sibling_idx <= idx {
+                    continue;
+                }
+                let sibling = scratch.cells[sibling_idx];
+                if !sibling.value.is_opened() || sibling.value.is_invalid(sibling.neighbors) {
+                    continue;
+                }
+                let sibling_unknown =
+                    BitBoard::centered_at(sibling.neighbors.unknown(), sibling_grid_idx);
+                let sibling_rem = sibling.remaining_mines();
+                let sibling_raw = sibling.value.mine_count();
+                if let Some((flagged_grid, cleared_grid)) =
+                    Self::pair_deduction(cell_unknown, cell_rem, sibling_unknown, sibling_rem)
+                {
+                    for flagged_grid_idx in flagged_grid.iter() {
+                        let f_idx = flagged_grid_idx.cell_idx_from_center(idx, width_with_border);
+                        let f_pt = scratch.coordinates(f_idx);
+                        pair_or_basic_mines[pos(f_pt)] = true;
+                    }
+                    let score = (
+                        cell_rem.max(sibling_rem),
+                        cell_raw.max(sibling_raw),
+                        cell_rem.min(sibling_rem),
+                        cell_raw.min(sibling_raw),
+                    );
+                    for cleared_grid_idx in cleared_grid.iter() {
+                        let c_idx = cleared_grid_idx.cell_idx_from_center(idx, width_with_border);
+                        let c_pt = scratch.coordinates(c_idx);
+                        let slot = &mut pair_safe_scores[pos(c_pt)];
+                        if slot.is_none_or(|best| score < best) {
+                            *slot = Some(score);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rule 3: Basic + Pair flag + chord when total clicks (flags + chord) <= cells opened.
+        if let Some((target, mines)) =
+            Self::best_chord_for_mine_mask(&scratch, &pair_or_basic_mines, &mut predicate)
+        {
+            return Some(PlayerHint::Chord {
+                target,
+                mines,
+                level: DifficultyLevel::Pair,
+            });
+        }
+
+        // Rule 4: Single Basic safe cell (prefer fewest unknown neighbors on forcing cell,
+        // then lowest mine count, then row-major order).
+        let mut best_basic_open: Option<((usize, u8, u32, u32), Point)> = None;
+        for pt in dims.points() {
+            let idx = scratch.cell_idx(pt);
+            let cell = scratch.cells[idx];
+            if !cell.value.is_opened() || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            let rem = cell.remaining_mines();
+            let unknown = cell.neighbors.unknown();
+            let unk_len = usize::from(unknown.len());
+            if rem < 0 || unk_len <= rem as usize {
+                continue;
+            }
+            let mut inferred_mine_count = 0usize;
+            for n_idx in idx.neighbor_iter(&scratch.neighbor_offsets, unknown) {
+                if direct_basic_mines[pos(scratch.coordinates(n_idx))] {
+                    inferred_mine_count += 1;
+                }
+            }
+            if inferred_mine_count == rem as usize {
+                let mine_count = cell.value.mine_count();
+                for n_idx in idx.neighbor_iter(&scratch.neighbor_offsets, unknown) {
+                    let n_pt = scratch.coordinates(n_idx);
+                    if !direct_basic_mines[pos(n_pt)] && predicate(n_pt) {
+                        let key = (unk_len, mine_count, n_pt.y, n_pt.x);
+                        if best_basic_open.is_none_or(|(best_key, _)| key < best_key) {
+                            best_basic_open = Some((key, n_pt));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, point)) = best_basic_open {
+            return Some(PlayerHint::Open {
+                point,
+                kind: HintKind::Logical(DifficultyLevel::Basic),
+            });
+        }
+
+        // Rule 5: Single direct Pair safe cell (lowest max remaining_mines, then max raw
+        // mine_count, then min remaining/raw, then row-major order).
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct PairOpenKey {
+            max_rem: i8,
+            max_raw: u8,
+            min_rem: i8,
+            min_raw: u8,
+            y: u32,
+            x: u32,
+        }
+        let mut best_pair_open: Option<(PairOpenKey, Point)> = None;
+        for pt in dims.points() {
+            if let Some((max_rem, max_raw, min_rem, min_raw)) = pair_safe_scores[pos(pt)]
+                && predicate(pt)
+            {
+                let key = PairOpenKey {
+                    max_rem,
+                    max_raw,
+                    min_rem,
+                    min_raw,
+                    y: pt.y,
+                    x: pt.x,
+                };
+                if best_pair_open.is_none_or(|(best_key, _)| key < best_key) {
+                    best_pair_open = Some((key, pt));
+                }
+            }
+        }
+        if let Some((_, point)) = best_pair_open {
+            return Some(PlayerHint::Open {
+                point,
+                kind: HintKind::Logical(DifficultyLevel::Pair),
+            });
+        }
+
+        // Rule 6: Fall back to `easiest_hint` on the already-populated scratch.
+        let (hint, _) = self.easiest_hint_on_prepared_scratch(&mut scratch, budget, predicate);
+        hint.map(|hint| PlayerHint::Open {
+            point: hint.point,
+            kind: hint.kind,
+        })
+    }
+
+    fn best_chord_for_mine_mask(
+        scratch: &MineField,
+        mine_mask: &[bool],
+        predicate: &mut impl FnMut(Point) -> bool,
+    ) -> Option<(Point, Vec<Point>)> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct FlagChordKey {
+            saved: Reverse<isize>,
+            clicks: usize,
+            mine_count: u8,
+            y: u32,
+            x: u32,
+        }
+        let dims = scratch.dimensions();
+        let pos = |pt: Point| (pt.y as usize) * (dims.width as usize) + (pt.x as usize);
+        let mut best: Option<(FlagChordKey, Point, Vec<Point>)> = None;
+
+        for pt in dims.points() {
+            let idx = scratch.cell_idx(pt);
+            let cell = scratch.cells[idx];
+            if !cell.value.is_opened() || cell.value.is_invalid(cell.neighbors) {
+                continue;
+            }
+            let rem = cell.remaining_mines();
+            let unknown = cell.neighbors.unknown();
+            let unk_len = usize::from(unknown.len());
+            if rem <= 0 || unk_len <= rem as usize {
+                continue;
+            }
+
+            let mut flags = Vec::with_capacity(rem as usize);
+            let mut safe_ok = true;
+            for n_idx in idx.neighbor_iter(&scratch.neighbor_offsets, unknown) {
+                let n_pt = scratch.coordinates(n_idx);
+                if mine_mask[pos(n_pt)] {
+                    flags.push(n_pt);
+                } else if !predicate(n_pt) {
+                    safe_ok = false;
+                    break;
+                }
+            }
+            if !safe_ok || flags.len() != rem as usize {
+                continue;
+            }
+
+            let clicks = flags.len() + 1;
+            let cells_opened = unk_len - flags.len();
+            if clicks <= cells_opened {
+                let clicks_saved = (cells_opened - clicks) as isize;
+                let key = FlagChordKey {
+                    saved: Reverse(clicks_saved),
+                    clicks,
+                    mine_count: cell.value.mine_count(),
+                    y: pt.y,
+                    x: pt.x,
+                };
+                if best.as_ref().is_none_or(|(best_key, _, _)| key < *best_key) {
+                    flags.sort_unstable_by_key(|p| (p.y, p.x));
+                    best = Some((key, pt, flags));
+                }
+            }
+        }
+
+        best.map(|(_, target, mines)| (target, mines))
+    }
+
+    fn new_scratch_from_visible(&self) -> MineField {
         let mut scratch = match self.mine_count {
             Some(mines) => {
                 MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
             }
             None => MineField::new(self.dimensions()),
         };
-        let (hint, mines, _) = self.easiest_hint_with_scratch_mines_effort_and_budget(
-            &mut scratch,
-            budget,
-            Some(scope),
-            predicate,
-        );
-        hint.map(|hint| EasiestHintWithMines { hint, mines })
+        self.populate_visible_into(&mut scratch);
+        scratch
     }
 
-    pub(crate) fn easiest_hint_with_budget_and_predicate(
-        &self,
-        budget: &mut SolveBudget,
-        predicate: impl FnMut(Point) -> bool,
-    ) -> Option<EasiestHint> {
-        self.easiest_hint_with_effort_and_budget(budget, predicate)
-            .0
-    }
-
-    pub(crate) fn easiest_hint_with_effort_and_budget(
-        &self,
-        budget: &mut SolveBudget,
-        predicate: impl FnMut(Point) -> bool,
-    ) -> (Option<EasiestHint>, u64) {
-        if budget.check_exhausted() {
-            return (None, 0);
-        }
-        let mut scratch = match self.mine_count {
-            Some(mines) => {
-                MineField::with_mine_count(BoardConfig::from_dimensions(self.dimensions(), mines))
-            }
-            None => MineField::new(self.dimensions()),
-        };
-        self.easiest_hint_with_scratch_effort_and_budget(&mut scratch, budget, predicate)
-    }
-
-    pub(crate) fn easiest_hint_with_scratch_effort_and_budget(
-        &self,
-        scratch: &mut MineField,
-        budget: &mut SolveBudget,
-        predicate: impl FnMut(Point) -> bool,
-    ) -> (Option<EasiestHint>, u64) {
-        let (hint, _, effort) = self
-            .easiest_hint_with_scratch_mines_effort_and_budget(scratch, budget, None, predicate);
-        (hint, effort)
-    }
-
-    fn easiest_hint_with_scratch_mines_effort_and_budget(
-        &self,
-        scratch: &mut MineField,
-        budget: &mut SolveBudget,
-        mine_scope: Option<HintMineScope>,
-        mut predicate: impl FnMut(Point) -> bool,
-    ) -> (Option<EasiestHint>, Vec<Point>, u64) {
-        if budget.check_exhausted() {
-            return (None, Vec::new(), 0);
-        }
-
+    fn populate_visible_into(&self, scratch: &mut MineField) {
         let _ = scratch.reset(self.mine_count);
         let visible_cells = self.dimensions().points().filter_map(|point| {
             let cell = self.cells[self.cell_idx(point)];
@@ -850,6 +1090,51 @@ impl MineField {
             }
         });
         let _ = scratch.set_cells(visible_cells);
+    }
+
+    pub(crate) fn easiest_hint_with_budget_and_predicate(
+        &self,
+        budget: &mut SolveBudget,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> Option<EasiestHint> {
+        self.easiest_hint_with_effort_and_budget(budget, predicate)
+            .0
+    }
+
+    pub(crate) fn easiest_hint_with_effort_and_budget(
+        &self,
+        budget: &mut SolveBudget,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, u64) {
+        if budget.check_exhausted() {
+            return (None, 0);
+        }
+        let mut scratch = self.new_scratch_from_visible();
+        self.easiest_hint_on_prepared_scratch(&mut scratch, budget, predicate)
+    }
+
+    pub(crate) fn easiest_hint_with_scratch_effort_and_budget(
+        &self,
+        scratch: &mut MineField,
+        budget: &mut SolveBudget,
+        predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, u64) {
+        if budget.check_exhausted() {
+            return (None, 0);
+        }
+        self.populate_visible_into(scratch);
+        self.easiest_hint_on_prepared_scratch(scratch, budget, predicate)
+    }
+
+    fn easiest_hint_on_prepared_scratch(
+        &self,
+        scratch: &mut MineField,
+        budget: &mut SolveBudget,
+        mut predicate: impl FnMut(Point) -> bool,
+    ) -> (Option<EasiestHint>, u64) {
+        if budget.check_exhausted() {
+            return (None, 0);
+        }
 
         let basic_opts = SolveOptions::new()
             .with_solve_depth(SolveDepth::Basic)
@@ -862,17 +1147,16 @@ impl MineField {
                 .inference_stats()
                 .effort_hundredths
                 .max(effort::base_wave_effort(DifficultyLevel::Basic));
-            let hint = EasiestHint {
-                point,
-                kind: HintKind::Logical(DifficultyLevel::Basic),
-            };
-            let mines = mine_scope
-                .map(|scope| scratch.collect_hint_mines(hint, scope))
-                .unwrap_or_default();
-            return (Some(hint), mines, effort);
+            return (
+                Some(EasiestHint {
+                    point,
+                    kind: HintKind::Logical(DifficultyLevel::Basic),
+                }),
+                effort,
+            );
         }
         if basic_prefix.interrupted || budget.check_exhausted() {
-            return (None, Vec::new(), 0);
+            return (None, 0);
         }
 
         let pair_prev_effort = scratch.inference_stats().effort_hundredths;
@@ -888,17 +1172,16 @@ impl MineField {
                 .effort_hundredths
                 .saturating_sub(pair_prev_effort)
                 .max(effort::base_wave_effort(DifficultyLevel::Pair));
-            let hint = EasiestHint {
-                point,
-                kind: HintKind::Logical(DifficultyLevel::Pair),
-            };
-            let mines = mine_scope
-                .map(|scope| scratch.collect_hint_mines(hint, scope))
-                .unwrap_or_default();
-            return (Some(hint), mines, effort);
+            return (
+                Some(EasiestHint {
+                    point,
+                    kind: HintKind::Logical(DifficultyLevel::Pair),
+                }),
+                effort,
+            );
         }
         if pair_prefix.interrupted || budget.check_exhausted() {
-            return (None, Vec::new(), 0);
+            return (None, 0);
         }
 
         for level in [
@@ -921,17 +1204,16 @@ impl MineField {
                         .effort_hundredths
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
-                    let hint = EasiestHint {
-                        point,
-                        kind: HintKind::Logical(level),
-                    };
-                    let mines = mine_scope
-                        .map(|scope| scratch.collect_hint_mines(hint, scope))
-                        .unwrap_or_default();
-                    return (Some(hint), mines, effort);
+                    return (
+                        Some(EasiestHint {
+                            point,
+                            kind: HintKind::Logical(level),
+                        }),
+                        effort,
+                    );
                 }
                 if prefix.interrupted || budget.check_exhausted() {
-                    return (None, Vec::new(), 0);
+                    return (None, 0);
                 }
                 if !first_iter && !prefix.made_progress {
                     break;
@@ -947,84 +1229,24 @@ impl MineField {
                         .effort_hundredths
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
-                    let hint = EasiestHint {
-                        point,
-                        kind: HintKind::Logical(level),
-                    };
-                    let mines = mine_scope
-                        .map(|scope| scratch.collect_hint_mines(hint, scope))
-                        .unwrap_or_default();
-                    return (Some(hint), mines, effort);
+                    return (
+                        Some(EasiestHint {
+                            point,
+                            kind: HintKind::Logical(level),
+                        }),
+                        effort,
+                    );
                 }
                 if !made_progress || budget.check_exhausted() {
                     break;
                 }
             }
             if budget.check_exhausted() {
-                return (None, Vec::new(), 0);
+                return (None, 0);
             }
         }
 
-        (None, Vec::new(), 0)
-    }
-
-    fn collect_hint_mines(&self, hint: EasiestHint, scope: HintMineScope) -> Vec<Point> {
-        let HintKind::Logical(level) = hint.kind else {
-            return Vec::new();
-        };
-        if !self.has_inferred_mine_cells() {
-            return Vec::new();
-        }
-        let mut mines: Vec<Point> = if scope == HintMineScope::AllAtOrBelowLevel
-            || matches!(
-                level,
-                DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount
-            ) {
-            self.inferred_mine_cells().collect()
-        } else {
-            let dims = self.dimensions();
-            let area = dims.area() as usize;
-            let point_pos = |pt: Point| (pt.y as usize) * (dims.width as usize) + (pt.x as usize);
-            let mut visited_cells = vec![false; area];
-            let mut visited_clues = vec![false; area];
-            let mut queue = VecDeque::new();
-
-            visited_cells[point_pos(hint.point)] = true;
-            queue.push_back(hint.point);
-
-            let mut component_mines = Vec::new();
-            while let Some(pt) = queue.pop_front() {
-                for dir in DirectionSet::all_neighbors(pt, dims) {
-                    let clue_pt = pt.neighbor(dir);
-                    let clue_pos = point_pos(clue_pt);
-                    if visited_clues[clue_pos]
-                        || !self.cells[self.cell_idx(clue_pt)].value.is_opened()
-                    {
-                        continue;
-                    }
-                    visited_clues[clue_pos] = true;
-                    for nbr_dir in DirectionSet::all_neighbors(clue_pt, dims) {
-                        let nbr_pt = clue_pt.neighbor(nbr_dir);
-                        let nbr_pos = point_pos(nbr_pt);
-                        if visited_cells[nbr_pos] {
-                            continue;
-                        }
-                        let val = self.cells[self.cell_idx(nbr_pt)].value;
-                        if val.is_opened() || val.is_wall() || val == CellValue::MINE {
-                            continue;
-                        }
-                        visited_cells[nbr_pos] = true;
-                        if val == CellValue::INF_MINE {
-                            component_mines.push(nbr_pt);
-                        }
-                        queue.push_back(nbr_pt);
-                    }
-                }
-            }
-            component_mines
-        };
-        mines.sort_unstable_by_key(|pt| (pt.y, pt.x));
-        mines
+        (None, 0)
     }
 
     fn solve_complete_up_to_level(
@@ -1087,30 +1309,87 @@ pub struct EasiestHint {
     pub kind: HintKind,
 }
 
-/// Controls which inferred mines (`<=` the hinted cell's [`DifficultyLevel`]) are included by
-/// [`MineField::easiest_hint_with_mines_and_options`] and
-/// [`Game::easiest_hint_with_mines_and_options`](crate::Game::easiest_hint_with_mines_and_options).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HintMineScope {
-    /// Only inferred mines in the same clue-connected frontier component as the hinted cell
-    /// (falling back to all inferred mines when the hint used global `EndgameMineCount` or
-    /// `MineCount` logic).
-    #[default]
-    ConnectedComponent,
-    /// All mines inferred across the board at or below the hinted cell's [`DifficultyLevel`] up
-    /// to the point the hint was found.
-    AllAtOrBelowLevel,
+/// Skilled-player next move returned by [`MineField::player_hint`] and
+/// [`Game::player_hint`](crate::Game::player_hint).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlayerHint {
+    /// Open a single unknown cell.
+    Open {
+        /// Coordinate of the unknown cell to open.
+        point: Point,
+        /// Why this cell was chosen (logical [`DifficultyLevel`] or fallback
+        /// [`CellProbability`]).
+        kind: HintKind,
+    },
+    /// Flag zero or more mines (`mines`), then chord the already-opened `target`.
+    Chord {
+        /// Already-opened cell to chord.
+        target: Point,
+        /// Unknown mine cells to mark before chording `target` (empty when `target` already has
+        /// all mines marked).
+        mines: Vec<Point>,
+        /// Difficulty tier of the mine deductions enabling this chord.
+        level: DifficultyLevel,
+    },
 }
 
-/// [`EasiestHint`] paired with associated mines deduced at or below the hinted cell's difficulty
-/// level.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EasiestHintWithMines {
-    /// Safest-to-find hint.
-    pub hint: EasiestHint,
-    /// Inferred mines deduced at or below `hint`'s [`DifficultyLevel`] (empty when `hint.kind` is
-    /// [`HintKind::Probabilistic`]).
-    pub mines: Vec<Point>,
+impl PlayerHint {
+    /// Returns `true` if this hint recommends chording (`PlayerHint::Chord`).
+    #[inline]
+    pub const fn is_chord(&self) -> bool {
+        matches!(self, Self::Chord { .. })
+    }
+
+    /// Coordinate of the unknown cell to open (`Open`), or the opened cell to chord (`Chord`).
+    #[inline]
+    pub const fn point(&self) -> Point {
+        match self {
+            Self::Open { point, .. } => *point,
+            Self::Chord { target, .. } => *target,
+        }
+    }
+
+    /// Unknown mine cells to mark before chording `point()` (empty for `Open` or ready chords).
+    #[inline]
+    pub fn mines(&self) -> &[Point] {
+        match self {
+            Self::Open { .. } => &[],
+            Self::Chord { mines, .. } => mines,
+        }
+    }
+
+    /// Underlying [`HintKind`] for this move.
+    #[inline]
+    pub const fn kind(&self) -> HintKind {
+        match self {
+            Self::Open { kind, .. } => *kind,
+            Self::Chord { level, .. } => HintKind::Logical(*level),
+        }
+    }
+
+    /// Returns `true` if this move is backed by a logical deduction.
+    #[inline]
+    pub const fn is_logical(&self) -> bool {
+        matches!(self.kind(), HintKind::Logical(_))
+    }
+
+    /// Lowest [`DifficultyLevel`] required for this move, or `None` for probabilistic guesses.
+    #[inline]
+    pub const fn level(&self) -> Option<DifficultyLevel> {
+        match self.kind() {
+            HintKind::Logical(level) => Some(level),
+            HintKind::Probabilistic(_) => None,
+        }
+    }
+
+    /// Mine probability for probabilistic guesses, or `None` for logical moves.
+    #[inline]
+    pub const fn probability(&self) -> Option<CellProbability> {
+        match self.kind() {
+            HintKind::Logical(_) => None,
+            HintKind::Probabilistic(prob) => Some(prob),
+        }
+    }
 }
 
 impl MineField {

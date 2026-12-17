@@ -9,9 +9,7 @@ use crate::{
     wasm_board::{Board, impl_board_read_methods},
     wasm_cell::{BoardCell, Cell, InferenceStats},
     wasm_grid::{BoardConfig, Dimensions, Point},
-    wasm_mine_field::{
-        EasiestHint, EasiestHintWithMines, HintMineScope, MineField, impl_mine_field_methods,
-    },
+    wasm_mine_field::{EasiestHint, MineField, PlayerHint, impl_mine_field_methods},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
@@ -268,33 +266,27 @@ impl Game {
             .map(Into::into)
     }
 
-    /// Like `easiest_hint`, also returning associated mines deduced at or below the hinted
-    /// cell's difficulty level (`ConnectedComponent` scope).
-    pub fn easiest_hint_with_mines(&mut self) -> Option<EasiestHintWithMines> {
-        self.inner.easiest_hint_with_mines().map(Into::into)
+    /// Returns the next natural human move for a skilled player, prioritizing ready chords,
+    /// click-saving Basic/Pair flag-and-chord sequences, single Basic/Pair openings, and finally
+    /// falling back to `easiest_hint`.
+    pub fn player_hint(&mut self) -> Option<PlayerHint> {
+        self.inner.player_hint().map(Into::into)
     }
 
-    /// Like `easiest_hint_with_mines`, bounding both logical search and probabilistic fallback
-    /// to `timeout_ms` milliseconds.
-    pub fn easiest_hint_with_mines_and_timeout(
+    /// Like `player_hint`, bounding both logical search and probabilistic fallback to
+    /// `timeout_ms` milliseconds.
+    pub fn player_hint_with_timeout(
         &mut self,
         timeout_ms: f64,
-    ) -> Result<Option<EasiestHintWithMines>, JsError> {
+    ) -> Result<Option<PlayerHint>, JsError> {
         let dur = crate::wasm_utils::duration_from_ms(timeout_ms, "timeout_ms")?;
-        Ok(self
-            .inner
-            .easiest_hint_with_mines_and_timeout(dur)
-            .map(Into::into))
+        Ok(self.inner.player_hint_with_timeout(dur).map(Into::into))
     }
 
-    /// Like `easiest_hint_with_mines`, governed by `options` and `scope`.
-    pub fn easiest_hint_with_mines_and_options(
-        &mut self,
-        options: &SolveOptions,
-        scope: HintMineScope,
-    ) -> Option<EasiestHintWithMines> {
+    /// Like `player_hint`, governed by `options`.
+    pub fn player_hint_with_options(&mut self, options: &SolveOptions) -> Option<PlayerHint> {
         self.inner
-            .easiest_hint_with_mines_and_options(options.inner, scope.into())
+            .player_hint_with_options(options.inner)
             .map(Into::into)
     }
 
