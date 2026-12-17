@@ -9,7 +9,7 @@ use crate::{
     wasm_board::{Board, impl_board_read_methods},
     wasm_cell::{BoardCell, Cell, InferenceStats},
     wasm_grid::{BoardConfig, Dimensions, Point},
-    wasm_mine_field::{EasiestHint, MineField, PlayerHint, impl_mine_field_methods},
+    wasm_mine_field::{Hint, HintOptions, MineField, impl_mine_field_methods},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
@@ -234,60 +234,6 @@ impl Game {
     /// were opened.
     pub fn expand_inferred_safe(&mut self) -> bool {
         self.inner.expand_inferred_safe()
-    }
-
-    /// Returns the safest unknown, non-mine cell using already-available probabilities/inferences.
-    /// Prefer this over `hint_easiest()` / `easiest_hint()` when performance is important.
-    pub fn hint(&self) -> Option<Point> {
-        self.inner.hint().map(Into::into)
-    }
-
-    /// Returns the easiest logical safe deduction (`level` set), or calculates probabilities and
-    /// falls back to the safest non-mine guess (`level` is `undefined`).
-    /// Prefer `hint()` when performance is important.
-    pub fn easiest_hint(&mut self) -> Option<EasiestHint> {
-        self.inner.easiest_hint().map(Into::into)
-    }
-
-    /// Like `easiest_hint`, bounding both logical search and probabilistic fallback to
-    /// `timeout_ms` milliseconds.
-    pub fn easiest_hint_with_timeout(
-        &mut self,
-        timeout_ms: f64,
-    ) -> Result<Option<EasiestHint>, JsError> {
-        let dur = crate::wasm_utils::duration_from_ms(timeout_ms, "timeout_ms")?;
-        Ok(self.inner.easiest_hint_with_timeout(dur).map(Into::into))
-    }
-
-    /// Like `easiest_hint`, governed by `options`.
-    pub fn easiest_hint_with_options(&mut self, options: &SolveOptions) -> Option<EasiestHint> {
-        self.inner
-            .easiest_hint_with_options(options.inner)
-            .map(Into::into)
-    }
-
-    /// Returns the next natural human move for a skilled player, prioritizing ready chords,
-    /// click-saving Basic/Pair flag-and-chord sequences, single Basic/Pair openings, and finally
-    /// falling back to `easiest_hint`.
-    pub fn player_hint(&mut self) -> Option<PlayerHint> {
-        self.inner.player_hint().map(Into::into)
-    }
-
-    /// Like `player_hint`, bounding both logical search and probabilistic fallback to
-    /// `timeout_ms` milliseconds.
-    pub fn player_hint_with_timeout(
-        &mut self,
-        timeout_ms: f64,
-    ) -> Result<Option<PlayerHint>, JsError> {
-        let dur = crate::wasm_utils::duration_from_ms(timeout_ms, "timeout_ms")?;
-        Ok(self.inner.player_hint_with_timeout(dur).map(Into::into))
-    }
-
-    /// Like `player_hint`, governed by `options`.
-    pub fn player_hint_with_options(&mut self, options: &SolveOptions) -> Option<PlayerHint> {
-        self.inner
-            .player_hint_with_options(options.inner)
-            .map(Into::into)
     }
 
     /// Ensures `point` is safe on the backing `Board`, resampling a consistent replacement `Board`

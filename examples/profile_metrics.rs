@@ -125,17 +125,23 @@ fn test_single_random_incremental_play_through(
         );
         if !game.expand_inferred_safe() {
             has_guess = true;
-            game.mine_field_mut().calculate_probabilities();
-            if let Some(mut pt) = game.mine_field_mut().best_guess() {
+            if let Some(hint) = game.mine_field_mut().hint() {
+                let mut pt = hint.point();
                 if game.cell_value(pt) == CellValue::Mine {
                     lost = true;
                     if !continue_after_loss {
                         break;
                     }
-                    let Some(hint_pt) = game.hint() else {
+                    let Some(safe_pt) = game
+                        .mine_field()
+                        .frontier_cells()
+                        .map(|fc| fc.point)
+                        .chain(game.mine_field().exterior_cells())
+                        .find(|&p| game.cell_value(p) != CellValue::Mine)
+                    else {
                         break;
                     };
-                    pt = hint_pt;
+                    pt = safe_pt;
                 }
                 game.expand_points([pt]);
             } else {

@@ -67,9 +67,12 @@ async function main(): Promise<void> {
       }
       game.expand_inferred_safe();
     } else {
-      const guess = game.best_guess();
-      if (!guess) break;
-      game.expand_points([guess]);
+      const hint = game.hint();
+      if (!hint) break;
+      if (!hint.is_logical()) {
+        game.ensure_safe(hint.point(), fillRandomBytes);
+      }
+      game.expand_points([hint.point()]);
     }
   }
   console.log(`Game won: ${game.is_won()}`);
@@ -80,10 +83,10 @@ async function main(): Promise<void> {
   ]);
   field.set_cell(Cell.opened(new Point(2, 1), 1));
   field.solve();
-  const guess = field.best_guess();
-  if (guess) {
+  const hint = field.hint();
+  if (hint) {
     console.log(
-      `Best guess: (${guess.x}, ${guess.y}), p_mine=${field.cell_probability(guess).value()}`
+      `Hint: (${hint.point().x}, ${hint.point().y}), p_mine=${hint.probability()}`
     );
   }
 }

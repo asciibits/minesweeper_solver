@@ -94,11 +94,10 @@
           Cell.opened(new Point(3, 1), 1),
         ]);
         field.solve();
-        const guess = field.best_guess();
+        const hint = field.hint();
         output.textContent = "Sample field:\n" + field.to_spec();
-        if (guess) {
-          const prob = field.cell_probability(guess).value();
-          log(`\nBest guess: (${guess.x}, ${guess.y}), p_mine=${prob}`);
+        if (hint) {
+          log(`\nHint: (${hint.point().x}, ${hint.point().y}), p_mine=${hint.probability()}`);
         }
       });
     </script>

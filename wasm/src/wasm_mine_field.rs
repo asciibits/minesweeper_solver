@@ -1,8 +1,8 @@
 use js_sys::Function;
 use minesweeper_solver::{
-    BoardConfig as CoreBoardConfig, Dimensions as CoreDimensions, EasiestHint as CoreEasiestHint,
-    HintKind as CoreHintKind, MineField as CoreMineField, PlayerHint as CorePlayerHint,
-    Point as CorePoint,
+    BoardConfig as CoreBoardConfig, ChordStrategy as CoreChordStrategy,
+    Dimensions as CoreDimensions, Hint as CoreHint, HintOptions as CoreHintOptions,
+    MineField as CoreMineField, Point as CorePoint,
 };
 use wasm_bindgen::prelude::*;
 
@@ -15,63 +15,145 @@ use crate::{
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
 };
 
-/// Safest-to-find logical deduction returned by `MineField.easiest_hint()` and
-/// `Game.easiest_hint()`.
+/// Controls how `hint_with_options` uses chord recommendations.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EasiestHint {
-    inner: CoreEasiestHint,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordStrategy {
+    /// Never recommend chords; always return a single unknown cell to open.
+    None = 0,
+    /// Strictly within the current easiest deduction tier, recommend a chord when
+    /// `clicks <= cells_opened` and `cells_opened > 1`.
+    Local = 1,
+    /// Skilled-player ordering: ready chords -> Direct Basic flag+chord -> Direct Pair flag+chord
+    /// -> Direct Basic open -> Direct Pair open -> deeper tiers -> probabilistic fallback.
+    Skilled = 2,
+    /// Search for qualifying chords across all logical tiers before falling back to single-cell
+    /// opens.
+    Aggressive = 3,
 }
 
-#[wasm_bindgen]
-impl EasiestHint {
-    /// Coordinate of the deduced safe cell to open.
-    pub fn point(&self) -> Point {
-        self.inner.point.into()
-    }
-
-    /// Returns `true` if this hint is backed by a logical deduction, or `false` if it is a
-    /// probabilistic fallback guess.
-    pub fn is_logical(&self) -> bool {
-        matches!(self.inner.kind, CoreHintKind::Logical(_))
-    }
-
-    /// Lowest [`DifficultyLevel`] bottleneck required to unlock this cell, or `undefined` when
-    /// `Game.easiest_hint()` fell back to a probability-based guess.
-    pub fn level(&self) -> Option<DifficultyLevel> {
-        match self.inner.kind {
-            CoreHintKind::Logical(level) => Some(level.into()),
-            CoreHintKind::Probabilistic(_) => None,
-        }
-    }
-
-    /// Mine probability of the cell when `Game.easiest_hint()` fell back to a probabilistic guess,
-    /// or `undefined` for logical deductions.
-    pub fn probability(&self) -> Option<f64> {
-        match self.inner.kind {
-            CoreHintKind::Logical(_) => None,
-            CoreHintKind::Probabilistic(prob) => prob.value(),
+impl From<CoreChordStrategy> for ChordStrategy {
+    fn from(s: CoreChordStrategy) -> Self {
+        match s {
+            CoreChordStrategy::None => Self::None,
+            CoreChordStrategy::Local => Self::Local,
+            CoreChordStrategy::Skilled => Self::Skilled,
+            CoreChordStrategy::Aggressive => Self::Aggressive,
         }
     }
 }
 
-impl From<CoreEasiestHint> for EasiestHint {
-    fn from(inner: CoreEasiestHint) -> Self {
-        Self { inner }
+impl From<ChordStrategy> for CoreChordStrategy {
+    fn from(s: ChordStrategy) -> Self {
+        match s {
+            ChordStrategy::None => Self::None,
+            ChordStrategy::Local => Self::Local,
+            ChordStrategy::Skilled => Self::Skilled,
+            ChordStrategy::Aggressive => Self::Aggressive,
+        }
     }
 }
 
-/// Skilled-player next move returned by `MineField.player_hint()` and `Game.player_hint()`.
+/// Configuration for `MineField.hint_with_options()` and `Game.hint_with_options()`.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HintOptions {
+    pub(crate) inner: CoreHintOptions,
+}
+
+#[wasm_bindgen]
+impl HintOptions {
+    /// Creates default hint options (`include_mines = true`, `ChordStrategy.None`).
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: CoreHintOptions::new(),
+        }
+    }
+
+    /// Easiest single-cell opening without mines or chords.
+    pub fn easiest() -> Self {
+        Self {
+            inner: CoreHintOptions::easiest(),
+        }
+    }
+
+    /// Fully flagged easiest opening (`include_mines = true`, `ChordStrategy.None`).
+    pub fn fully_flagged() -> Self {
+        Self {
+            inner: CoreHintOptions::fully_flagged(),
+        }
+    }
+
+    /// Level-strict chord mode (`include_mines = true`, `ChordStrategy.Local`).
+    pub fn local_chords() -> Self {
+        Self {
+            inner: CoreHintOptions::local_chords(),
+        }
+    }
+
+    /// Skilled-player click-saving mode (`include_mines = true`, `ChordStrategy.Skilled`).
+    pub fn skilled() -> Self {
+        Self {
+            inner: CoreHintOptions::skilled(),
+        }
+    }
+
+    /// Aggressive cross-level chord optimization (`include_mines = true`,
+    /// `ChordStrategy.Aggressive`).
+    pub fn aggressive() -> Self {
+        Self {
+            inner: CoreHintOptions::aggressive(),
+        }
+    }
+
+    /// Controls whether deduced mines participating in an `Open` deduction are included.
+    pub fn with_mines(&mut self, include_mines: bool) {
+        self.inner = self.inner.with_mines(include_mines);
+    }
+
+    /// Returns whether deduced mines participating in `Open` deductions are included.
+    #[wasm_bindgen(getter)]
+    pub fn include_mines(&self) -> bool {
+        self.inner.include_mines()
+    }
+
+    /// Sets the `ChordStrategy` used by `hint_with_options`.
+    pub fn with_chord_strategy(&mut self, chord_strategy: ChordStrategy) {
+        self.inner = self.inner.with_chord_strategy(chord_strategy.into());
+    }
+
+    /// Returns the configured `ChordStrategy`.
+    #[wasm_bindgen(getter)]
+    pub fn chord_strategy(&self) -> ChordStrategy {
+        self.inner.chord_strategy().into()
+    }
+
+    /// Sets underlying `SolveOptions` (work budget, timeout, and fallback mine density).
+    pub fn with_solve_options(&mut self, solve_options: &SolveOptions) {
+        self.inner = self.inner.with_solve_options(solve_options.inner);
+    }
+
+    /// Returns the underlying `SolveOptions`.
+    #[wasm_bindgen(getter)]
+    pub fn solve_options(&self) -> SolveOptions {
+        SolveOptions {
+            inner: self.inner.solve_options(),
+        }
+    }
+}
+
+/// Recommended move returned by `MineField.hint()` and `Game.hint()`.
 #[wasm_bindgen]
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlayerHint {
-    inner: CorePlayerHint,
+pub struct Hint {
+    inner: CoreHint,
 }
 
 #[wasm_bindgen]
-impl PlayerHint {
+impl Hint {
     /// Returns `true` if this hint recommends flagging `mines()` (if any) and chording `point()`,
-    /// or `false` if it recommends opening `point()`.
+    /// or `false` if it recommends flagging `mines()` (if any) and opening `point()`.
     pub fn is_chord(&self) -> bool {
         self.inner.is_chord()
     }
@@ -82,8 +164,7 @@ impl PlayerHint {
         self.inner.point().into()
     }
 
-    /// Unknown mine cells to mark before chording `point()` when `is_chord()` is `true` (empty
-    /// for ready chords and single-cell openings).
+    /// Mines to mark before executing the action (`Open` or `Chord`).
     pub fn mines(&self) -> Vec<Point> {
         self.inner.mines().iter().copied().map(Into::into).collect()
     }
@@ -94,21 +175,19 @@ impl PlayerHint {
         self.inner.is_logical()
     }
 
-    /// Lowest [`DifficultyLevel`] required for this move, or `undefined` when
-    /// `Game.player_hint()` fell back to a probability-based guess.
+    /// Lowest `DifficultyLevel` required for this move, or `undefined` for probabilistic guesses.
     pub fn level(&self) -> Option<DifficultyLevel> {
         self.inner.level().map(Into::into)
     }
 
-    /// Mine probability of `point()` when `Game.player_hint()` fell back to a probabilistic
-    /// guess, or `undefined` for logical moves.
+    /// Mine probability of `point()` for probabilistic guesses, or `undefined` for logical moves.
     pub fn probability(&self) -> Option<f64> {
         self.inner.probability().and_then(|prob| prob.value())
     }
 }
 
-impl From<CorePlayerHint> for PlayerHint {
-    fn from(inner: CorePlayerHint) -> Self {
+impl From<CoreHint> for Hint {
+    fn from(inner: CoreHint) -> Self {
         Self { inner }
     }
 }
@@ -327,34 +406,34 @@ macro_rules! impl_mine_field_methods {
                 }
             }
 
-            /// Calculates probabilities if needed and returns the safest unknown cell coordinate.
-            pub fn best_guess(&mut self) -> Option<Point> {
-                self.$mut_accessor().best_guess().map(Into::into)
-            }
-
-            /// Like `best_guess`, bounding probability calculation to `timeout_ms` milliseconds.
-            pub fn best_guess_with_timeout(
-                &mut self,
-                timeout_ms: f64,
-            ) -> Result<Option<Point>, JsError> {
-                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
-                Ok(self
-                    .$mut_accessor()
-                    .best_guess_with_timeout(dur)
-                    .map(Into::into))
-            }
-
-            /// Like `best_guess`, governed by `options`.
-            pub fn best_guess_with_options(&mut self, options: &SolveOptions) -> Option<Point> {
-                self.$mut_accessor()
-                    .best_guess_with_options(options.inner)
+            /// Returns all currently unflagged mines directly forced by `Basic` logic on visible
+            /// clues.
+            pub fn direct_basic_mines(&self) -> Vec<Point> {
+                self.$accessor()
+                    .direct_basic_mines()
+                    .into_iter()
                     .map(Into::into)
+                    .collect()
             }
 
-            /// Returns the safest unknown cell using only already-available
-            /// probabilities/inferences.
-            pub fn best_guess_fast(&self) -> Option<Point> {
-                self.$accessor().best_guess_fast().map(Into::into)
+            /// Returns the next recommended `Hint` (defaults to including deduced mines, no
+            /// chording, and probabilistic fallback when no logical deduction exists).
+            pub fn hint(&mut self) -> Option<Hint> {
+                self.$mut_accessor().hint().map(Into::into)
+            }
+
+            /// Like `hint`, bounding search and probabilistic fallback to `timeout_ms`
+            /// milliseconds.
+            pub fn hint_with_timeout(&mut self, timeout_ms: f64) -> Result<Option<Hint>, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self.$mut_accessor().hint_with_timeout(dur).map(Into::into))
+            }
+
+            /// Like `hint`, governed by `options`.
+            pub fn hint_with_options(&mut self, options: &HintOptions) -> Option<Hint> {
+                self.$mut_accessor()
+                    .hint_with_options(options.inner)
+                    .map(Into::into)
             }
         }
     };
@@ -413,49 +492,6 @@ impl MineField {
     /// Formats the field state as an ASCII spec string.
     pub fn to_spec(&self) -> String {
         self.inner.to_string()
-    }
-
-    /// Returns the easiest logical safe deduction (lowest [`DifficultyLevel`] bottleneck)
-    /// to emulate real human deduction solving, or `undefined` if a guess is required.
-    /// Prefer `Game.hint()` / `best_guess_fast()` when performance is important.
-    pub fn easiest_hint(&self) -> Option<EasiestHint> {
-        self.inner.easiest_hint().map(Into::into)
-    }
-
-    /// Like `easiest_hint`, bounding search to `timeout_ms` milliseconds.
-    pub fn easiest_hint_with_timeout(
-        &self,
-        timeout_ms: f64,
-    ) -> Result<Option<EasiestHint>, JsError> {
-        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
-        Ok(self.inner.easiest_hint_with_timeout(dur).map(Into::into))
-    }
-
-    /// Like `easiest_hint`, governed by `options`.
-    pub fn easiest_hint_with_options(&self, options: &SolveOptions) -> Option<EasiestHint> {
-        self.inner
-            .easiest_hint_with_options(options.inner)
-            .map(Into::into)
-    }
-
-    /// Returns the next natural human move for a skilled player, prioritizing ready chords,
-    /// click-saving Basic/Pair flag-and-chord sequences, single Basic/Pair openings, and finally
-    /// falling back to `easiest_hint`.
-    pub fn player_hint(&self) -> Option<PlayerHint> {
-        self.inner.player_hint().map(Into::into)
-    }
-
-    /// Like `player_hint`, bounding search to `timeout_ms` milliseconds.
-    pub fn player_hint_with_timeout(&self, timeout_ms: f64) -> Result<Option<PlayerHint>, JsError> {
-        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
-        Ok(self.inner.player_hint_with_timeout(dur).map(Into::into))
-    }
-
-    /// Like `player_hint`, governed by `options`.
-    pub fn player_hint_with_options(&self, options: &SolveOptions) -> Option<PlayerHint> {
-        self.inner
-            .player_hint_with_options(options.inner)
-            .map(Into::into)
     }
 
     /// Samples a random valid `Board` consistent with this `MineField`'s visible clues, walls,

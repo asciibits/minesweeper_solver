@@ -2198,7 +2198,7 @@ fn try_apply_guess(
             GuessStep::Rejected
         };
     }
-    let Some(guess_pt) = game.hint() else {
+    let Some(guess_pt) = game.fast_safe_guess() else {
         return GuessStep::Rejected;
     };
     *guesses += 1;
@@ -2841,7 +2841,7 @@ mod tests {
                 assert!(game.mine_field_mut().calculate_probabilities());
                 if !game.mine_field().has_inferred_safe_cells() {
                     let guess_pt = game
-                        .hint()
+                        .fast_safe_guess()
                         .expect("hunted board should always have a safe hint");
                     guesses += 1;
                     game.expand_points([guess_pt]);
@@ -3182,17 +3182,17 @@ mod tests {
             let mut complex_hits = 0u32;
             while !game.mine_field().is_won() {
                 let hint = game
-                    .easiest_hint()
-                    .expect("no-guess board must yield logical easiest_hint");
-                match hint.kind {
+                    .hint_with_options(crate::HintOptions::easiest())
+                    .expect("no-guess board must yield logical hint");
+                match hint.kind() {
                     HintKind::Logical(level) => {
                         if level == DifficultyLevel::Complex {
                             complex_hits += 1;
                         }
-                        game.expand_points([hint.point]);
+                        game.expand_points([hint.point()]);
                     }
                     HintKind::Probabilistic(_) => {
-                        panic!("no-guess board fell back to guess under easiest_hint");
+                        panic!("no-guess board fell back to guess on a no-guess board");
                     }
                 }
             }

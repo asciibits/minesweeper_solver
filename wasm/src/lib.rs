@@ -22,7 +22,7 @@ pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
     BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntedBoard,
 };
-pub use wasm_mine_field::{EasiestHint, MineField, PlayerHint};
+pub use wasm_mine_field::{ChordStrategy, Hint, HintOptions, MineField};
 pub use wasm_options::{SolveDepth, SolveLimits, SolveOptions, SolveOutcome};
 pub use wasm_probability::{CellProbability, FrontierCell};
 
@@ -80,10 +80,20 @@ mod tests {
             .set_cell(&Cell::opened(&Point::new(2, 1), 1).unwrap())
             .unwrap();
         assert!(field.solve());
-        assert!(field.calculate_probabilities());
-        let guess = field.best_guess().unwrap();
-        assert!(field.cell_probability(&guess).unwrap().is_calculated());
+        let logical_hint = field.hint().unwrap();
+        assert!(logical_hint.is_logical());
         assert!(!field.cells().is_empty());
+
+        let mut guess_field = MineField::from_cells(
+            &Dimensions::new(2, 2),
+            Some(1),
+            vec![Cell::opened(&Point::new(0, 0), 1).unwrap()],
+        )
+        .unwrap();
+        assert!(guess_field.solve());
+        let guess = guess_field.hint().unwrap();
+        assert!(!guess.is_logical());
+        assert!(guess.probability().is_some());
 
         let board = Board::from_points(&Dimensions::new(3, 2), vec![Point::new(0, 0)]).unwrap();
         assert_eq!(board.mine_map(), vec![1, 0, 0, 0, 0, 0]);
@@ -134,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn player_hint_wasm_round_trip() {
+    fn hint_options_and_wasm_round_trip() {
         let dims = Dimensions::new(6, 2);
         let board = Board::from_points_with_walls(
             &dims,
@@ -158,19 +168,20 @@ mod tests {
         )
         .unwrap();
 
-        // Direct Basic mine at (5,0) doesn't qualify for Rule 2 chord (5,1 has only 1 unknown),
-        // Rule 3 checks Pair mines around (1,1): (2,0) is a Pair mine, but (1,1) has 2 mines and 1
-        // safe cell so clicks (3) > opened (1). Falls through to Rule 5 direct Pair opening at
-        // (1,0).
-        let hint = game.player_hint().expect("expected Pair opening");
+        assert_eq!(game.direct_basic_mines(), vec![Point::new(5, 0)]);
+
+        let hint = game.hint().expect("expected Pair opening");
         assert!(!hint.is_chord());
         assert!(hint.is_logical());
         assert_eq!(hint.level(), Some(DifficultyLevel::Pair));
         assert_eq!(hint.point(), Point::new(1, 0));
-        assert!(hint.mines().is_empty());
 
-        // Marking (5,0) and (2,0) and checking a ready chord via options API compiles & works.
-        let with_opts = game.player_hint_with_options(&SolveOptions::new()).unwrap();
+        let with_opts = game.hint_with_options(&HintOptions::skilled()).unwrap();
         assert_eq!(with_opts.point(), Point::new(1, 0));
+
+        let mut custom = HintOptions::easiest();
+        custom.with_chord_strategy(ChordStrategy::Local);
+        assert_eq!(custom.chord_strategy(), ChordStrategy::Local);
+        assert!(!custom.include_mines());
     }
 }

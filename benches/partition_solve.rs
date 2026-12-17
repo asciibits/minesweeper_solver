@@ -152,7 +152,7 @@ fn create_midgame_dense_boards(
 
         while boards.len() < count {
             if count_active_frontier_cells(game.mine_field()).1 >= min_frontier_unknowns
-                && game.hint().is_some()
+                && game.mine_field().frontier_cells().next().is_some()
             {
                 boards.push(game.mine_field().clone());
             }
@@ -160,8 +160,14 @@ fn create_midgame_dense_boards(
             if game.mine_field_mut().solve_until_safe() {
                 let partition_safe: Vec<Point> = game.mine_field().inferred_safe_cells().collect();
                 game.expand_points(partition_safe);
-            } else if let Some(pt) = game.hint() {
-                game.expand_points([pt]);
+            } else if let Some(h) = game.hint() {
+                if game.board().is_mine(h.point()) {
+                    let _ = game.ensure_safe(h.point(), rng.next_u64());
+                }
+                if game.board().is_mine(h.point()) {
+                    break;
+                }
+                game.expand_points([h.point()]);
             } else {
                 break;
             }

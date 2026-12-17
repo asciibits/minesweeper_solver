@@ -1,5 +1,5 @@
 use minesweeper_solver::{
-    Board, BoardConfig, Cell, CellValue, Game, HintKind, LevelGranularity, MineField, OsRandom,
+    Board, BoardConfig, Cell, CellValue, Game, HintOptions, LevelGranularity, MineField, OsRandom,
     Point, SolveOptions, SolverError, StartConstraint,
 };
 use std::env;
@@ -190,45 +190,53 @@ fn main() {
             }
             total_steps += 1;
 
-            // 1. Test `easiest_hint_with_timeout` never hangs and stays sound.
+            // 1. Test `hint_with_timeout` never hangs and stays sound.
             let t0 = Instant::now();
-            let hint = game.easiest_hint_with_timeout(Duration::from_millis(50));
+            let hint = game.hint_with_timeout(Duration::from_millis(50));
             let elapsed = t0.elapsed();
             assert!(
                 elapsed < Duration::from_millis(500),
-                "easiest_hint_with_timeout hung ({elapsed:?}) on seed={seed} board={board_idx} (board_seed={board_seed}) step={step}\n{}",
+                "hint_with_timeout hung ({elapsed:?}) on seed={seed} board={board_idx} (board_seed={board_seed}) step={step}\n{}",
                 game
             );
 
             let Some(hint) = hint else {
                 panic!(
-                    "easiest_hint returned None on unsolved board seed={seed} board={board_idx} step={step}\n{}",
+                    "hint returned None on unsolved board seed={seed} board={board_idx} step={step}\n{}",
                     game
                 );
             };
-            assert!(
-                !game.board().is_mine(hint.point),
-                "easiest_hint picked a mine at {} on seed={seed} board={board_idx} step={step}\n{}",
-                hint.point,
-                game
-            );
-            assert_eq!(
-                game.mine_field().cell(hint.point).value,
-                CellValue::Unknown,
-                "easiest_hint returned non-Unknown cell {} on seed={seed} board={board_idx} step={step}",
-                hint.point
-            );
+            if hint.is_logical() && !hint.is_chord() {
+                assert!(
+                    !game.board().is_mine(hint.point()),
+                    "logical hint picked a mine at {} on seed={seed} board={board_idx} step={step}\n{}",
+                    hint.point(),
+                    game
+                );
+            }
+            if !hint.is_chord() {
+                assert_eq!(
+                    game.mine_field().cell(hint.point()).value,
+                    CellValue::Unknown,
+                    "open hint returned non-Unknown cell {} on seed={seed} board={board_idx} step={step}",
+                    hint.point()
+                );
+            }
 
-            // 2. Test partial work budgets on easiest_hint_with_options every few steps.
+            // 2. Test partial work budgets and strategies on hint_with_options every few steps.
             if step % 7 == 0 {
                 let work = [0, 1, 16, 256, 2048][b_rng.next_usize(5)];
-                let bounded = game.easiest_hint_with_options(
-                    SolveOptions::new()
-                        .with_max_work(work)
-                        .with_fallback_density(0.25),
+                let bounded = game.hint_with_options(
+                    HintOptions::easiest().with_solve_options(
+                        SolveOptions::new()
+                            .with_max_work(work)
+                            .with_fallback_density(0.25),
+                    ),
                 );
-                if let Some(bh) = bounded {
-                    assert!(!game.board().is_mine(bh.point));
+                if let Some(bh) = bounded
+                    && bh.is_logical()
+                {
+                    assert!(!game.board().is_mine(bh.point()));
                 }
             }
 
@@ -251,7 +259,7 @@ fn main() {
                         .with_max_duration(Duration::from_millis(50))
                         .with_level_granularity(LevelGranularity::Detailed),
                 );
-                let _ = mf.best_guess_with_timeout(Duration::from_millis(50));
+                let _ = mf.hint_with_timeout(Duration::from_millis(50));
             }
 
             // 4. Test `sample_board`, `from_mine_field`, `ensure_safe`, and `ensure_mine`.
@@ -293,7 +301,7 @@ fn main() {
                     })
                     .collect();
                 uncounted.set_cells(vis).unwrap();
-                let _ = uncounted.easiest_hint_with_timeout(Duration::from_millis(50));
+                let _ = uncounted.hint_with_timeout(Duration::from_millis(50));
                 if let Ok(b_unc) =
                     uncounted.sample_board_with_timeout(Duration::from_millis(50), b_rng.next_u64())
                 {
@@ -339,17 +347,28 @@ fn main() {
                 }
             }
 
-            // 5. Advance gameplay (re-verify hint since ensure_* could have resampled `board` if
-            //    safe->mine!).
-            // Note: ensure_safe/ensure_mine only ran on a random unknown cell, which could have
-            // flipped a safe unknown if unforced, so pick the next safe move cleanly!
-            let next_pt = if let Some(h) = game.easiest_hint_with_timeout(Duration::from_millis(50))
-            {
-                assert!(
-                    !game.board().is_mine(h.point),
-                    "hint after ensure returned mine! seed={seed} board={board_idx} step={step}"
-                );
-                h.point
+            // 5. Advance gameplay using `HintOptions::easiest()`, ensuring probabilistic guesses
+            //    are safe via `ensure_safe` since `hint` no longer peeks at the hidden board.
+            let next_pt = if let Some(h) =
+                game.hint_with_options(HintOptions::easiest().with_solve_options(
+                    SolveOptions::new().with_max_duration(Duration::from_millis(50)),
+                )) {
+                if !h.is_logical() {
+                    let _ = game.ensure_safe_with_timeout(
+                        h.point(),
+                        Duration::from_millis(50),
+                        b_rng.next_u64(),
+                    );
+                    if game.board().is_mine(h.point()) {
+                        break;
+                    }
+                } else {
+                    assert!(
+                        !game.board().is_mine(h.point()),
+                        "logical hint returned mine! seed={seed} board={board_idx} step={step}"
+                    );
+                }
+                h.point()
             } else {
                 break;
             };
@@ -358,7 +377,6 @@ fn main() {
                 game.mine_field().invalid_cells().next().is_none(),
                 "invalid cells after expand! seed={seed} board={board_idx} step={step}"
             );
-            let _ = HintKind::Logical(minesweeper_solver::DifficultyLevel::Basic);
         }
     }
 
