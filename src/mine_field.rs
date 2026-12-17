@@ -1145,7 +1145,7 @@ impl MineField {
         {
             let effort = scratch
                 .inference_stats()
-                .effort_hundredths
+                .total_effort_hundredths()
                 .max(effort::base_wave_effort(DifficultyLevel::Basic));
             return (
                 Some(EasiestHint {
@@ -1159,7 +1159,7 @@ impl MineField {
             return (None, 0);
         }
 
-        let pair_prev_effort = scratch.inference_stats().effort_hundredths;
+        let pair_prev_effort = scratch.inference_stats().total_effort_hundredths();
         let pair_opts = SolveOptions::new()
             .with_solve_depth(SolveDepth::Pair)
             .with_return_early(true);
@@ -1169,7 +1169,7 @@ impl MineField {
         {
             let effort = scratch
                 .inference_stats()
-                .effort_hundredths
+                .total_effort_hundredths()
                 .saturating_sub(pair_prev_effort)
                 .max(effort::base_wave_effort(DifficultyLevel::Pair));
             return (
@@ -1192,7 +1192,7 @@ impl MineField {
             DifficultyLevel::MineCount,
             DifficultyLevel::Complex,
         ] {
-            let level_prev_effort = scratch.inference_stats().effort_hundredths;
+            let level_prev_effort = scratch.inference_stats().total_effort_hundredths();
             let mut first_iter = true;
             loop {
                 let prefix = scratch.solve_logical_prefix(SolveDepth::Pair, pair_opts, budget);
@@ -1201,7 +1201,7 @@ impl MineField {
                 {
                     let effort = scratch
                         .inference_stats()
-                        .effort_hundredths
+                        .total_effort_hundredths()
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
                     return (
@@ -1226,7 +1226,7 @@ impl MineField {
                 {
                     let effort = scratch
                         .inference_stats()
-                        .effort_hundredths
+                        .total_effort_hundredths()
                         .saturating_sub(level_prev_effort)
                         .max(effort::base_wave_effort(level));
                     return (
@@ -9031,7 +9031,7 @@ mod tests {
             );
             assert!(outcome.is_complete());
             (
-                field.inference_stats().effort_hundredths as f64 / 100.0,
+                field.inference_stats().total_effort_hundredths() as f64 / 100.0,
                 *field.inference_stats(),
             )
         };

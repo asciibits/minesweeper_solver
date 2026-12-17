@@ -678,12 +678,15 @@ fn estimate_score_prob(
 
     let mut mean = 0.0f64;
     let mut var = 0.0f64;
+    let mut max_possible = 0.0f64;
     let pair_r = pair_dispersion_shape(density, area);
     for level in DifficultyLevel::ALL {
         let (min_w, max_w) = wave_bounds[level.index()];
         if max_w == 0 {
             continue;
         }
+        let cap = effort::level_score_cap(level);
+        max_possible += cap;
         let lambda = wave_rates[level.index()];
         let (cond_mean_n, cond_var_n) = if min_w > 0 {
             let lo = min_w as f64;
@@ -709,10 +712,27 @@ fn estimate_score_prob(
         let (eff_mean, eff_var) = effective_level_score_moments(level, density);
         let w = eff_mean / norm;
         let w_var = eff_var / (norm * norm);
-        mean += w * cond_mean_n;
-        var += w * w * cond_var_n + cond_mean_n * w_var;
+        let raw_mean = w * cond_mean_n;
+        let raw_var = w * w * cond_var_n + cond_mean_n * w_var;
+        if cap.is_finite() {
+            if raw_mean > 0.0 {
+                let sat = cap / (cap + raw_mean);
+                mean += raw_mean * sat;
+                // Delta-method variance scaling: d/ds [cap*s/(cap+s)] = (cap / (cap + s))^2.
+                var += raw_var * sat * sat;
+            }
+        } else {
+            mean += raw_mean;
+            var += raw_var;
+        }
     }
-    let stdev = var.sqrt().max(0.08);
+    if let Some(min_s) = min_score
+        && max_possible.is_finite()
+        && min_s >= max_possible
+    {
+        return 0.0;
+    }
+    let stdev = var.sqrt().max(0.25);
 
     let lo = min_score.unwrap_or(f64::NEG_INFINITY);
     let hi = max_score.unwrap_or(f64::INFINITY);
@@ -732,11 +752,11 @@ fn skewed_score_cdf(x: f64, mean: f64, stdev: f64) -> f64 {
         return 1.0;
     }
     let z = (x - mean) / stdev;
-    if z <= 0.45 {
+    if z <= 0.05 {
         normal_cdf(z)
     } else {
-        let base_tail = 1.0 - normal_cdf(0.45);
-        let tail = base_tail * (-0.66 * (z - 0.45)).exp();
+        let base_tail = 1.0 - normal_cdf(0.05);
+        let tail = base_tail * (-1.58 * (z - 0.05)).exp();
         (1.0 - tail).clamp(0.0, 1.0)
     }
 }

@@ -81,13 +81,57 @@ pub(crate) const CHAIN_CELL_BONUS: u64 = 100;
 ///
 /// Anchored so Expert (`30×16/99`) aligns `0..=2 / 2..=6 / 6..=10 / 10..=16 / >= 16` with
 /// empirical percentiles (`P50 ≈ 2.0`, `P95 ≈ 5.9`, `P99 ≈ 8.4`, `P99.99 ≈ 16.4`, `P99.999 ≈ 20`).
-pub(crate) const SQRT_DIVISOR_SCALE: f64 = 65.0;
+pub(crate) const SQRT_DIVISOR_SCALE: f64 = 20.0;
 
-/// Normalizes accumulated wave `effort_hundredths` by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)`.
+/// Maximum normalized [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score)
+/// contribution credited to a single [`DifficultyLevel`] (capping repetitive low/mid-tier
+/// density).
 #[inline]
-pub(crate) fn difficulty_score(effort_hundredths: u64, playable_cells: u32) -> f64 {
+pub(crate) const fn level_score_cap(level: DifficultyLevel) -> f64 {
+    match level {
+        DifficultyLevel::Basic => 0.0,
+        DifficultyLevel::Pair => 6.0,
+        DifficultyLevel::EndgameMineCount => 2.0,
+        DifficultyLevel::TripleLinear => 8.0,
+        DifficultyLevel::TripleCoupled => 16.0,
+        DifficultyLevel::Bifurcation => 18.0,
+        DifficultyLevel::MineCount => 8.0,
+        DifficultyLevel::Complex => f64::INFINITY,
+    }
+}
+
+/// Normalizes a raw `effort_hundredths` value by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)`
+/// without per-level caps.
+#[inline]
+pub(crate) fn raw_difficulty_score(effort_hundredths: u64, playable_cells: u32) -> f64 {
     let denom = SQRT_DIVISOR_SCALE * (playable_cells.max(1) as f64).sqrt();
     effort_hundredths as f64 / denom
+}
+
+/// Normalizes per-level wave `effort_by_level` by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)`,
+/// smoothly saturating each [`DifficultyLevel`]'s contribution toward [`level_score_cap`] via
+/// `cap * raw / (cap + raw)`.
+#[inline]
+pub(crate) fn difficulty_score(
+    effort_by_level: &[u64; DifficultyLevel::COUNT],
+    playable_cells: u32,
+) -> f64 {
+    let denom = SQRT_DIVISOR_SCALE * (playable_cells.max(1) as f64).sqrt();
+    let mut total = 0.0;
+    for level in DifficultyLevel::ALL {
+        let raw = effort_by_level[level.index()] as f64 / denom;
+        let cap = level_score_cap(level);
+        total += if cap.is_finite() {
+            if raw <= 0.0 {
+                0.0
+            } else {
+                cap * raw / (cap + raw)
+            }
+        } else {
+            raw
+        };
+    }
+    total
 }
 
 /// Returns the default base wave effort (in hundredths) for `level`.
