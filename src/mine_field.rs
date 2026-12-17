@@ -9031,8 +9031,7 @@ mod tests {
             );
             assert!(outcome.is_complete());
             (
-                // `20 * sqrt(25) == 100.0`, so score(25) equals raw effort in hundredths / 100.
-                field.inference_stats().difficulty_score(25),
+                field.inference_stats().effort_hundredths as f64 / 100.0,
                 *field.inference_stats(),
             )
         };

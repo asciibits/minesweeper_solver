@@ -136,6 +136,23 @@ fn measure_config(
         100.0 * easy as f64 / attempts.max(1) as f64,
         100.0 * trivial as f64 / attempts.max(1) as f64,
     );
+    if !ng_records.is_empty() {
+        let mut scores: Vec<f64> = ng_records.iter().map(|r| r.0).collect();
+        scores.sort_by(f64::total_cmp);
+        let mean_s = scores.iter().sum::<f64>() / scores.len() as f64;
+        let p = |pct: f64| {
+            let idx =
+                (((pct / 100.0) * scores.len() as f64).floor() as usize).min(scores.len() - 1);
+            scores[idx]
+        };
+        println!(
+            "  score_ng: mean={mean_s:.2}, p50={:.2}, p75={:.2}, p90={:.2}, p99={:.2}",
+            p(50.0),
+            p(75.0),
+            p(90.0),
+            p(99.0),
+        );
+    }
     for (idx, &(name, _)) in LEVELS.iter().enumerate() {
         let mean = if no_guess > 0 {
             wave_sums[idx] as f64 / no_guess as f64

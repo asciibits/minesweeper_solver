@@ -282,15 +282,15 @@ pub(crate) mod api {
         }
 
         /// Composite human-effort difficulty score based on non-`Basic` escalation waves weighted
-        /// by tier and local pattern complexity, normalized by `20 * sqrt(playable_cells)`.
+        /// by tier and local pattern complexity, normalized by `65 * sqrt(playable_cells)`.
         ///
         /// Sublinear square-root normalization matches how frontier length (and `Pair` volume)
         /// grows with board size, keeping difficulty scores comparable across Beginner (`9×9`),
         /// Intermediate (`16×16`), Expert (`30×16`), and larger boards.
         ///
         /// Within each tier, waves add effort in hundredths (divided by
-        /// `20 * sqrt(playable_cells)` — e.g., `200` on a 100-cell board, `400` on a 400-cell
-        /// board, or `~438` on a 480-cell Expert board):
+        /// `65 * sqrt(playable_cells)` — e.g., `650` on a 100-cell board, `1300` on a 400-cell
+        /// board, or `~1424` on a 480-cell Expert board):
         /// - **`Pair` (`100` base):** linear unreduced pairs stay at `100`; reduction
         ///   (flagged/inferred mines on clues) adds `+35`, corner wraps add `+35`, diagonal
         ///   triangles add `+55` (`190` when reduced, e.g., `T4`), and holes / distance-2 cavities
@@ -308,14 +308,14 @@ pub(crate) mod api {
         /// [`LevelGranularity::Detailed`] for full per-tier and pattern-adjusted scoring.
         ///
         /// # Typical Empirical Ranges (`LevelGranularity::Detailed`, No-Guess)
-        /// - **Beginner (`9×9/10`):** mean `0.91`, median `0.00`, p75 `0.75`, p90 `3.14`, p99
-        ///   `9.44`.
-        /// - **Intermediate (`16×16/40`):** mean `1.27`, median `0.53`, p75 `1.78`, p90 `3.75`, p99
-        ///   `6.92`.
-        /// - **Expert (`30×16/99`):** mean `3.89`, median `3.53`, p75 `5.29`, p90 `7.04`, p99
-        ///   `10.79`.
-        /// - **Large (`30×24/148`):** mean `3.93`, median `3.63`, p75 `5.39`, p90 `6.81`, p99
-        ///   `9.77`.
+        /// - **Beginner (`9×9/10`):** mean `0.40`, median `0.00`, p75 `0.23`, p90 `1.71`, p99
+        ///   `4.22`.
+        /// - **Intermediate (`16×16/40`):** mean `0.62`, median `0.23`, p75 `0.96`, p90 `1.73`, p99
+        ///   `4.13`.
+        /// - **Expert (`30×16/99`):** mean `2.39`, median `1.98`, p75 `3.22`, p90 `4.65`, p95
+        ///   `5.85`, p99 `8.36`, p99.9 `12.50`, p99.99 `16.39`.
+        /// - **Large (`24×30/151`):** mean `2.70`, median `2.30`, p75 `3.55`, p90 `5.21`, p99
+        ///   `9.11`.
         ///
         /// # Rule-of-Thumb Difficulty Bands (Score Guide)
         /// For UI labels or
@@ -325,16 +325,15 @@ pub(crate) mod api {
         /// directly):
         /// - **Trivial (`0.0`):** `Basic`-only logic (`HuntCriteria::trivial()`).
         /// - **Easy (`0.0..=2.0`):** light `Pair` logic (most Beginner/Intermediate boards and the
-        ///   easiest ~25% of Expert boards).
+        ///   easiest ~50% of Expert boards).
         /// - **Medium (`2.0..=6.0`):** moderate `Pair` / corner / hole / triangle density or
-        ///   occasional `TripleLinear` / `EndgameMineCount` steps (centered around Expert's `3.53`
-        ///   median up to ~p80).
+        ///   occasional `TripleLinear` / `EndgameMineCount` steps (Expert ~p50–p95).
         /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `Bifurcation` / `MineCount`
-        ///   deductions (~80th–98th percentile on Expert).
+        ///   deductions (~95th–99.5th percentile on Expert).
         /// - **Very Hard (`10.0..=16.0`):** multiple hard tiers or `Complex` multi-clue solves
-        ///   (~98th–99.95th percentile on Expert).
-        /// - **Insane (`>= 16.0`):** extreme multi-tier / `Complex` dependency chains (top ~0.05%
-        ///   on Expert).
+        ///   (~99.5th–99.99th percentile on Expert).
+        /// - **Insane (`>= 16.0`):** extreme multi-tier / `Complex` dependency chains (top ~0.01%
+        ///   on Expert; `20.0+` is ~p99.999).
         #[inline]
         pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
             crate::effort::difficulty_score(self.effort_hundredths, playable_cells)
@@ -1751,12 +1750,12 @@ mod tests {
     fn test_inference_stats_fast_vs_detailed_complex_score() {
         let mut detailed = InferenceStats::default();
         detailed.record_wave(DifficultyLevel::Complex);
-        assert!((detailed.difficulty_score(100) - 6.0).abs() < 1e-9);
-        assert!((detailed.difficulty_score(400) - 3.0).abs() < 1e-9);
+        assert!((detailed.difficulty_score(100) - (1200.0 / 650.0)).abs() < 1e-9);
+        assert!((detailed.difficulty_score(400) - (1200.0 / 1300.0)).abs() < 1e-9);
 
         let mut fast = InferenceStats::default();
         fast.record_fast_complex_wave();
-        assert!((fast.difficulty_score(100) - 2.25).abs() < 1e-9);
-        assert!((fast.difficulty_score(400) - 1.125).abs() < 1e-9);
+        assert!((fast.difficulty_score(100) - (450.0 / 650.0)).abs() < 1e-9);
+        assert!((fast.difficulty_score(400) - (450.0 / 1300.0)).abs() < 1e-9);
     }
 }

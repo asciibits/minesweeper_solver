@@ -79,8 +79,9 @@ pub(crate) const CHAIN_CELL_BONUS: u64 = 100;
 /// Multiplier on `sqrt(playable_cells)` used to normalize raw `effort_hundredths` into
 /// [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score).
 ///
-/// Anchored at a 400-cell (`20×20`) board (`20.0 * sqrt(400) == 400.0`).
-pub(crate) const SQRT_DIVISOR_SCALE: f64 = 20.0;
+/// Anchored so Expert (`30×16/99`) aligns `0..=2 / 2..=6 / 6..=10 / 10..=16 / >= 16` with
+/// empirical percentiles (`P50 ≈ 2.0`, `P95 ≈ 5.9`, `P99 ≈ 8.4`, `P99.99 ≈ 16.4`, `P99.999 ≈ 20`).
+pub(crate) const SQRT_DIVISOR_SCALE: f64 = 65.0;
 
 /// Normalizes accumulated wave `effort_hundredths` by `SQRT_DIVISOR_SCALE * sqrt(playable_cells)`.
 #[inline]

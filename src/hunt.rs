@@ -267,8 +267,8 @@ impl HuntCriteria {
 
     /// Requires the board's [`InferenceStats::difficulty_score`] to fall within `range`.
     ///
-    /// Typical no-guess means/p90s under [`LevelGranularity::Detailed`] are `0.91 / 3.14` on
-    /// Beginner (`9×9/10`), `1.27 / 3.75` on Intermediate (`16×16/40`), and `3.89 / 7.04` on
+    /// Typical no-guess means/p90s under [`LevelGranularity::Detailed`] are `0.40 / 1.71` on
+    /// Beginner (`9×9/10`), `0.62 / 1.73` on Intermediate (`16×16/40`), and `2.39 / 4.65` on
     /// Expert (`30×16/99`). As a general guide: **Easy** `0.0..=2.0`, **Medium** `2.0..=6.0`,
     /// **Hard** `6.0..=10.0`, **Very Hard** `10.0..=16.0`, **Insane** `>= 16.0` (see
     /// [`InferenceStats::difficulty_score`] for full weights and percentiles; use
@@ -3036,10 +3036,10 @@ mod tests {
         );
         let bbbv_a = board.bbbv();
         let mut stats_8 = InferenceStats::default();
-        // 480 cells -> 20 * sqrt(480) ~= 438.18; 3505 hundredths -> score ~= 8.00
-        stats_8.record_wave_effort(DifficultyLevel::Complex, 3_505);
+        // 480 cells -> 65 * sqrt(480) ~= 1424.08; 11_393 hundredths -> score ~= 8.00
+        stats_8.record_wave_effort(DifficultyLevel::Complex, 11_393);
         let mut stats_4 = InferenceStats::default();
-        stats_4.record_wave_effort(DifficultyLevel::Complex, 1_752); // score ~= 4.00
+        stats_4.record_wave_effort(DifficultyLevel::Complex, 5_696); // score ~= 4.00
 
         let rank_small_bbbv_miss = FallbackRank::compute(
             HuntCriteria::no_guess()
@@ -3073,7 +3073,7 @@ mod tests {
             true,
         );
         let mut stats_6 = InferenceStats::default();
-        stats_6.record_wave_effort(DifficultyLevel::Complex, 2_629); // score ~= 6.00 (miss 2.00)
+        stats_6.record_wave_effort(DifficultyLevel::Complex, 8_544); // score ~= 6.00 (miss 2.00)
         let rank_2_score = FallbackRank::compute(
             HuntCriteria::no_guess()
                 .with_bbbv(bbbv_a..)
@@ -3210,12 +3210,12 @@ mod tests {
 
     #[test]
     fn test_hunt_high_score_prefilter_soundness() {
-        let criteria = HuntCriteria::no_guess().with_difficulty_score(18.0..);
+        let criteria = HuntCriteria::no_guess().with_difficulty_score(6.0..);
         let mut hunter = BoardHunter::new(BoardConfig::EXPERT, criteria);
         let board = hunter.hunt(1u64).unwrap();
         assert!(
-            board.difficulty_score() >= 18.0,
-            "expected score >= 18.0, got {}",
+            board.difficulty_score() >= 6.0,
+            "expected score >= 6.0, got {}",
             board.difficulty_score()
         );
         verify_no_guess_playable_human(&board);

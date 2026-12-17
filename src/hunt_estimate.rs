@@ -712,7 +712,7 @@ fn estimate_score_prob(
         mean += w * cond_mean_n;
         var += w * w * cond_var_n + cond_mean_n * w_var;
     }
-    let stdev = var.sqrt().max(0.25);
+    let stdev = var.sqrt().max(0.08);
 
     let lo = min_score.unwrap_or(f64::NEG_INFINITY);
     let hi = max_score.unwrap_or(f64::INFINITY);
