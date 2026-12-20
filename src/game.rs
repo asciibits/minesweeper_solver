@@ -840,6 +840,81 @@ impl Game {
         }
     }
 
+    /// Verifies that advancing this [`Game`] to `target_level` stops at a clean handover state
+    /// where the next move requires exactly `target_level`, and that solving forward stays within
+    /// `{Basic, Pair, target_level}`.
+    ///
+    /// Does not mutate `self`.
+    pub fn verify_practice_level(&self, target_level: DifficultyLevel) -> bool {
+        self.verify_practice_level_with_options(target_level, SolveOptions::new())
+    }
+
+    /// Like [`Game::verify_practice_level`], bounding search to `timeout`.
+    pub fn verify_practice_level_with_timeout(
+        &self,
+        target_level: DifficultyLevel,
+        timeout: Duration,
+    ) -> bool {
+        self.verify_practice_level_with_options(
+            target_level,
+            SolveOptions::new().with_max_duration(timeout),
+        )
+    }
+
+    /// Like [`Game::verify_practice_level`], governed by `options`.
+    pub fn verify_practice_level_with_options(
+        &self,
+        target_level: DifficultyLevel,
+        options: SolveOptions,
+    ) -> bool {
+        let mut budget = SolveBudget::from_options(options);
+        let mut game = self.clone();
+        let adv =
+            game.advance_to_level_with_options(target_level, budget.remaining_options_for(options));
+        if adv.stop != AdvanceStop::ReachedTarget {
+            return false;
+        }
+        let Some(next) = adv.next_hint else {
+            return false;
+        };
+        if next.level() != Some(target_level) {
+            return false;
+        }
+
+        // Verify post-handover play stays strictly within {Basic, Pair, target_level}.
+        let mut scratch = MineField::with_mine_count(BoardConfig::from_dimensions(
+            game.board.dimensions(),
+            game.board.mine_count(),
+        ));
+        let max_rounds = game.board.dimensions().area() as usize;
+        for _ in 0..max_rounds {
+            if game.field.is_won() {
+                return true;
+            }
+            if budget.check_exhausted() {
+                return false;
+            }
+            let (hint_opt, _) = game.field.easiest_hint_with_scratch_effort_and_budget(
+                &mut scratch,
+                &mut budget,
+                |pt| !game.board.is_mine(pt),
+            );
+            let Some(hint) = hint_opt else {
+                return false;
+            };
+            match hint.kind {
+                HintKind::Logical(level)
+                    if matches!(level, DifficultyLevel::Basic | DifficultyLevel::Pair)
+                        || level == target_level =>
+                {
+                    game.expand_points([hint.point]);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Ensures `point` is safe (not a mine) on the backing [`Board`], resampling a consistent
     /// replacement [`Board`] if `point` currently contains a mine.
     ///
@@ -2251,5 +2326,10 @@ mod tests {
         let guess_res = guess_game.advance_to_level(DifficultyLevel::Pair);
         assert_eq!(guess_res.stop, AdvanceStop::NeedsGuess);
         assert_eq!(guess_res.next_hint, None);
+
+        // verify_practice_level passes for Pair board and fails for Basic-only / guess boards.
+        assert!(pair_game.verify_practice_level(DifficultyLevel::Pair));
+        assert!(!basic_game.verify_practice_level(DifficultyLevel::Pair));
+        assert!(!guess_game.verify_practice_level(DifficultyLevel::Pair));
     }
 }

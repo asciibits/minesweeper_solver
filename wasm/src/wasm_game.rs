@@ -335,6 +335,35 @@ impl Game {
         }
     }
 
+    /// Verifies that advancing this `Game` to `target_level` stops at a clean handover state
+    /// where the next move requires exactly `target_level`, and that solving forward stays within
+    /// `{Basic, Pair, target_level}`. Does not mutate `self`.
+    pub fn verify_practice_level(&self, target_level: DifficultyLevel) -> bool {
+        self.inner.verify_practice_level(target_level.into())
+    }
+
+    /// Like `verify_practice_level`, bounding search to `timeout_ms` milliseconds.
+    pub fn verify_practice_level_with_timeout(
+        &self,
+        target_level: DifficultyLevel,
+        timeout_ms: f64,
+    ) -> Result<bool, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(self
+            .inner
+            .verify_practice_level_with_timeout(target_level.into(), dur))
+    }
+
+    /// Like `verify_practice_level`, governed by `options`.
+    pub fn verify_practice_level_with_options(
+        &self,
+        target_level: DifficultyLevel,
+        options: &SolveOptions,
+    ) -> bool {
+        self.inner
+            .verify_practice_level_with_options(target_level.into(), options.inner)
+    }
+
     /// Ensures `point` is safe on the backing `Board`, resampling a consistent replacement `Board`
     /// if `point` currently contains a mine.
     pub fn ensure_safe(&mut self, point: &Point, fill_random: Function) -> Result<(), JsError> {

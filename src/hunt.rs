@@ -619,11 +619,8 @@ impl HuntCriteria {
         DifficultyLevel::ALL.into_iter().all(|level| {
             let idx = level.index();
             let count = stats.count(level);
-            let waves = stats.wave_count(level);
             let needs_any = self.min_inferences[idx] > 0 || self.min_waves[idx] > 0;
-            (!needs_any || count > 0)
-                && (self.max_inferences[idx] > 0 || count == 0)
-                && (self.max_waves[idx] > 0 || waves == 0)
+            !needs_any || count > 0
         })
     }
 
@@ -632,11 +629,7 @@ impl HuntCriteria {
         if !self.requires_human_playthrough() {
             return self.exceeds_max(stats, playable_cells);
         }
-        DifficultyLevel::ALL.into_iter().any(|level| {
-            let idx = level.index();
-            (self.max_inferences[idx] == 0 && stats.count(level) > 0)
-                || (self.max_waves[idx] == 0 && stats.wave_count(level) > 0)
-        })
+        false
     }
 
     #[inline]

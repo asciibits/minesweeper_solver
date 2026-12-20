@@ -229,5 +229,6 @@ mod tests {
         assert_eq!(res.steps(), 0);
         assert_eq!(res.next_hint_point(), Some(Point::new(1, 0)));
         assert_eq!(res.next_hint_level(), Some(DifficultyLevel::Pair));
+        assert!(!game.verify_practice_level(DifficultyLevel::TripleLinear));
     }
 }
