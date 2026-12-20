@@ -1,19 +1,83 @@
 use js_sys::Function;
 use minesweeper_solver::{
-    Board as CoreBoard, Game as CoreGame, MineField as CoreMineField, Point as CorePoint,
+    AdvanceResult as CoreAdvanceResult, AdvanceStop as CoreAdvanceStop, Board as CoreBoard,
+    Game as CoreGame, MineField as CoreMineField, Point as CorePoint,
     StartConstraint as CoreStartConstraint,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::{
     wasm_board::{Board, impl_board_read_methods},
-    wasm_cell::{BoardCell, Cell, InferenceStats},
+    wasm_cell::{BoardCell, Cell, DifficultyLevel, InferenceStats},
     wasm_grid::{BoardConfig, Dimensions, Point},
     wasm_mine_field::{Hint, HintOptions, MineField, impl_mine_field_methods},
     wasm_options::{SolveOptions, SolveOutcome},
     wasm_probability::{CellProbability, FrontierCell},
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
 };
+
+/// Reason `Game.advance_to_level()` stopped advancing.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceStop {
+    /// Stopped right before a logical move with `level >= target_level`.
+    ReachedTarget = 0,
+    /// Board was completely solved before reaching `target_level`.
+    Won = 1,
+    /// Logical solving stalled and a guess is required before reaching `target_level`.
+    NeedsGuess = 2,
+    /// Search timed out or exhausted its work budget before reaching a stopping condition.
+    Interrupted = 3,
+}
+
+impl From<CoreAdvanceStop> for AdvanceStop {
+    fn from(stop: CoreAdvanceStop) -> Self {
+        match stop {
+            CoreAdvanceStop::ReachedTarget => Self::ReachedTarget,
+            CoreAdvanceStop::Won => Self::Won,
+            CoreAdvanceStop::NeedsGuess => Self::NeedsGuess,
+            CoreAdvanceStop::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+/// Result of advancing a `Game` via single-cell `easiest_hint` play toward a target level.
+#[wasm_bindgen]
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvanceResult {
+    inner: CoreAdvanceResult,
+}
+
+#[wasm_bindgen]
+impl AdvanceResult {
+    /// Why advancement stopped.
+    pub fn stop(&self) -> AdvanceStop {
+        self.inner.stop.into()
+    }
+
+    /// Returns `true` if advancement stopped at a logical move with `level >= target_level`.
+    pub fn reached_target(&self) -> bool {
+        self.inner.stop == CoreAdvanceStop::ReachedTarget
+    }
+
+    /// Number of single-cell moves expanded before stopping.
+    pub fn steps(&self) -> u32 {
+        self.inner.steps
+    }
+
+    /// Coordinate of the next hint when `reached_target()` is `true`, or `undefined`.
+    pub fn next_hint_point(&self) -> Option<Point> {
+        self.inner.next_hint.as_ref().map(|h| h.point().into())
+    }
+
+    /// `DifficultyLevel` of the next logical hint when available, or `undefined`.
+    pub fn next_hint_level(&self) -> Option<DifficultyLevel> {
+        self.inner
+            .next_hint
+            .as_ref()
+            .and_then(|h| h.level().map(Into::into))
+    }
+}
 
 /// Interactive Minesweeper game pairing a ground-truth [`Board`] with a live [`MineField`].
 #[wasm_bindgen]
@@ -234,6 +298,41 @@ impl Game {
     /// were opened.
     pub fn expand_inferred_safe(&mut self) -> bool {
         self.inner.expand_inferred_safe()
+    }
+
+    /// Advances this `Game` using single-cell `easiest_hint` play (no chording) until the next
+    /// logical move has `level >= target_level`, the board is won, or a guess is required.
+    pub fn advance_to_level(&mut self, target_level: DifficultyLevel) -> AdvanceResult {
+        AdvanceResult {
+            inner: self.inner.advance_to_level(target_level.into()),
+        }
+    }
+
+    /// Like `advance_to_level`, bounding total search to `timeout_ms` milliseconds.
+    pub fn advance_to_level_with_timeout(
+        &mut self,
+        target_level: DifficultyLevel,
+        timeout_ms: f64,
+    ) -> Result<AdvanceResult, JsError> {
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(AdvanceResult {
+            inner: self
+                .inner
+                .advance_to_level_with_timeout(target_level.into(), dur),
+        })
+    }
+
+    /// Like `advance_to_level`, governed by `options`.
+    pub fn advance_to_level_with_options(
+        &mut self,
+        target_level: DifficultyLevel,
+        options: &SolveOptions,
+    ) -> AdvanceResult {
+        AdvanceResult {
+            inner: self
+                .inner
+                .advance_to_level_with_options(target_level.into(), options.inner),
+        }
     }
 
     /// Ensures `point` is safe on the backing `Board`, resampling a consistent replacement `Board`

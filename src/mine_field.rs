@@ -1234,8 +1234,8 @@ impl MineField {
             DifficultyLevel::EndgameMineCount,
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
-            DifficultyLevel::Bifurcation,
             DifficultyLevel::MineCount,
+            DifficultyLevel::Bifurcation,
             DifficultyLevel::Complex,
         ] {
             let mut first_iter = true;
@@ -1456,8 +1456,8 @@ impl MineField {
             DifficultyLevel::EndgameMineCount,
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
-            DifficultyLevel::Bifurcation,
             DifficultyLevel::MineCount,
+            DifficultyLevel::Bifurcation,
             DifficultyLevel::Complex,
         ] {
             let level_prev_effort = scratch.inference_stats().total_effort_hundredths();
@@ -3424,7 +3424,7 @@ impl MineField {
 
     /// Global level-ordered `return_early` complete pass for `LevelGranularity::Detailed`.
     ///
-    /// Escalates `[EndgameMineCount, TripleLinear, TripleCoupled, Bifurcation, MineCount,
+    /// Escalates `[EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Bifurcation,
     /// Complex]` across all partitions and global constraints, returning immediately as soon as any
     /// safe cell is deduced at the lowest possible [`DifficultyLevel`] bottleneck.
     fn solve_complete_detailed_return_early(
@@ -3439,8 +3439,8 @@ impl MineField {
             DifficultyLevel::EndgameMineCount,
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
-            DifficultyLevel::Bifurcation,
             DifficultyLevel::MineCount,
+            DifficultyLevel::Bifurcation,
             DifficultyLevel::Complex,
         ];
 
@@ -3464,7 +3464,7 @@ impl MineField {
 
             let part_max_level = match level {
                 DifficultyLevel::EndgameMineCount => DifficultyLevel::Pair,
-                DifficultyLevel::MineCount => DifficultyLevel::Bifurcation,
+                DifficultyLevel::MineCount => DifficultyLevel::TripleCoupled,
                 _ => level,
             };
 

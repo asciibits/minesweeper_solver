@@ -16,7 +16,7 @@ use crate::{BoardConfig, DifficultyLevel, HuntCriteria, LevelGranularity, effort
 /// `h_board + h_cell * playable` no-guess survival fitted across `81..=2500` cells.
 ///
 /// Order of rates matches `DifficultyLevel::index()`:
-/// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, Bifurcation, MineCount, Complex]`.
+/// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Bifurcation, Complex]`.
 #[derive(Clone, Copy)]
 struct CalibrationPoint {
     density: f64,
@@ -40,8 +40,8 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.0089,   // EndgameMineCount
             0.0035,   // TripleLinear
             0.00002,  // TripleCoupled (rare prior)
-            0.0016,   // Bifurcation
-            0.0669,   // MineCount
+            0.0680,   // MineCount
+            0.0002,   // Bifurcation
             0.000005, // Complex (rare prior)
         ],
     },
@@ -56,8 +56,8 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.0296,  // EndgameMineCount
             0.0176,  // TripleLinear
             0.00004, // TripleCoupled (rare prior)
-            0.0065,  // Bifurcation
-            0.1365,  // MineCount
+            0.1411,  // MineCount
+            0.0018,  // Bifurcation
             0.00004, // Complex
         ],
     },
@@ -72,8 +72,8 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.1061,   // EndgameMineCount
             0.1358,   // TripleLinear
             0.00033,  // TripleCoupled
-            0.0445,   // Bifurcation
-            0.3319,   // MineCount
+            0.3667,   // MineCount
+            0.0077,   // Bifurcation
             0.000133, // Complex
         ],
     },
@@ -91,8 +91,8 @@ const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
     0.22, // EndgameMineCount
     0.45, // TripleLinear
     0.50, // TripleCoupled
-    0.40, // Bifurcation
     0.34, // MineCount
+    0.40, // Bifurcation
     0.50, // Complex
 ];
 

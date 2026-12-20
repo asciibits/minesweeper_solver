@@ -86,7 +86,7 @@ pub use board::Board;
 pub use cell::api::{
     BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue, LevelGranularity,
 };
-pub use game::Game;
+pub use game::{AdvanceResult, AdvanceStop, Game};
 pub use grid::{BoardConfig, Dimensions, Point};
 pub use hunt::{
     BoardDifficulty, BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntedBoard,

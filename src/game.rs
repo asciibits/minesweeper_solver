@@ -6,12 +6,37 @@ use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
 use crate::{
-    BoardConfig, Dimensions, EntropySource, Hint, HintOptions, InferredValue, MineField, Point,
-    SolveOptions, StartConstraint,
+    BoardConfig, DifficultyLevel, Dimensions, EntropySource, Hint, HintKind, HintOptions,
+    InferredValue, MineField, Point, SolveOptions, StartConstraint,
     board::Board,
     cell::{CellIdx, CellValue, IndexedCellValue, UserCell, UserCellValue, cell_idx},
-    options::SolverError,
+    options::{SolveBudget, SolverError},
 };
+
+/// Reason [`Game::advance_to_level`] stopped advancing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceStop {
+    /// Stopped right before a logical move with `level >= target_level`.
+    ReachedTarget,
+    /// Board was completely solved before reaching `target_level`.
+    Won,
+    /// Logical solving stalled and a guess is required before reaching `target_level`.
+    NeedsGuess,
+    /// Search timed out or exhausted its work budget before reaching a stopping condition.
+    Interrupted,
+}
+
+/// Result of advancing a [`Game`] via single-cell `easiest_hint` play toward a target
+/// [`DifficultyLevel`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvanceResult {
+    /// Why advancement stopped.
+    pub stop: AdvanceStop,
+    /// Next logical hint when `stop == AdvanceStop::ReachedTarget` (otherwise `None`).
+    pub next_hint: Option<Hint>,
+    /// Number of single-cell moves expanded before stopping.
+    pub steps: u32,
+}
 
 #[derive(Debug, Clone, Default)]
 struct ExpandScratch {
@@ -707,6 +732,112 @@ impl Game {
     /// Like [`Game::hint`], governed by `options`.
     pub fn hint_with_options(&mut self, options: HintOptions) -> Option<Hint> {
         self.field.hint_with_options(options)
+    }
+
+    /// Advances this [`Game`] using single-cell `easiest_hint` play (no chording) until the next
+    /// logical move has `level >= target_level`, the board is won, or a guess is required.
+    ///
+    /// Leaves the game positioned right **before** the `>= target_level` move so the bottleneck
+    /// deduction remains unspoiled.
+    pub fn advance_to_level(&mut self, target_level: DifficultyLevel) -> AdvanceResult {
+        self.advance_to_level_with_options(target_level, SolveOptions::new())
+    }
+
+    /// Like [`Game::advance_to_level`], bounding total search to `timeout`.
+    pub fn advance_to_level_with_timeout(
+        &mut self,
+        target_level: DifficultyLevel,
+        timeout: Duration,
+    ) -> AdvanceResult {
+        self.advance_to_level_with_options(
+            target_level,
+            SolveOptions::new().with_max_duration(timeout),
+        )
+    }
+
+    /// Like [`Game::advance_to_level`], governed by `options`.
+    pub fn advance_to_level_with_options(
+        &mut self,
+        target_level: DifficultyLevel,
+        options: SolveOptions,
+    ) -> AdvanceResult {
+        let mut budget = SolveBudget::from_options(options);
+        let mut scratch = MineField::with_mine_count(BoardConfig::from_dimensions(
+            self.board.dimensions(),
+            self.board.mine_count(),
+        ));
+        let max_rounds = self.board.dimensions().area() as usize;
+        let mut steps = 0u32;
+
+        for _ in 0..max_rounds {
+            if self.field.is_won() {
+                return AdvanceResult {
+                    stop: AdvanceStop::Won,
+                    next_hint: None,
+                    steps,
+                };
+            }
+            if budget.check_exhausted() {
+                return AdvanceResult {
+                    stop: AdvanceStop::Interrupted,
+                    next_hint: None,
+                    steps,
+                };
+            }
+
+            let (hint_opt, _) = self.field.easiest_hint_with_scratch_effort_and_budget(
+                &mut scratch,
+                &mut budget,
+                |pt| !self.board.is_mine(pt),
+            );
+            match hint_opt {
+                Some(hint) => match hint.kind {
+                    HintKind::Logical(level) if level >= target_level => {
+                        return AdvanceResult {
+                            stop: AdvanceStop::ReachedTarget,
+                            next_hint: Some(Hint::Open {
+                                point: hint.point,
+                                kind: hint.kind,
+                                mines: Vec::new(),
+                            }),
+                            steps,
+                        };
+                    }
+                    HintKind::Logical(_) => {
+                        self.expand_points([hint.point]);
+                        steps += 1;
+                    }
+                    HintKind::Probabilistic(_) => {
+                        return AdvanceResult {
+                            stop: AdvanceStop::NeedsGuess,
+                            next_hint: Some(Hint::Open {
+                                point: hint.point,
+                                kind: hint.kind,
+                                mines: Vec::new(),
+                            }),
+                            steps,
+                        };
+                    }
+                },
+                None => {
+                    return AdvanceResult {
+                        stop: if budget.check_exhausted() {
+                            AdvanceStop::Interrupted
+                        } else {
+                            AdvanceStop::NeedsGuess
+                        },
+                        next_hint: None,
+                        steps,
+                    };
+                }
+            }
+        }
+
+        AdvanceResult {
+            stop: AdvanceStop::NeedsGuess,
+            next_hint: None,
+            steps,
+        }
     }
 
     /// Ensures `point` is safe (not a mine) on the backing [`Board`], resampling a consistent
@@ -2090,5 +2221,35 @@ mod tests {
         assert_eq!(guess.level(), None);
         assert!(guess.probability().is_some());
         assert!(guess.mines().is_empty());
+    }
+
+    #[test]
+    fn test_game_advance_to_level() {
+        // Reaches Pair bottleneck before expanding it.
+        let mut pair_game = Game::from_spec("*.*\n121\n===\n...\n121");
+        let res = pair_game.advance_to_level(DifficultyLevel::Pair);
+        assert_eq!(res.stop, AdvanceStop::ReachedTarget);
+        assert_eq!(res.steps, 0);
+        assert_eq!(
+            res.next_hint,
+            Some(Hint::Open {
+                point: Point::new(1, 0),
+                kind: HintKind::Logical(DifficultyLevel::Pair),
+                mines: Vec::new(),
+            })
+        );
+
+        // Solves a Basic-only game completely before reaching Pair.
+        let mut basic_game = Game::from_spec("1*\n1.\n==\n1*\n..");
+        let won_res = basic_game.advance_to_level(DifficultyLevel::Pair);
+        assert_eq!(won_res.stop, AdvanceStop::Won);
+        assert_eq!(won_res.next_hint, None);
+        assert_eq!(won_res.steps, 2);
+
+        // Stops with NeedsGuess when logic stalls before target level.
+        let mut guess_game = Game::from_spec("1.\n.*\n==\n1.\n..");
+        let guess_res = guess_game.advance_to_level(DifficultyLevel::Pair);
+        assert_eq!(guess_res.stop, AdvanceStop::NeedsGuess);
+        assert_eq!(guess_res.next_hint, None);
     }
 }

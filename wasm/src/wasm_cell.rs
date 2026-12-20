@@ -133,10 +133,10 @@ pub enum DifficultyLevel {
     TripleLinear = 4,
     /// Three-clue coupled deductions (3-cycles, parity).
     TripleCoupled = 5,
-    /// Deductions proved by 1-step human bifurcation.
-    Bifurcation = 6,
     /// Partition-coupled global `mine_count` deductions.
-    MineCount = 7,
+    MineCount = 6,
+    /// Deductions proved by 1-step human bifurcation.
+    Bifurcation = 7,
     /// Deep multi-clue (4+ clues) deductions, or unsplit complex deductions under `Fast`.
     Complex = 8,
 }

@@ -138,13 +138,13 @@ pub(crate) mod api {
         /// Three-clue coupled deductions (such as 3-cycles or parity constraints) not reducible
         /// to `C - S1 - S2`.
         TripleCoupled = 5,
+        /// Partition-coupled global deductions that require combining total board `mine_count`
+        /// with unsolved frontier partitions.
+        MineCount = 6,
         /// Deductions proved by 1-step human bifurcation: assuming the opposite value and
         /// propagating [`DifficultyLevel::Basic`] and [`DifficultyLevel::Pair`] hits a
         /// contradiction.
-        Bifurcation = 6,
-        /// Partition-coupled global deductions that require combining total board `mine_count`
-        /// with unsolved frontier partitions.
-        MineCount = 7,
+        Bifurcation = 7,
         /// Deep multi-clue (4+ clues) deductions, as well as unsplit complex deductions under
         /// [`LevelGranularity::Fast`].
         Complex = 8,
@@ -158,8 +158,8 @@ pub(crate) mod api {
             Self::EndgameMineCount,
             Self::TripleLinear,
             Self::TripleCoupled,
-            Self::Bifurcation,
             Self::MineCount,
+            Self::Bifurcation,
             Self::Complex,
         ];
 
@@ -298,7 +298,7 @@ pub(crate) mod api {
         /// - **`EndgameMineCount` (`200` base).**
         /// - **`TripleLinear` (`350` base):** adds `+125` for reduced clues and `+200` for
         ///   non-collinear T-shaped patterns (`675` when both).
-        /// - **`TripleCoupled` (`450`), `Bifurcation` (`600`), `MineCount` (`800`), `Complex`
+        /// - **`TripleCoupled` (`450`), `MineCount` (`500`), `Bifurcation` (`700`), `Complex`
         ///   (`1200`):** scales upward (`+100` per extra cell above `2`, capped at `+1000`) when a
         ///   single wave resolves a long dependency chain.
         ///

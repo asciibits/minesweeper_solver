@@ -22,8 +22,8 @@ pub(crate) const PAIR_BASE: u64 = 100;
 pub(crate) const ENDGAME_MINE_COUNT_BASE: u64 = 200;
 pub(crate) const TRIPLE_LINEAR_BASE: u64 = 350;
 pub(crate) const TRIPLE_COUPLED_BASE: u64 = 450;
-pub(crate) const BIFURCATION_BASE: u64 = 600;
-pub(crate) const MINE_COUNT_BASE: u64 = 800;
+pub(crate) const BIFURCATION_BASE: u64 = 700;
+pub(crate) const MINE_COUNT_BASE: u64 = 500;
 pub(crate) const COMPLEX_BASE: u64 = 1200;
 
 /// Blended base effort assigned to non-`Basic`/`Pair` waves under `LevelGranularity::Fast`.

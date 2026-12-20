@@ -17,7 +17,7 @@ pub use wasm_cell::{
     BoardCell, Cell, CellKind, CellValue, DifficultyLevel, InferenceStats, InferredKind,
     InferredValue, LevelGranularity,
 };
-pub use wasm_game::Game;
+pub use wasm_game::{AdvanceResult, AdvanceStop, Game};
 pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
     BoardHunter, HuntCriteria, HuntEstimate, HuntOutcome, HuntProgress, HuntedBoard,
@@ -212,5 +212,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn game_advance_to_level_wasm() {
+        let dims = Dimensions::new(3, 2);
+        let board = Board::from_points(&dims, vec![Point::new(0, 0), Point::new(2, 0)]).unwrap();
+        let mut game = Game::from_board_with_exposed(
+            board,
+            vec![Point::new(0, 1), Point::new(1, 1), Point::new(2, 1)],
+        )
+        .unwrap();
+        let res = game.advance_to_level(DifficultyLevel::Pair);
+        assert!(res.reached_target());
+        assert_eq!(res.stop(), AdvanceStop::ReachedTarget);
+        assert_eq!(res.steps(), 0);
+        assert_eq!(res.next_hint_point(), Some(Point::new(1, 0)));
+        assert_eq!(res.next_hint_level(), Some(DifficultyLevel::Pair));
     }
 }
