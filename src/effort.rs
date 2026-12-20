@@ -22,7 +22,7 @@ pub(crate) const PAIR_BASE: u64 = 100;
 pub(crate) const ENDGAME_MINE_COUNT_BASE: u64 = 200;
 pub(crate) const TRIPLE_LINEAR_BASE: u64 = 350;
 pub(crate) const TRIPLE_COUPLED_BASE: u64 = 450;
-pub(crate) const BIFURCATION_BASE: u64 = 700;
+pub(crate) const CONTRADICTION_BASE: u64 = 700;
 pub(crate) const MINE_COUNT_BASE: u64 = 500;
 pub(crate) const COMPLEX_BASE: u64 = 1200;
 
@@ -64,7 +64,7 @@ pub(crate) const TRIPLE_LINEAR_REDUCED_BONUS: u64 = 125;
 pub(crate) const TRIPLE_LINEAR_NON_COLLINEAR_BONUS: u64 = 200;
 
 // ---------------------------------------------------------------------------
-// Multi-cell dependency chain modifiers (TripleCoupled, Bifurcation, MineCount, Complex)
+// Multi-cell dependency chain modifiers (TripleCoupled, Contradiction, MineCount, Complex)
 // ---------------------------------------------------------------------------
 
 /// Minimum resolved cells in a single wave before chain bonuses begin accruing.
@@ -94,7 +94,7 @@ pub(crate) const fn level_score_cap(level: DifficultyLevel) -> f64 {
         DifficultyLevel::EndgameMineCount => 2.0,
         DifficultyLevel::TripleLinear => 8.0,
         DifficultyLevel::TripleCoupled => 16.0,
-        DifficultyLevel::Bifurcation => 18.0,
+        DifficultyLevel::Contradiction => 18.0,
         DifficultyLevel::MineCount => 8.0,
         DifficultyLevel::Complex => f64::INFINITY,
     }
@@ -143,7 +143,7 @@ pub(crate) const fn base_wave_effort(level: DifficultyLevel) -> u64 {
         DifficultyLevel::EndgameMineCount => ENDGAME_MINE_COUNT_BASE,
         DifficultyLevel::TripleLinear => TRIPLE_LINEAR_BASE,
         DifficultyLevel::TripleCoupled => TRIPLE_COUPLED_BASE,
-        DifficultyLevel::Bifurcation => BIFURCATION_BASE,
+        DifficultyLevel::Contradiction => CONTRADICTION_BASE,
         DifficultyLevel::MineCount => MINE_COUNT_BASE,
         DifficultyLevel::Complex => COMPLEX_BASE,
     }
@@ -232,7 +232,7 @@ pub(crate) fn wave_effort(
     if matches!(
         level,
         DifficultyLevel::TripleCoupled
-            | DifficultyLevel::Bifurcation
+            | DifficultyLevel::Contradiction
             | DifficultyLevel::MineCount
             | DifficultyLevel::Complex
     ) {

@@ -1235,7 +1235,7 @@ impl MineField {
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
             DifficultyLevel::MineCount,
-            DifficultyLevel::Bifurcation,
+            DifficultyLevel::Contradiction,
             DifficultyLevel::Complex,
         ] {
             let mut first_iter = true;
@@ -1457,7 +1457,7 @@ impl MineField {
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
             DifficultyLevel::MineCount,
-            DifficultyLevel::Bifurcation,
+            DifficultyLevel::Contradiction,
             DifficultyLevel::Complex,
         ] {
             let level_prev_effort = scratch.inference_stats().total_effort_hundredths();
@@ -3424,7 +3424,7 @@ impl MineField {
 
     /// Global level-ordered `return_early` complete pass for `LevelGranularity::Detailed`.
     ///
-    /// Escalates `[EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Bifurcation,
+    /// Escalates `[EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Contradiction,
     /// Complex]` across all partitions and global constraints, returning immediately as soon as any
     /// safe cell is deduced at the lowest possible [`DifficultyLevel`] bottleneck.
     fn solve_complete_detailed_return_early(
@@ -3440,7 +3440,7 @@ impl MineField {
             DifficultyLevel::TripleLinear,
             DifficultyLevel::TripleCoupled,
             DifficultyLevel::MineCount,
-            DifficultyLevel::Bifurcation,
+            DifficultyLevel::Contradiction,
             DifficultyLevel::Complex,
         ];
 
@@ -3928,7 +3928,7 @@ impl MineField {
         false
     }
 
-    fn can_infer_bifurcation(
+    fn can_infer_contradiction(
         &self,
         idx: CellIdx,
         target_value: CellValue,
@@ -3956,7 +3956,7 @@ impl MineField {
         &mut self,
         pending: &mut Vec<(CellIdx, CellValue)>,
         matched: &mut Vec<(CellIdx, CellValue)>,
-        bifurcation_scratch: &mut Option<MineField>,
+        contradiction_scratch: &mut Option<MineField>,
         level: DifficultyLevel,
         found_cleared: &mut bool,
         made_progress: &mut bool,
@@ -3973,8 +3973,8 @@ impl MineField {
                 DifficultyLevel::TripleCoupled => self
                     .can_infer_triple_coupled(idx, value)
                     .then_some(effort::base_wave_effort(level)),
-                DifficultyLevel::Bifurcation => self
-                    .can_infer_bifurcation(idx, value, bifurcation_scratch)
+                DifficultyLevel::Contradiction => self
+                    .can_infer_contradiction(idx, value, contradiction_scratch)
                     .then_some(effort::base_wave_effort(level)),
                 DifficultyLevel::Complex => Some(effort::base_wave_effort(level)),
                 DifficultyLevel::EndgameMineCount | DifficultyLevel::MineCount => {
@@ -4016,14 +4016,14 @@ impl MineField {
         let mut found_cleared = false;
         let mut made_progress = false;
         let mut matched = Vec::with_capacity(pending.len());
-        let mut bifurcation_scratch = None;
+        let mut contradiction_scratch = None;
         'outer: while !pending.is_empty() {
             for &level in &[
                 DifficultyLevel::Basic,
                 DifficultyLevel::Pair,
                 DifficultyLevel::TripleLinear,
                 DifficultyLevel::TripleCoupled,
-                DifficultyLevel::Bifurcation,
+                DifficultyLevel::Contradiction,
                 DifficultyLevel::Complex,
             ] {
                 if level > max_level {
@@ -4032,7 +4032,7 @@ impl MineField {
                 if self.commit_partition_level_wave(
                     &mut pending,
                     &mut matched,
-                    &mut bifurcation_scratch,
+                    &mut contradiction_scratch,
                     level,
                     &mut found_cleared,
                     &mut made_progress,
@@ -4041,7 +4041,7 @@ impl MineField {
                         while self.commit_partition_level_wave(
                             &mut pending,
                             &mut matched,
-                            &mut bifurcation_scratch,
+                            &mut contradiction_scratch,
                             DifficultyLevel::Basic,
                             &mut found_cleared,
                             &mut made_progress,
@@ -8904,37 +8904,37 @@ mod tests {
         );
         assert!(cascade.inference_stats().difficulty_score(12) > 0.0);
 
-        // 1-step `Bifurcation` under `LevelGranularity::Detailed`:
+        // 1-step `Contradiction` under `LevelGranularity::Detailed`:
         // 4 clues that cannot be solved by Pair, TripleLinear, or TripleCoupled, yet assuming
         // `(2,0)=Safe` triggers a `Basic` contradiction across the 4-clue chain.
-        let mut bifurcation = MineField::from_spec(
+        let mut contradiction = MineField::from_spec(
             "@@.@@
              @.2.@
              1@@@1
              @.1.@",
         );
         assert!(
-            bifurcation
+            contradiction
                 .solve_with_options(
                     SolveOptions::new().with_level_granularity(LevelGranularity::Detailed)
                 )
                 .is_complete()
         );
         assert_eq!(
-            bifurcation.cell(Point::new(2, 0)).inferred,
-            InferredValue::Mine(DifficultyLevel::Bifurcation)
+            contradiction.cell(Point::new(2, 0)).inferred,
+            InferredValue::Mine(DifficultyLevel::Contradiction)
         );
         assert_eq!(
-            bifurcation
+            contradiction
                 .inference_stats()
-                .wave_count(DifficultyLevel::Bifurcation),
+                .wave_count(DifficultyLevel::Contradiction),
             1
         );
         assert_eq!(
-            bifurcation.inference_stats().peak_level(),
-            Some(DifficultyLevel::Bifurcation)
+            contradiction.inference_stats().peak_level(),
+            Some(DifficultyLevel::Contradiction)
         );
-        assert_all_invariants(&bifurcation);
+        assert_all_invariants(&contradiction);
 
         // True 4-clue deduction (`Complex` even under `LevelGranularity::Detailed`):
         // Hub `(2,1)=3` covers three disjoint `1`-pairs plus `(3,2)`, forcing `(3,2)=Safe`.

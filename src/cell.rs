@@ -115,10 +115,10 @@ pub(crate) mod api {
     ///
     /// Every cell inferred safe or mine is labeled with the [`DifficultyLevel`] that produced it
     /// (stored in [`InferredValue`] and tallied in [`InferenceStats`]). When
-    /// [`LevelGranularity::Fast`] is active (the default), complex multi-clue and bifurcation
+    /// [`LevelGranularity::Fast`] is active (the default), complex multi-clue and contradiction
     /// deductions are grouped under [`DifficultyLevel::Complex`]; [`LevelGranularity::Detailed`]
     /// further splits out 3-clue [`DifficultyLevel::TripleLinear`],
-    /// [`DifficultyLevel::TripleCoupled`], and 1-step [`DifficultyLevel::Bifurcation`] patterns
+    /// [`DifficultyLevel::TripleCoupled`], and 1-step [`DifficultyLevel::Contradiction`] patterns
     /// (along with any triggered `Basic`/`Pair` cascades).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u8)]
@@ -141,10 +141,10 @@ pub(crate) mod api {
         /// Partition-coupled global deductions that require combining total board `mine_count`
         /// with unsolved frontier partitions.
         MineCount = 6,
-        /// Deductions proved by 1-step human bifurcation: assuming the opposite value and
+        /// Deductions proved by 1-step contradiction: assuming the opposite value and
         /// propagating [`DifficultyLevel::Basic`] and [`DifficultyLevel::Pair`] hits a
         /// contradiction.
-        Bifurcation = 7,
+        Contradiction = 7,
         /// Deep multi-clue (4+ clues) deductions, as well as unsplit complex deductions under
         /// [`LevelGranularity::Fast`].
         Complex = 8,
@@ -159,7 +159,7 @@ pub(crate) mod api {
             Self::TripleLinear,
             Self::TripleCoupled,
             Self::MineCount,
-            Self::Bifurcation,
+            Self::Contradiction,
             Self::Complex,
         ];
 
@@ -178,9 +178,9 @@ pub(crate) mod api {
         /// [`DifficultyLevel::Complex`].
         ///
         /// Because [`DifficultyLevel::TripleLinear`], [`DifficultyLevel::TripleCoupled`],
-        /// [`DifficultyLevel::Bifurcation`], and 4+ clue [`DifficultyLevel::Complex`] patterns are
-        /// collapsed into a single tier, [`InferenceStats::difficulty_score`] is less accurate in
-        /// `Fast` mode (scoring `Complex` waves with a blended weight rather than per-tier
+        /// [`DifficultyLevel::Contradiction`], and 4+ clue [`DifficultyLevel::Complex`] patterns
+        /// are collapsed into a single tier, [`InferenceStats::difficulty_score`] is less accurate
+        /// in `Fast` mode (scoring `Complex` waves with a blended weight rather than per-tier
         /// weights).
         #[default]
         Fast,
@@ -298,18 +298,18 @@ pub(crate) mod api {
         /// - **`EndgameMineCount` (`200` base).**
         /// - **`TripleLinear` (`350` base):** adds `+125` for reduced clues and `+200` for
         ///   non-collinear T-shaped patterns (`675` when both).
-        /// - **`TripleCoupled` (`450`), `MineCount` (`500`), `Bifurcation` (`700`), `Complex`
+        /// - **`TripleCoupled` (`450`), `MineCount` (`500`), `Contradiction` (`700`), `Complex`
         ///   (`1200`):** scales upward (`+100` per extra cell above `2`, capped at `+1000`) when a
         ///   single wave resolves a long dependency chain.
         ///
         /// Each tier's normalized score contribution is also smoothly capped asymptotically
         /// (`cap * raw / (cap + raw)`, with `Pair: 6.0`, `EndgameMineCount: 2.0`,
-        /// `TripleLinear: 8.0`, `MineCount: 8.0`, `TripleCoupled: 16.0`, `Bifurcation: 18.0`,
+        /// `TripleLinear: 8.0`, `MineCount: 8.0`, `TripleCoupled: 16.0`, `Contradiction: 18.0`,
         /// `Complex`: uncapped) so repetitive lower-tier density cannot inflate a board into
         /// higher difficulty bands on its own.
         ///
         /// Under [`LevelGranularity::Fast`] (the default), `TripleLinear`, `TripleCoupled`,
-        /// `Bifurcation`, and 4+ clue `Complex` waves are grouped under
+        /// `Contradiction`, and 4+ clue `Complex` waves are grouped under
         /// [`DifficultyLevel::Complex`] with a blended `450` base effort. Use
         /// [`LevelGranularity::Detailed`] for full per-tier and pattern-adjusted scoring.
         ///
@@ -334,7 +334,7 @@ pub(crate) mod api {
         ///   easiest ~30% of Expert boards).
         /// - **Medium (`2.0..=6.0`):** moderate `Pair` / corner / hole / triangle density or
         ///   occasional `TripleLinear` / `EndgameMineCount` steps (Expert ~p30–p90).
-        /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `Bifurcation` / `MineCount`
+        /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `Contradiction` / `MineCount`
         ///   deductions (~90th–99.3rd percentile on Expert).
         /// - **Very Hard (`10.0..=16.0`):** multiple hard tiers or `Complex` multi-clue solves
         ///   (~99.3rd–99.98th percentile on Expert).

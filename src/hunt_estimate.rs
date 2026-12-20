@@ -16,7 +16,8 @@ use crate::{BoardConfig, DifficultyLevel, HuntCriteria, LevelGranularity, effort
 /// `h_board + h_cell * playable` no-guess survival fitted across `81..=2500` cells.
 ///
 /// Order of rates matches `DifficultyLevel::index()`:
-/// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Bifurcation, Complex]`.
+/// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Contradiction,
+/// Complex]`.
 #[derive(Clone, Copy)]
 struct CalibrationPoint {
     density: f64,
@@ -41,7 +42,7 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.0035,   // TripleLinear
             0.00002,  // TripleCoupled (rare prior)
             0.0680,   // MineCount
-            0.0002,   // Bifurcation
+            0.0002,   // Contradiction
             0.000005, // Complex (rare prior)
         ],
     },
@@ -57,7 +58,7 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.0176,  // TripleLinear
             0.00004, // TripleCoupled (rare prior)
             0.1411,  // MineCount
-            0.0018,  // Bifurcation
+            0.0018,  // Contradiction
             0.00004, // Complex
         ],
     },
@@ -73,7 +74,7 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.1358,   // TripleLinear
             0.00033,  // TripleCoupled
             0.3667,   // MineCount
-            0.0077,   // Bifurcation
+            0.0077,   // Contradiction
             0.000133, // Complex
         ],
     },
@@ -83,7 +84,7 @@ const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
 
 /// Sublinear area-scaling exponents per `DifficultyLevel` (matching empirical scaling across
 /// `81 -> 256 -> 480 -> 720 -> 2500` cells: `Basic`/`Pair` grow with frontier length `~A^0.75`,
-/// `Triple`/`Bifurcation`/`Complex` grow as `~A^0.50`, `MineCount` grows weakly as `~A^0.27`,
+/// `Triple`/`Contradiction`/`Complex` grow as `~A^0.50`, `MineCount` grows weakly as `~A^0.27`,
 /// and `EndgameMineCount` is at most once per board).
 const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
     0.78, // Basic
@@ -92,7 +93,7 @@ const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
     0.45, // TripleLinear
     0.50, // TripleCoupled
     0.34, // MineCount
-    0.40, // Bifurcation
+    0.40, // Contradiction
     0.50, // Complex
 ];
 
@@ -245,7 +246,7 @@ fn estimate_hunt_inner(
             }
             DifficultyLevel::EndgameMineCount => bernoulli_range_prob(lambda, min_w, max_w),
             DifficultyLevel::TripleLinear => neg_binom_range_prob(lambda, 0.14, min_w, max_w),
-            DifficultyLevel::Bifurcation => neg_binom_range_prob(lambda, 0.06, min_w, max_w),
+            DifficultyLevel::Contradiction => neg_binom_range_prob(lambda, 0.06, min_w, max_w),
             DifficultyLevel::MineCount => neg_binom_range_prob(lambda, 1.5, min_w, max_w),
             _ => poisson_range_prob(lambda, min_w, max_w),
         };
@@ -450,7 +451,7 @@ fn effective_wave_bounds(criteria: HuntCriteria, level: DifficultyLevel) -> (u32
         }
         DifficultyLevel::TripleLinear
         | DifficultyLevel::TripleCoupled
-        | DifficultyLevel::Bifurcation
+        | DifficultyLevel::Contradiction
         | DifficultyLevel::Complex => 1.2,
     };
 
@@ -643,7 +644,7 @@ fn effective_level_score_moments(level: DifficultyLevel, density: f64) -> (f64, 
             let stdev = 1.5 * effort::CHAIN_CELL_BONUS as f64;
             (mean, stdev * stdev)
         }
-        DifficultyLevel::Bifurcation => {
+        DifficultyLevel::Contradiction => {
             let mean = base + 1.5 * effort::CHAIN_CELL_BONUS as f64;
             let stdev = 2.0 * effort::CHAIN_CELL_BONUS as f64;
             (mean, stdev * stdev)
@@ -855,10 +856,10 @@ mod tests {
             .with_waves(DifficultyLevel::TripleLinear, 1..)
             .estimate_for(BoardConfig::EXPERT);
         let with_bif = HuntCriteria::no_guess()
-            .with_waves(DifficultyLevel::Bifurcation, 1..)
+            .with_waves(DifficultyLevel::Contradiction, 1..)
             .estimate_for(BoardConfig::EXPERT);
         let with_two_bif = HuntCriteria::no_guess()
-            .with_waves(DifficultyLevel::Bifurcation, 2..)
+            .with_waves(DifficultyLevel::Contradiction, 2..)
             .estimate_for(BoardConfig::EXPERT);
 
         assert!(base.expected_attempts() < with_mine_count.expected_attempts());

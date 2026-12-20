@@ -530,7 +530,7 @@ impl HuntCriteria {
         let detailed_levels = [
             DifficultyLevel::TripleLinear.index(),
             DifficultyLevel::TripleCoupled.index(),
-            DifficultyLevel::Bifurcation.index(),
+            DifficultyLevel::Contradiction.index(),
             DifficultyLevel::Complex.index(),
         ];
         while i < detailed_levels.len() {
@@ -2828,7 +2828,7 @@ mod tests {
         assert_eq!(wave_criteria.max_waves(DifficultyLevel::Basic), u32::MAX);
         assert_eq!(
             HuntCriteria::no_guess()
-                .with_waves(DifficultyLevel::Bifurcation, 1..)
+                .with_waves(DifficultyLevel::Contradiction, 1..)
                 .level_granularity(),
             LevelGranularity::Detailed
         );

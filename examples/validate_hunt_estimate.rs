@@ -10,7 +10,7 @@ const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("EndgameMineCount", DifficultyLevel::EndgameMineCount),
     ("TripleLinear", DifficultyLevel::TripleLinear),
     ("TripleCoupled", DifficultyLevel::TripleCoupled),
-    ("Bifurcation", DifficultyLevel::Bifurcation),
+    ("Contradiction", DifficultyLevel::Contradiction),
     ("MineCount", DifficultyLevel::MineCount),
     ("Complex", DifficultyLevel::Complex),
 ];
@@ -313,7 +313,7 @@ fn main() {
         );
     }
 
-    // Validation 4: Up to P99.9 score + required TripleLinear / Bifurcation / Complex
+    // Validation 4: Up to P99.9 score + required TripleLinear / Contradiction / Complex
     println!("\n=== Validation 4: Expert ..={p999:.2} (P99.9) + required hard tier ===");
     let triple_cnt = s_exp
         .ng_records
@@ -346,10 +346,10 @@ fn main() {
         det_us_exp,
     );
     report_comparison(
-        "Expert <=P99.9 + Bifurcation>=1",
+        "Expert <=P99.9 + Contradiction>=1",
         HuntCriteria::no_guess()
             .with_difficulty_score(..=p999)
-            .with_waves(DifficultyLevel::Bifurcation, 1..)
+            .with_waves(DifficultyLevel::Contradiction, 1..)
             .estimate_for(expert),
         bif_cnt / s_exp.attempts as f64,
         det_us_exp,

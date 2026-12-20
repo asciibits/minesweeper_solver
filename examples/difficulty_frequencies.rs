@@ -8,7 +8,7 @@ const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("EndgameMineCount", DifficultyLevel::EndgameMineCount),
     ("TripleLinear", DifficultyLevel::TripleLinear),
     ("TripleCoupled", DifficultyLevel::TripleCoupled),
-    ("Bifurcation", DifficultyLevel::Bifurcation),
+    ("Contradiction", DifficultyLevel::Contradiction),
     ("MineCount", DifficultyLevel::MineCount),
     ("Complex", DifficultyLevel::Complex),
 ];

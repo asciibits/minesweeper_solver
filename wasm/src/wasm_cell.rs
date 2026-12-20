@@ -135,8 +135,8 @@ pub enum DifficultyLevel {
     TripleCoupled = 5,
     /// Partition-coupled global `mine_count` deductions.
     MineCount = 6,
-    /// Deductions proved by 1-step human bifurcation.
-    Bifurcation = 7,
+    /// Deductions proved by 1-step contradiction.
+    Contradiction = 7,
     /// Deep multi-clue (4+ clues) deductions, or unsplit complex deductions under `Fast`.
     Complex = 8,
 }
@@ -149,7 +149,7 @@ impl From<CoreDifficultyLevel> for DifficultyLevel {
             CoreDifficultyLevel::EndgameMineCount => Self::EndgameMineCount,
             CoreDifficultyLevel::TripleLinear => Self::TripleLinear,
             CoreDifficultyLevel::TripleCoupled => Self::TripleCoupled,
-            CoreDifficultyLevel::Bifurcation => Self::Bifurcation,
+            CoreDifficultyLevel::Contradiction => Self::Contradiction,
             CoreDifficultyLevel::MineCount => Self::MineCount,
             CoreDifficultyLevel::Complex => Self::Complex,
             _ => Self::Complex,
@@ -165,7 +165,7 @@ impl From<DifficultyLevel> for CoreDifficultyLevel {
             DifficultyLevel::EndgameMineCount => Self::EndgameMineCount,
             DifficultyLevel::TripleLinear => Self::TripleLinear,
             DifficultyLevel::TripleCoupled => Self::TripleCoupled,
-            DifficultyLevel::Bifurcation => Self::Bifurcation,
+            DifficultyLevel::Contradiction => Self::Contradiction,
             DifficultyLevel::MineCount => Self::MineCount,
             DifficultyLevel::Complex => Self::Complex,
         }
@@ -178,7 +178,7 @@ impl From<DifficultyLevel> for CoreDifficultyLevel {
 pub enum LevelGranularity {
     /// Zero-cost difficulty attribution grouping higher deductions under `Complex`.
     Fast = 0,
-    /// Post-hoc classifies `TripleLinear`, `TripleCoupled`, and `Bifurcation` out of `Complex`.
+    /// Post-hoc classifies `TripleLinear`, `TripleCoupled`, and `Contradiction` out of `Complex`.
     Detailed = 1,
 }
 
