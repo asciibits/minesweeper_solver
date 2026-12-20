@@ -12,7 +12,7 @@ mod wasm_options;
 mod wasm_probability;
 mod wasm_utils;
 
-pub use wasm_board::Board;
+pub use wasm_board::{Board, BoardDifficulty};
 pub use wasm_cell::{
     BoardCell, Cell, CellKind, CellValue, DifficultyLevel, InferenceStats, InferredKind,
     InferredValue, LevelGranularity,
@@ -183,5 +183,34 @@ mod tests {
         custom.with_chord_strategy(ChordStrategy::Local);
         assert_eq!(custom.chord_strategy(), ChordStrategy::Local);
         assert!(!custom.include_mines());
+    }
+
+    #[test]
+    fn board_evaluate_difficulty_wasm() {
+        let dims = Dimensions::new(2, 2);
+        let board =
+            Board::from_points_with_walls(&dims, vec![Point::new(1, 1)], vec![Point::new(0, 1)])
+                .unwrap();
+        let eval = board
+            .evaluate_difficulty(&Point::new(0, 0))
+            .unwrap()
+            .expect("expected evaluation");
+        assert!(eval.guesses() > 0);
+        assert!(eval.difficulty_score() >= 0.0);
+        let _ = eval.peak_level();
+        let _ = eval.inference_stats();
+
+        assert!(
+            board
+                .evaluate_difficulty(&Point::new(1, 1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            board
+                .evaluate_difficulty(&Point::new(0, 1))
+                .unwrap()
+                .is_none()
+        );
     }
 }

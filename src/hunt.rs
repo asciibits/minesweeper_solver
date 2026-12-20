@@ -29,6 +29,183 @@ const PROGRESS_WORK_INTERVAL: u64 = 65_536;
 /// `best_so_far` board has been recorded yet.
 const FALLBACK_WARMUP_WORK: u64 = 16_384;
 
+/// Result of scoring a [`Board`] from a starting position using single-cell `easiest_hint`
+/// playthrough, matching [`HuntedBoard::difficulty_score`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoardDifficulty {
+    difficulty_score: f64,
+    guesses: u32,
+    inference_stats: InferenceStats,
+}
+
+impl BoardDifficulty {
+    /// Difficulty score. See [`InferenceStats::difficulty_score`].
+    #[inline]
+    pub const fn difficulty_score(&self) -> f64 {
+        self.difficulty_score
+    }
+
+    /// Number of guesses required when logical deductions stalled.
+    #[inline]
+    pub const fn guesses(&self) -> u32 {
+        self.guesses
+    }
+
+    /// Highest [`DifficultyLevel`] reached during the playthrough, if any.
+    #[inline]
+    pub fn peak_level(&self) -> Option<DifficultyLevel> {
+        self.inference_stats.peak_level()
+    }
+
+    /// Per-[`DifficultyLevel`] inference statistics recorded during the playthrough.
+    #[inline]
+    pub const fn inference_stats(&self) -> &InferenceStats {
+        &self.inference_stats
+    }
+}
+
+impl Board {
+    /// Evaluates the difficulty of this [`Board`] when played from `start` using single-cell
+    /// `easiest_hint` play (matching [`HuntedBoard::difficulty_score`]).
+    ///
+    /// Returns `None` if `start` is a mine or an interior wall. When logical deductions stall,
+    /// continues using the safest non-mine guess and reports the total in
+    /// [`BoardDifficulty::guesses`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start` lies outside `self.dimensions()`.
+    #[track_caller]
+    pub fn evaluate_difficulty(&self, start: Point) -> Option<BoardDifficulty> {
+        self.evaluate_difficulty_with_options(start, SolveOptions::new())
+    }
+
+    /// Like [`Board::evaluate_difficulty`], bounding solving to `timeout`.
+    ///
+    /// Returns `None` if `start` is a mine/wall or if `timeout` is exhausted before completion.
+    #[track_caller]
+    pub fn evaluate_difficulty_with_timeout(
+        &self,
+        start: Point,
+        timeout: Duration,
+    ) -> Option<BoardDifficulty> {
+        self.evaluate_difficulty_with_options(start, SolveOptions::new().with_max_duration(timeout))
+    }
+
+    /// Like [`Board::evaluate_difficulty`], governed by `options`.
+    ///
+    /// Returns `None` if `start` is a mine/wall or if `options`' budget is exhausted before
+    /// completion.
+    #[track_caller]
+    pub fn evaluate_difficulty_with_options(
+        &self,
+        start: Point,
+        options: SolveOptions,
+    ) -> Option<BoardDifficulty> {
+        let dims = self.dimensions();
+        assert!(
+            dims.contains(start),
+            "point ({}, {}) is out of bounds for {dims}",
+            start.x,
+            start.y
+        );
+        if self.is_mine(start) || self.is_wall(start) {
+            return None;
+        }
+
+        let mut budget = SolveBudget::from_options(options);
+        let mut game = Game::from_board(self.clone());
+        game.expand_points([start]);
+
+        let max_rounds = dims.area() as usize;
+        let mut single_cell_stats = InferenceStats::default();
+        let mut guesses = 0u32;
+        let mut scratch =
+            MineField::with_mine_count(BoardConfig::from_dimensions(dims, self.mine_count()));
+
+        for _ in 0..max_rounds {
+            if game.mine_field().is_won() {
+                let basic_stats = *game.mine_field().inference_stats();
+                let basic_idx = DifficultyLevel::Basic.index();
+                single_cell_stats.safe_by_level[basic_idx] = basic_stats.safe_by_level[basic_idx];
+                single_cell_stats.mine_by_level[basic_idx] = basic_stats.mine_by_level[basic_idx];
+                single_cell_stats.waves_by_level[basic_idx] = basic_stats.waves_by_level[basic_idx];
+                single_cell_stats.effort_by_level[basic_idx] =
+                    basic_stats.effort_by_level[basic_idx];
+                let difficulty_score = single_cell_stats.difficulty_score(dims.area());
+                return Some(BoardDifficulty {
+                    difficulty_score,
+                    guesses,
+                    inference_stats: single_cell_stats,
+                });
+            }
+            if budget.check_exhausted() {
+                return None;
+            }
+
+            if game.mine_field().has_inferred_safe_cells() {
+                if !game.expand_inferred_safe() {
+                    return None;
+                }
+                continue;
+            }
+
+            let (found_basic, interrupted) =
+                game.mine_field_mut().solve_basic_with_budget(&mut budget);
+            if interrupted {
+                return None;
+            }
+            if found_basic {
+                if !game.expand_inferred_safe() {
+                    return None;
+                }
+                continue;
+            }
+
+            let (hint_opt, step_effort) = game
+                .mine_field()
+                .easiest_hint_with_scratch_effort_and_budget(&mut scratch, &mut budget, |_| true);
+            if let Some(hint) = hint_opt {
+                match hint.kind {
+                    HintKind::Logical(level) => {
+                        single_cell_stats.record_safe(level);
+                        single_cell_stats.record_wave_effort(level, step_effort);
+                        game.expand_points([hint.point]);
+                    }
+                    HintKind::Probabilistic(_) => {
+                        guesses += 1;
+                        game.expand_points([hint.point]);
+                    }
+                }
+                continue;
+            }
+            if budget.check_exhausted() {
+                return None;
+            }
+
+            let (found_safe, prob_interrupted) = game
+                .mine_field_mut()
+                .calculate_probabilities_with_budget(LevelGranularity::Detailed, &mut budget);
+            if prob_interrupted {
+                return None;
+            }
+            if found_safe {
+                if !game.expand_inferred_safe() {
+                    return None;
+                }
+                continue;
+            }
+            let guess_pt = game
+                .mine_field()
+                .best_guess_fast_with_predicate(|pt| !game.board().is_mine(pt))?;
+            guesses += 1;
+            game.expand_points([guess_pt]);
+        }
+
+        None
+    }
+}
+
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
 ///
 /// Use [`HuntCriteria::no_guess`] to require boards that are completely solvable without guessing
@@ -3219,5 +3396,33 @@ mod tests {
             board.difficulty_score()
         );
         verify_no_guess_playable_human(&board);
+    }
+
+    #[test]
+    fn test_board_evaluate_difficulty_no_guess_guess_and_invalid_starts() {
+        // No-guess board matches HuntedBoard::difficulty_score exactly.
+        let criteria = HuntCriteria::no_guess().with_waves(DifficultyLevel::Pair, 1..);
+        let mut hunter = BoardHunter::new(BoardConfig::INTERMEDIATE, criteria);
+        let hunted = hunter.hunt(11u64).unwrap();
+        let start = hunted.start().expect("expected start point");
+        let eval = hunted
+            .board()
+            .evaluate_difficulty(start)
+            .expect("expected difficulty evaluation");
+        assert_eq!(eval.guesses(), 0);
+        assert_eq!(eval.difficulty_score(), hunted.difficulty_score());
+        assert_eq!(eval.peak_level(), hunted.inference_stats().peak_level());
+
+        // Guess-requiring board returns guesses > 0.
+        let guess_board = Board::from_spec("..\n.*");
+        let guess_eval = guess_board
+            .evaluate_difficulty(Point::new(0, 0))
+            .expect("expected guess evaluation");
+        assert!(guess_eval.guesses() > 0);
+
+        // Mine or wall start returns None.
+        let wall_board = Board::from_spec("@*\n..");
+        assert_eq!(wall_board.evaluate_difficulty(Point::new(0, 0)), None);
+        assert_eq!(wall_board.evaluate_difficulty(Point::new(1, 0)), None);
     }
 }

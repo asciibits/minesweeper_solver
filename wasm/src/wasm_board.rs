@@ -1,14 +1,47 @@
 use js_sys::Function;
 use minesweeper_solver::{
-    Board as CoreBoard, Point as CorePoint, StartConstraint as CoreStartConstraint,
+    Board as CoreBoard, BoardDifficulty as CoreBoardDifficulty, Point as CorePoint,
+    StartConstraint as CoreStartConstraint,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::{
+    wasm_cell::{DifficultyLevel, InferenceStats},
     wasm_game::Game,
     wasm_grid::{BoardConfig, Dimensions, Point},
-    wasm_utils::{buffered_entropy_from_js, to_js_err},
+    wasm_options::SolveOptions,
+    wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
 };
+
+/// Result of scoring a [`Board`] from a starting position using single-cell `easiest_hint` play.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoardDifficulty {
+    inner: CoreBoardDifficulty,
+}
+
+#[wasm_bindgen]
+impl BoardDifficulty {
+    /// Difficulty score matching `HuntedBoard.difficulty_score()`.
+    pub fn difficulty_score(&self) -> f64 {
+        self.inner.difficulty_score()
+    }
+
+    /// Number of guesses required when logical deductions stalled.
+    pub fn guesses(&self) -> u32 {
+        self.inner.guesses()
+    }
+
+    /// Highest `DifficultyLevel` reached during the playthrough, or `undefined`.
+    pub fn peak_level(&self) -> Option<DifficultyLevel> {
+        self.inner.peak_level().map(Into::into)
+    }
+
+    /// Per-level inference statistics recorded during the playthrough.
+    pub fn inference_stats(&self) -> InferenceStats {
+        (*self.inner.inference_stats()).into()
+    }
+}
 
 /// Generates `#[wasm_bindgen]` `Board` read methods on `$ty`.
 macro_rules! impl_board_read_methods {
@@ -233,6 +266,64 @@ impl Board {
         Game {
             inner: self.inner.into_game(),
         }
+    }
+
+    /// Evaluates the difficulty of this [`Board`] from `start` using single-cell `easiest_hint`
+    /// play (matching `HuntedBoard.difficulty_score()`).
+    ///
+    /// Returns `undefined` if `start` is a mine or interior wall. When logical deductions stall,
+    /// continues using the safest non-mine guess and reports the count in `guesses()`.
+    pub fn evaluate_difficulty(&self, start: &Point) -> Result<Option<BoardDifficulty>, JsError> {
+        let pt = CorePoint::from(start);
+        let dims = self.inner.dimensions();
+        if !dims.contains(pt) {
+            return Err(JsError::new(&format!(
+                "Coordinates {pt} are outside the board ({dims})"
+            )));
+        }
+        Ok(self
+            .inner
+            .evaluate_difficulty(pt)
+            .map(|inner| BoardDifficulty { inner }))
+    }
+
+    /// Like `evaluate_difficulty`, bounding solving to `timeout_ms` milliseconds.
+    pub fn evaluate_difficulty_with_timeout(
+        &self,
+        start: &Point,
+        timeout_ms: f64,
+    ) -> Result<Option<BoardDifficulty>, JsError> {
+        let pt = CorePoint::from(start);
+        let dims = self.inner.dimensions();
+        if !dims.contains(pt) {
+            return Err(JsError::new(&format!(
+                "Coordinates {pt} are outside the board ({dims})"
+            )));
+        }
+        let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+        Ok(self
+            .inner
+            .evaluate_difficulty_with_timeout(pt, dur)
+            .map(|inner| BoardDifficulty { inner }))
+    }
+
+    /// Like `evaluate_difficulty`, governed by `options`.
+    pub fn evaluate_difficulty_with_options(
+        &self,
+        start: &Point,
+        options: &SolveOptions,
+    ) -> Result<Option<BoardDifficulty>, JsError> {
+        let pt = CorePoint::from(start);
+        let dims = self.inner.dimensions();
+        if !dims.contains(pt) {
+            return Err(JsError::new(&format!(
+                "Coordinates {pt} are outside the board ({dims})"
+            )));
+        }
+        Ok(self
+            .inner
+            .evaluate_difficulty_with_options(pt, options.inner)
+            .map(|inner| BoardDifficulty { inner }))
     }
 
     /// Formats the ground-truth board as an ASCII spec string.

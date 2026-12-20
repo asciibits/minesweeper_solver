@@ -88,7 +88,9 @@ pub use cell::api::{
 };
 pub use game::Game;
 pub use grid::{BoardConfig, Dimensions, Point};
-pub use hunt::{BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntedBoard};
+pub use hunt::{
+    BoardDifficulty, BoardHunter, HuntCriteria, HuntOutcome, HuntProgress, HuntStart, HuntedBoard,
+};
 pub use hunt_estimate::HuntEstimate;
 pub use metrics::{AggregatedMetrics, Metrics};
 pub use mine_field::{ChordStrategy, Hint, HintKind, HintOptions, MineField};
