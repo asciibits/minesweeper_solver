@@ -1122,6 +1122,12 @@ mod imp {
 
         /// Returns `0` when metrics collection is disabled.
         #[inline(always)]
+        pub fn incomplete(&self) -> u64 {
+            0
+        }
+
+        /// Returns `0` when metrics collection is disabled.
+        #[inline(always)]
         pub fn losses(&self) -> u64 {
             0
         }

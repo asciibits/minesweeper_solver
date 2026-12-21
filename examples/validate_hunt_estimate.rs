@@ -10,8 +10,8 @@ const LEVELS: [(&str, DifficultyLevel); 8] = [
     ("EndgameMineCount", DifficultyLevel::EndgameMineCount),
     ("TripleLinear", DifficultyLevel::TripleLinear),
     ("TripleCoupled", DifficultyLevel::TripleCoupled),
-    ("Contradiction", DifficultyLevel::Contradiction),
     ("MineCount", DifficultyLevel::MineCount),
+    ("Contradiction", DifficultyLevel::Contradiction),
     ("Complex", DifficultyLevel::Complex),
 ];
 
@@ -320,10 +320,10 @@ fn main() {
         .iter()
         .filter(|(sc, w)| *sc <= p999 && (w[3] > 0 || w[4] > 0))
         .count() as f64;
-    let bif_cnt = s_exp
+    let contra_cnt = s_exp
         .ng_records
         .iter()
-        .filter(|(sc, w)| *sc <= p999 && w[5] > 0)
+        .filter(|(sc, w)| *sc <= p999 && w[6] > 0)
         .count() as f64;
     let complex_cnt = s_exp
         .ng_records
@@ -351,7 +351,7 @@ fn main() {
             .with_difficulty_score(..=p999)
             .with_waves(DifficultyLevel::Contradiction, 1..)
             .estimate_for(expert),
-        bif_cnt / s_exp.attempts as f64,
+        contra_cnt / s_exp.attempts as f64,
         det_us_exp,
     );
     report_comparison(

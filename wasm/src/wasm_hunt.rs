@@ -161,9 +161,8 @@ impl HuntCriteria {
 
     /// Sets inclusive `[min, max]` difficulty score bounds (`undefined` = unbounded).
     ///
-    /// Typical Expert (`30x16/99`) no-guess scores: median `3.53`, p90 `7.04`, p99 `10.79`.
-    /// Rule-of-thumb bands: Easy `0..=2.0`, Medium `2.0..=6.0`, Hard `6.0..=10.0`, Very Hard
-    /// `10.0..=16.0`, Insane `>= 16.0`.
+    /// Typical Expert (`30x16/99`) no-guess scores: median `3.28`, p90 `5.67`, p99 `8.48`.
+    /// Rule-of-thumb bands: Easy `0–2`, Medium `2–6`, Hard `6–10`, Very Hard `10–16`, Insane `16+`.
     pub fn with_difficulty_score(&mut self, min: Option<f64>, max: Option<f64>) {
         self.inner = self.inner.with_difficulty_score(f64_range(min, max));
     }
@@ -259,7 +258,7 @@ impl HuntCriteria {
 
 impl Default for HuntCriteria {
     fn default() -> Self {
-        Self::new()
+        Self::no_guess()
     }
 }
 
@@ -501,7 +500,7 @@ impl HuntOutcome {
     }
 }
 
-/// Reusable board hunter backed by [`CoreBoardHunter`].
+/// Reusable board hunter that searches random boards matching `HuntCriteria`.
 #[wasm_bindgen]
 pub struct BoardHunter {
     inner: CoreBoardHunter,

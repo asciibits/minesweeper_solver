@@ -84,7 +84,7 @@ const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
 
 /// Sublinear area-scaling exponents per `DifficultyLevel` (matching empirical scaling across
 /// `81 -> 256 -> 480 -> 720 -> 2500` cells: `Basic`/`Pair` grow with frontier length `~A^0.75`,
-/// `Triple`/`Contradiction`/`Complex` grow as `~A^0.50`, `MineCount` grows weakly as `~A^0.27`,
+/// `Triple`/`Contradiction`/`Complex` grow as `~A^0.50`, `MineCount` grows weakly as `~A^0.34`,
 /// and `EndgameMineCount` is at most once per board).
 const LEVEL_AREA_EXPONENTS: [f64; DifficultyLevel::COUNT] = [
     0.78, // Basic
@@ -622,7 +622,7 @@ fn effective_level_score_moments(level: DifficultyLevel, density: f64) -> (f64, 
     match level {
         DifficultyLevel::Basic => (0.0, 0.0),
         DifficultyLevel::Pair => {
-            // Corners, reductions, triangles, and holes raise mean Pair effort ~1.22..1.33x.
+            // Corners, reductions, triangles, and holes raise mean Pair effort ~1.27..1.33x.
             let mean = base
                 + (0.20 + 0.15 * density_t) * effort::PAIR_REDUCED_BONUS as f64
                 + 0.25 * effort::PAIR_CORNER_BONUS as f64

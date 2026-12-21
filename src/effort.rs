@@ -22,8 +22,8 @@ pub(crate) const PAIR_BASE: u64 = 100;
 pub(crate) const ENDGAME_MINE_COUNT_BASE: u64 = 200;
 pub(crate) const TRIPLE_LINEAR_BASE: u64 = 350;
 pub(crate) const TRIPLE_COUPLED_BASE: u64 = 450;
-pub(crate) const CONTRADICTION_BASE: u64 = 700;
 pub(crate) const MINE_COUNT_BASE: u64 = 500;
+pub(crate) const CONTRADICTION_BASE: u64 = 700;
 pub(crate) const COMPLEX_BASE: u64 = 1200;
 
 /// Blended base effort assigned to non-`Basic`/`Pair` waves under `LevelGranularity::Fast`.
@@ -64,7 +64,7 @@ pub(crate) const TRIPLE_LINEAR_REDUCED_BONUS: u64 = 125;
 pub(crate) const TRIPLE_LINEAR_NON_COLLINEAR_BONUS: u64 = 200;
 
 // ---------------------------------------------------------------------------
-// Multi-cell dependency chain modifiers (TripleCoupled, Contradiction, MineCount, Complex)
+// Multi-cell dependency chain modifiers (TripleCoupled, MineCount, Contradiction, Complex)
 // ---------------------------------------------------------------------------
 
 /// Minimum resolved cells in a single wave before chain bonuses begin accruing.
@@ -76,11 +76,11 @@ pub(crate) const CHAIN_MAX_EXTRA_CELLS: usize = 10;
 /// Bonus hundredths added per extra resolved cell in a multi-cell dependency wave.
 pub(crate) const CHAIN_CELL_BONUS: u64 = 100;
 
-/// Multiplier on `sqrt(playable_cells)` used to normalize raw `effort_hundredths` into
+/// Multiplier on `sqrt(playable_cells)` used to normalize per-level wave `effort_by_level` into
 /// [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score).
 ///
 /// Anchored so Expert (`30×16/99`) aligns `0..=2 / 2..=6 / 6..=10 / 10..=16 / >= 16` with
-/// empirical percentiles (`P50 ≈ 2.0`, `P95 ≈ 5.9`, `P99 ≈ 8.4`, `P99.99 ≈ 16.4`, `P99.999 ≈ 20`).
+/// empirical percentiles (`P50 ≈ 3.28`, `P95 ≈ 6.56`, `P99 ≈ 8.48`, `P99.99 ≈ 14.43`).
 pub(crate) const SQRT_DIVISOR_SCALE: f64 = 20.0;
 
 /// Maximum normalized [`InferenceStats::difficulty_score`](crate::InferenceStats::difficulty_score)
@@ -94,8 +94,8 @@ pub(crate) const fn level_score_cap(level: DifficultyLevel) -> f64 {
         DifficultyLevel::EndgameMineCount => 2.0,
         DifficultyLevel::TripleLinear => 8.0,
         DifficultyLevel::TripleCoupled => 16.0,
-        DifficultyLevel::Contradiction => 18.0,
         DifficultyLevel::MineCount => 8.0,
+        DifficultyLevel::Contradiction => 18.0,
         DifficultyLevel::Complex => f64::INFINITY,
     }
 }
@@ -143,8 +143,8 @@ pub(crate) const fn base_wave_effort(level: DifficultyLevel) -> u64 {
         DifficultyLevel::EndgameMineCount => ENDGAME_MINE_COUNT_BASE,
         DifficultyLevel::TripleLinear => TRIPLE_LINEAR_BASE,
         DifficultyLevel::TripleCoupled => TRIPLE_COUPLED_BASE,
-        DifficultyLevel::Contradiction => CONTRADICTION_BASE,
         DifficultyLevel::MineCount => MINE_COUNT_BASE,
+        DifficultyLevel::Contradiction => CONTRADICTION_BASE,
         DifficultyLevel::Complex => COMPLEX_BASE,
     }
 }
@@ -232,8 +232,8 @@ pub(crate) fn wave_effort(
     if matches!(
         level,
         DifficultyLevel::TripleCoupled
-            | DifficultyLevel::Contradiction
             | DifficultyLevel::MineCount
+            | DifficultyLevel::Contradiction
             | DifficultyLevel::Complex
     ) {
         max_pattern_effort + chain_effort_bonus(committed_count)

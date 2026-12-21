@@ -29,8 +29,8 @@ const PROGRESS_WORK_INTERVAL: u64 = 65_536;
 /// `best_so_far` board has been recorded yet.
 const FALLBACK_WARMUP_WORK: u64 = 16_384;
 
-/// Result of scoring a [`Board`] from a starting position using single-cell `easiest_hint`
-/// playthrough, matching [`HuntedBoard::difficulty_score`].
+/// Result of scoring a [`Board`] from a starting position by opening the simplest logical move at
+/// each step, matching [`HuntedBoard::difficulty_score`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardDifficulty {
     difficulty_score: f64,
@@ -65,8 +65,8 @@ impl BoardDifficulty {
 }
 
 impl Board {
-    /// Evaluates the difficulty of this [`Board`] when played from `start` using single-cell
-    /// `easiest_hint` play (matching [`HuntedBoard::difficulty_score`]).
+    /// Evaluates the difficulty of this [`Board`] when played from `start` by opening the simplest
+    /// logical move at each step (matching [`HuntedBoard::difficulty_score`]).
     ///
     /// Returns `None` if `start` is a mine or an interior wall. When logical deductions stall,
     /// continues using the safest non-mine guess and reports the total in
@@ -118,92 +118,28 @@ impl Board {
         game.expand_points([start]);
 
         let max_rounds = dims.area() as usize;
-        let mut single_cell_stats = InferenceStats::default();
-        let mut guesses = 0u32;
-        let mut scratch =
-            MineField::with_mine_count(BoardConfig::from_dimensions(dims, self.mine_count()));
-
-        for _ in 0..max_rounds {
-            if game.mine_field().is_won() {
-                let basic_stats = *game.mine_field().inference_stats();
-                let basic_idx = DifficultyLevel::Basic.index();
-                single_cell_stats.safe_by_level[basic_idx] = basic_stats.safe_by_level[basic_idx];
-                single_cell_stats.mine_by_level[basic_idx] = basic_stats.mine_by_level[basic_idx];
-                single_cell_stats.waves_by_level[basic_idx] = basic_stats.waves_by_level[basic_idx];
-                single_cell_stats.effort_by_level[basic_idx] =
-                    basic_stats.effort_by_level[basic_idx];
-                let difficulty_score = single_cell_stats.difficulty_score(dims.area());
-                return Some(BoardDifficulty {
-                    difficulty_score,
-                    guesses,
-                    inference_stats: single_cell_stats,
-                });
-            }
-            if budget.check_exhausted() {
-                return None;
-            }
-
-            if game.mine_field().has_inferred_safe_cells() {
-                if !game.expand_inferred_safe() {
-                    return None;
-                }
-                continue;
-            }
-
-            let (found_basic, interrupted) =
-                game.mine_field_mut().solve_basic_with_budget(&mut budget);
-            if interrupted {
-                return None;
-            }
-            if found_basic {
-                if !game.expand_inferred_safe() {
-                    return None;
-                }
-                continue;
-            }
-
-            let (hint_opt, step_effort) = game
-                .mine_field()
-                .easiest_hint_with_scratch_effort_and_budget(&mut scratch, &mut budget, |_| true);
-            if let Some(hint) = hint_opt {
-                match hint.kind {
-                    HintKind::Logical(level) => {
-                        single_cell_stats.record_safe(level);
-                        single_cell_stats.record_wave_effort(level, step_effort);
-                        game.expand_points([hint.point]);
-                    }
-                    HintKind::Probabilistic(_) => {
-                        guesses += 1;
-                        game.expand_points([hint.point]);
-                    }
-                }
-                continue;
-            }
-            if budget.check_exhausted() {
-                return None;
-            }
-
-            let (found_safe, prob_interrupted) = game
-                .mine_field_mut()
-                .calculate_probabilities_with_budget(LevelGranularity::Detailed, &mut budget);
-            if prob_interrupted {
-                return None;
-            }
-            if found_safe {
-                if !game.expand_inferred_safe() {
-                    return None;
-                }
-                continue;
-            }
-            let guess_pt = game
-                .mine_field()
-                .best_guess_fast_with_predicate(|pt| !game.board().is_mine(pt))?;
-            guesses += 1;
-            game.expand_points([guess_pt]);
+        match run_human_playthrough(&mut game, max_rounds, u32::MAX, &mut budget) {
+            PlaythroughResult::Won { stats, guesses } => Some(BoardDifficulty {
+                difficulty_score: stats.difficulty_score(dims.area()),
+                guesses,
+                inference_stats: stats,
+            }),
+            PlaythroughResult::Stalled { .. } | PlaythroughResult::Interrupted => None,
         }
-
-        None
     }
+}
+
+/// How [`BoardHunter`] chooses and constrains the starting cell of each candidate board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HuntStart {
+    /// Picks a random cell for each candidate and guarantees its 3×3 neighborhood is mine-free.
+    #[default]
+    RandomZeroRegion,
+    /// Picks a random cell for each candidate and guarantees that cell is mine-free.
+    RandomSafeCell,
+    /// Uses a fixed [`StartConstraint`] (`ZeroRegion(Point)`, `SafeCell(Point)`, or
+    /// `Unconstrained`).
+    Fixed(StartConstraint),
 }
 
 /// Qualification criteria checked when hunting for candidate Minesweeper boards.
@@ -254,20 +190,6 @@ impl Board {
 /// assert_eq!(criteria.min_waves(DifficultyLevel::Pair), 2);
 /// assert_eq!(criteria.max_waves(DifficultyLevel::Complex), 1);
 /// ```
-/// How [`BoardHunter`] chooses and constrains the starting cell of each candidate board.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HuntStart {
-    /// Picks a random cell for each candidate and guarantees its 3×3 neighborhood is mine-free.
-    #[default]
-    RandomZeroRegion,
-    /// Picks a random cell for each candidate and guarantees that cell is mine-free.
-    RandomSafeCell,
-    /// Uses a fixed [`StartConstraint`] (`ZeroRegion(Point)`, `SafeCell(Point)`, or
-    /// `Unconstrained`).
-    Fixed(StartConstraint),
-}
-
-/// Criteria controlling which boards [`BoardHunter`] accepts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 #[must_use]
@@ -444,8 +366,8 @@ impl HuntCriteria {
 
     /// Requires the board's [`InferenceStats::difficulty_score`] to fall within `range`.
     ///
-    /// Typical no-guess means/p90s under [`LevelGranularity::Detailed`] are `0.73 / 2.99` on
-    /// Beginner (`9×9/10`), `1.24 / 3.23` on Intermediate (`16×16/40`), and `3.58 / 6.05` on
+    /// Typical no-guess means/p90s under [`LevelGranularity::Detailed`] are `0.69 / 2.62` on
+    /// Beginner (`9×9/10`), `1.18 / 3.06` on Intermediate (`16×16/40`), and `3.45 / 5.67` on
     /// Expert (`30×16/99`). As a general guide: **Easy** `0.0..=2.0`, **Medium** `2.0..=6.0`,
     /// **Hard** `6.0..=10.0`, **Very Hard** `10.0..=16.0`, **Insane** `>= 16.0` (see
     /// [`InferenceStats::difficulty_score`] for full weights and percentiles; use
@@ -792,8 +714,8 @@ impl HuntedBoard {
         self.attempts
     }
 
-    /// Number of guesses required while solving this board from [`Self::start`] using optimal
-    /// hinted play ([`Game::hint`]).
+    /// Number of guesses required while solving this board from [`Self::start`] by picking the
+    /// safest non-mine cell whenever logic stalls.
     #[inline]
     pub const fn guesses(&self) -> u32 {
         self.guesses
@@ -1381,9 +1303,18 @@ impl BoardHunter {
                 .reset_board_only(self.mine_count(), start_constraint, || entropy.next_u64())?;
             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
-            if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
+            let can_use_trap_filter = !matches!(
+                self.criteria.start,
+                HuntStart::RandomSafeCell | HuntStart::Fixed(StartConstraint::SafeCell(_))
+            );
+            if self.criteria.max_guesses == 0
+                && can_use_trap_filter
+                && self.game.board().has_unavoidable_guess()
+            {
                 continue;
             }
+            // Disable early rejection once warmup elapses with no fallback yet, guaranteeing we
+            // evaluate at least one candidate to completion for `best_so_far`.
             let allow_early_exit = best.is_some()
                 || best_fallback.is_some()
                 || budget.work_used() < FALLBACK_WARMUP_WORK;
@@ -1521,7 +1452,7 @@ impl BoardHunter {
                                         .limits(),
                                 });
                             }
-                            HumanVerify::Rejected(human_stats) => {
+                            HumanVerify::Rejected(human_stats, human_guesses) => {
                                 if best.is_none()
                                     && record_near_miss(
                                         &mut best_fallback,
@@ -1535,7 +1466,7 @@ impl BoardHunter {
                                         true,
                                         prefer_higher,
                                         human_stats,
-                                        guesses,
+                                        human_guesses,
                                         playable_cells,
                                         &mut budget,
                                     )?
@@ -1840,7 +1771,14 @@ impl BoardHunter {
             // Charge one DFS-step equivalent per candidate attempt for board reset + initial open.
             budget.consume_work(CANDIDATE_ATTEMPT_WORK);
 
-            if self.criteria.max_guesses == 0 && self.game.board().has_unavoidable_guess() {
+            let can_use_trap_filter = !matches!(
+                self.criteria.start,
+                HuntStart::RandomSafeCell | HuntStart::Fixed(StartConstraint::SafeCell(_))
+            );
+            if self.criteria.max_guesses == 0
+                && can_use_trap_filter
+                && self.game.board().has_unavoidable_guess()
+            {
                 continue;
             }
             let allow_early_exit =
@@ -1915,7 +1853,7 @@ impl BoardHunter {
                                         .limits(),
                                 });
                             }
-                            HumanVerify::Rejected(human_stats) => {
+                            HumanVerify::Rejected(human_stats, human_guesses) => {
                                 if record_near_miss(
                                     &mut best_fallback,
                                     &mut has_new_best,
@@ -1928,7 +1866,7 @@ impl BoardHunter {
                                     true,
                                     prefer_higher,
                                     human_stats,
-                                    guesses,
+                                    human_guesses,
                                     playable_cells,
                                     &mut budget,
                                 )? {
@@ -2131,9 +2069,126 @@ impl HuntCriteria {
     }
 }
 
+enum PlaythroughResult {
+    Won { stats: InferenceStats, guesses: u32 },
+    Stalled { stats: InferenceStats, guesses: u32 },
+    Interrupted,
+}
+
+/// Plays `game` from its current state using `Basic` draining and single-cell cheapest-move
+/// stepping, falling back to `calculate_probabilities_with_budget` + `best_guess_fast` when logic
+/// stalls (up to `max_guesses`).
+fn run_human_playthrough(
+    game: &mut Game,
+    max_rounds: usize,
+    max_guesses: u32,
+    budget: &mut SolveBudget,
+) -> PlaythroughResult {
+    let mut single_cell_stats = InferenceStats::default();
+    let mut guesses = 0u32;
+    let mut scratch = MineField::with_mine_count(BoardConfig::from_dimensions(
+        game.board().dimensions(),
+        game.board().mine_count(),
+    ));
+
+    for _ in 0..max_rounds {
+        if game.mine_field().is_won() {
+            // `game.mine_field()` only ever runs `solve_basic_with_budget`, so its Basic bucket
+            // holds all Basic deductions made across the playthrough.
+            let basic_stats = *game.mine_field().inference_stats();
+            let basic_idx = DifficultyLevel::Basic.index();
+            single_cell_stats.safe_by_level[basic_idx] = basic_stats.safe_by_level[basic_idx];
+            single_cell_stats.mine_by_level[basic_idx] = basic_stats.mine_by_level[basic_idx];
+            single_cell_stats.waves_by_level[basic_idx] = basic_stats.waves_by_level[basic_idx];
+            single_cell_stats.effort_by_level[basic_idx] = basic_stats.effort_by_level[basic_idx];
+            return PlaythroughResult::Won {
+                stats: single_cell_stats,
+                guesses,
+            };
+        }
+        if budget.check_exhausted() {
+            return PlaythroughResult::Interrupted;
+        }
+
+        if game.mine_field().has_inferred_safe_cells() {
+            if !game.expand_inferred_safe() {
+                return PlaythroughResult::Stalled {
+                    stats: single_cell_stats,
+                    guesses,
+                };
+            }
+            continue;
+        }
+
+        let (found_basic, interrupted) = game.mine_field_mut().solve_basic_with_budget(budget);
+        if interrupted {
+            return PlaythroughResult::Interrupted;
+        }
+        if found_basic {
+            if !game.expand_inferred_safe() {
+                return PlaythroughResult::Stalled {
+                    stats: single_cell_stats,
+                    guesses,
+                };
+            }
+            continue;
+        }
+
+        let (hint_opt, step_effort) = game
+            .mine_field()
+            .easiest_hint_with_scratch_effort_and_budget(&mut scratch, budget, |_| true);
+        if let Some(hint) = hint_opt {
+            if let HintKind::Logical(level) = hint.kind {
+                single_cell_stats.record_safe(level);
+                single_cell_stats.record_wave_effort(level, step_effort);
+                game.expand_points([hint.point]);
+            }
+            continue;
+        }
+        if budget.check_exhausted() {
+            return PlaythroughResult::Interrupted;
+        }
+        if guesses >= max_guesses {
+            return PlaythroughResult::Stalled {
+                stats: single_cell_stats,
+                guesses,
+            };
+        }
+
+        let (found_safe, prob_interrupted) = game
+            .mine_field_mut()
+            .calculate_probabilities_with_budget(LevelGranularity::Detailed, budget);
+        if prob_interrupted {
+            return PlaythroughResult::Interrupted;
+        }
+        if found_safe {
+            if !game.expand_inferred_safe() {
+                return PlaythroughResult::Stalled {
+                    stats: single_cell_stats,
+                    guesses,
+                };
+            }
+            continue;
+        }
+        let Some(guess_pt) = game.fast_safe_guess() else {
+            return PlaythroughResult::Stalled {
+                stats: single_cell_stats,
+                guesses,
+            };
+        };
+        guesses += 1;
+        game.expand_points([guess_pt]);
+    }
+
+    PlaythroughResult::Stalled {
+        stats: single_cell_stats,
+        guesses,
+    }
+}
+
 enum HumanVerify {
     Qualified(InferenceStats),
-    Rejected(InferenceStats),
+    Rejected(InferenceStats, u32),
     Interrupted,
 }
 
@@ -2149,9 +2204,8 @@ fn human_play_matches_criteria(
 }
 
 /// Verifies that `game`'s current board still satisfies `criteria`'s difficulty bottlenecks when
-/// played in single-cell `easiest_hint` human order (draining confluent `Basic` steps cleanly and
-/// revealing one `easiest_hint` cell per higher-tier step), returning the `easiest_hint`-derived
-/// [`InferenceStats`].
+/// played in single-cell cheapest-move order (draining confluent `Basic` steps cleanly and
+/// revealing one cell per higher-tier step), returning the resulting [`InferenceStats`].
 fn verify_human_playthrough(
     game: &mut Game,
     start: Option<Point>,
@@ -2165,85 +2219,19 @@ fn verify_human_playthrough(
         game.expand_points([start]);
     }
 
-    let mut single_cell_stats = InferenceStats::default();
-    let mut human_guesses = 0u32;
-    let mut scratch = MineField::with_mine_count(BoardConfig::from_dimensions(
-        game.board().dimensions(),
-        game.board().mine_count(),
-    ));
-
-    for _ in 0..max_rounds {
-        if game.mine_field().is_won() {
-            let basic_stats = *game.mine_field().inference_stats();
-            let basic_idx = DifficultyLevel::Basic.index();
-            single_cell_stats.safe_by_level[basic_idx] = basic_stats.safe_by_level[basic_idx];
-            single_cell_stats.mine_by_level[basic_idx] = basic_stats.mine_by_level[basic_idx];
-            single_cell_stats.waves_by_level[basic_idx] = basic_stats.waves_by_level[basic_idx];
-            single_cell_stats.effort_by_level[basic_idx] = basic_stats.effort_by_level[basic_idx];
-
-            return Ok(
-                if human_play_matches_criteria(
-                    criteria,
-                    &single_cell_stats,
-                    human_guesses,
-                    playable_cells,
-                ) {
-                    HumanVerify::Qualified(single_cell_stats)
+    Ok(
+        match run_human_playthrough(game, max_rounds, criteria.max_guesses, budget) {
+            PlaythroughResult::Won { stats, guesses } => {
+                if human_play_matches_criteria(criteria, &stats, guesses, playable_cells) {
+                    HumanVerify::Qualified(stats)
                 } else {
-                    HumanVerify::Rejected(single_cell_stats)
-                },
-            );
-        }
-        if budget.check_exhausted() {
-            return Ok(HumanVerify::Interrupted);
-        }
-
-        if game.mine_field().has_inferred_safe_cells() {
-            if !game.expand_inferred_safe() {
-                return Ok(HumanVerify::Rejected(single_cell_stats));
-            }
-            continue;
-        }
-
-        let (found_basic, interrupted) = game.mine_field_mut().solve_basic_with_budget(budget);
-        if interrupted {
-            return Ok(HumanVerify::Interrupted);
-        }
-        if found_basic {
-            if !game.expand_inferred_safe() {
-                return Ok(HumanVerify::Rejected(single_cell_stats));
-            }
-            continue;
-        }
-
-        let (Some(hint), step_effort) = game
-            .mine_field()
-            .easiest_hint_with_scratch_effort_and_budget(&mut scratch, budget, |_| true)
-        else {
-            return Ok(if budget.check_exhausted() {
-                HumanVerify::Interrupted
-            } else {
-                HumanVerify::Rejected(single_cell_stats)
-            });
-        };
-
-        match hint.kind {
-            HintKind::Logical(level) => {
-                single_cell_stats.record_safe(level);
-                single_cell_stats.record_wave_effort(level, step_effort);
-                game.expand_points([hint.point]);
-            }
-            HintKind::Probabilistic(_) => {
-                human_guesses += 1;
-                if human_guesses > criteria.max_guesses || game.board().is_mine(hint.point) {
-                    return Ok(HumanVerify::Rejected(single_cell_stats));
+                    HumanVerify::Rejected(stats, guesses)
                 }
-                game.expand_points([hint.point]);
             }
-        }
-    }
-
-    Ok(HumanVerify::Rejected(single_cell_stats))
+            PlaythroughResult::Stalled { stats, guesses } => HumanVerify::Rejected(stats, guesses),
+            PlaythroughResult::Interrupted => HumanVerify::Interrupted,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2282,7 +2270,7 @@ fn record_near_miss(
         && !budget.check_exhausted()
     {
         match verify_human_playthrough(game, start, max_rounds, criteria, playable_cells, budget)? {
-            HumanVerify::Qualified(s) | HumanVerify::Rejected(s) => s,
+            HumanVerify::Qualified(s) | HumanVerify::Rejected(s, _) => s,
             HumanVerify::Interrupted => return Ok(true),
         }
     } else if granularity == LevelGranularity::Fast && !budget.check_exhausted() {

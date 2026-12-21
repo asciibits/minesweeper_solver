@@ -68,8 +68,23 @@ impl From<SolveLimits> for SolveOptions {
     }
 }
 
-/// Execution options governing solver depth, early exit, difficulty attribution, and resource
-/// budgets.
+/// Configuration and execution budgets for bounded [`MineField`] solver calls.
+///
+/// Combines the solver pass cap ([`SolveOptions::with_solve_depth`]), wall-clock timeouts
+/// ([`SolveOptions::with_max_duration`]), deterministic algorithmic work limits
+/// ([`SolveOptions::with_max_work`]), early exit on finding a safe cell
+/// ([`SolveOptions::with_return_early`]), difficulty attribution granularity
+/// ([`SolveOptions::with_level_granularity`]), and the prior mine density used when estimating
+/// uncertain probabilities ([`SolveOptions::with_fallback_density`]).
+///
+/// # Zero-Budget Semantics (`max_work(0)` / `Duration::ZERO`)
+///
+/// Already-settled `O(1)` results—such as an already-inferred safe cell under
+/// `solve_until_safe_*` / `return_early` or cached results matching the requested probability
+/// settings—complete with `0` work and report `was_interrupted() == false`. Whenever uncached
+/// solving, global deduction, or probability computation remains, `max_work(0)` or
+/// `Duration::ZERO` stops without producing additional inferences and reports
+/// `was_interrupted() == true`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[must_use]
 pub struct SolveOptions {

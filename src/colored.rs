@@ -20,7 +20,6 @@ impl MineField {
 }
 
 fn print_field(field: &MineField, buf: &mut fmt::Formatter<'_>) -> fmt::Result {
-    // get the current partitions
     print_pre_header(field, buf)?;
     print_header(field, buf)?;
     print_row(field, 1, buf)?;

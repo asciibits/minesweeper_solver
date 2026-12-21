@@ -140,8 +140,8 @@ impl BoardConfig {
     pub const INTERMEDIATE: Self = Self::new(16, 16, 40);
     /// Standard Expert board (`30×16`, `99` mines).
     pub const EXPERT: Self = Self::new(30, 16, 99);
-    /// A generic "Large" board (`100x100`, 1700 mines) - the 1700 mines was chosen to give the
-    /// 100x100 board a roughly 50% win rate when the safest mine is always chosen.
+    /// A generic "Large" board (`100×100`, `1700` mines) - the `1700` mines were chosen to give
+    /// the `100×100` board a roughly 50% win rate when the safest cell is always chosen.
     pub const LARGE: Self = Self::new(100, 100, 1700);
 
     /// Creates a new [`BoardConfig`] from `width`, `height`, and `mine_count`.
@@ -806,7 +806,10 @@ impl BitBoardIdx {
     /// symmetric index of `A` when `B` is placed at `BitBoard::CENTER` (`1..=5 × 1..=5`).
     #[inline]
     pub const fn inverse_around_center(self) -> Self {
-        debug_assert!(self.0 >= 9 && self.0 <= 45);
+        let x = self.0 & 7;
+        let y = self.0 >> 3;
+        debug_assert!(x >= 1 && x <= 5 && y >= 1 && y <= 5);
+        // Reflecting (x, y) across (3, 3) maps to (6 - x) + 8 * (6 - y) = 54 - (x + 8 * y).
         BitBoardIdx(54 - self.0)
     }
 

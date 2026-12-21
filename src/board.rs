@@ -192,37 +192,6 @@ impl Board {
         Ok(Self::from_vec(dimensions, cells))
     }
 
-    /// Creates a [`Board`] from an ASCII `spec` (see the
-    /// [specification format](crate#specification-format)).
-    ///
-    /// It is recommended to omit count digits—using only `'*'` (mines), `'@'` (interior walls), and
-    /// `'.'` (safe cells)—and let [`Board`] calculate the adjacent mine counts automatically. Count
-    /// digits `'0'..='8'` are still supported (and verified against the neighbor mine counts
-    /// implied by `'*'` cells) so formatted output from [`MineField`]'s `Display` works as
-    /// expected.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use minesweeper_solver::{Board, CellValue, Point};
-    /// let board = Board::from_spec(
-    ///     "*..
-    ///      ..*
-    ///      ...",
-    /// );
-    /// assert_eq!(board.mine_count(), 2);
-    /// assert_eq!(board.cell_value(Point::new(1, 0)), CellValue::Opened(2));
-    /// assert_eq!(board.cell_value(Point::new(2, 2)), CellValue::Opened(1));
-    /// ```
-    /// Parses an ASCII `spec` into a [`Board`], returning an error instead of panicking on
-    /// malformed input or mismatched adjacent mine counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SolverError::InvalidSpec`] if `spec` contains an invalid character, a malformed
-    /// `mines:` header, a `mines:` header that disagrees with the placed mines, or any digit
-    /// `'0'..='8'` that does not match the actual adjacent mine count; or [`SolverError`] if the
-    /// parsed dimensions fail [`MineField::new`] validation.
     /// Creates a [`Board`] of dimensions `dimensions` with mines placed at `mines` and
     /// interior walls placed at `walls`. If a coordinate appears in both iterators, `walls` takes
     /// precedence.
@@ -238,12 +207,16 @@ impl Board {
         Self::try_from_points_with_walls(dimensions, mines, walls).unwrap()
     }
 
-    /// Creates a [`Board`] from a compact ASCII `spec` (see [`crate#specification-format`]).
+    /// Parses an ASCII `spec` into a [`Board`] (see the
+    /// [specification format](crate#specification-format)), returning an error instead of panicking
+    /// on malformed input or mismatched adjacent mine counts.
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError`] if the specification is empty, ragged, contains invalid
-    /// characters, or fails board dimension validation.
+    /// Returns [`SolverError::InvalidSpec`] if `spec` contains an invalid character, a malformed
+    /// `mines:` header, a `mines:` header that disagrees with the placed mines, or any digit
+    /// `'0'..='8'` that does not match the actual adjacent mine count; or [`SolverError`] if the
+    /// parsed dimensions fail board dimension validation.
     pub fn try_from_spec(spec: &str) -> Result<Self, SolverError> {
         let (header_mines, grid_spec) = MineField::try_split_spec_mine_count(spec)?;
         let (dimensions, cell_iter) = MineField::try_cells_and_size_from_spec(grid_spec)?;
@@ -290,7 +263,28 @@ impl Board {
         Ok(board)
     }
 
-    /// Parses an ASCII `spec` into a [`Board`] (see [`crate#specification-format`]).
+    /// Creates a [`Board`] from an ASCII `spec` (see the
+    /// [specification format](crate#specification-format)).
+    ///
+    /// It is recommended to omit count digits—using only `'*'` (mines), `'@'` (interior walls), and
+    /// `'.'` (safe cells)—and let [`Board`] calculate the adjacent mine counts automatically. Count
+    /// digits `'0'..='8'` are still supported (and verified against the neighbor mine counts
+    /// implied by `'*'` cells) so formatted output from [`MineField`]'s `Display` works as
+    /// expected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{Board, CellValue, Point};
+    /// let board = Board::from_spec(
+    ///     "*..
+    ///      ..*
+    ///      ...",
+    /// );
+    /// assert_eq!(board.mine_count(), 2);
+    /// assert_eq!(board.cell_value(Point::new(1, 0)), CellValue::Opened(2));
+    /// assert_eq!(board.cell_value(Point::new(2, 2)), CellValue::Opened(1));
+    /// ```
     ///
     /// # Panics
     ///
@@ -355,7 +349,7 @@ impl Board {
         Self::try_random(config, start, entropy).unwrap()
     }
 
-    /// Width of the board in cells.
+    /// Dimensions of the board in cells.
     #[inline]
     pub const fn dimensions(&self) -> Dimensions {
         self.board_config.dimensions
@@ -633,8 +627,6 @@ impl Board {
         );
     }
 
-    /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines drawn
-    /// from `next_u64`, reusing the existing cell allocation.
     /// Reinitializes `self` in place at its current dimensions with `mine_count` random mines
     /// drawn from `entropy` and respecting `start`, reusing the existing cell allocation.
     ///
@@ -767,6 +759,8 @@ impl Board {
             return false;
         }
 
+        // Pad every out-of-bounds cell (row 0, row h+1, bit 0, bits >= w+1) with `1` (mine) so
+        // border edges act identically to surrounding mines in the bitmask checks below.
         let right_oob = !0u64 << (w + 1);
         let mut m = [u64::MAX; 64];
         for y in 0..h {
@@ -778,9 +772,12 @@ impl Board {
             m[y + 1] = bits;
         }
 
+        // Valid starting x-coordinates (1-based inside the padded word) for 2-wide and 1-wide
+        // traps.
         let valid_pair_x = (1u64 << w) - 2;
         let valid_single_x = (1u64 << (w + 1)) - 2;
 
+        // Horizontal 1x2 `{*, .}` domino surrounded on all 10 neighboring cells by mines/border.
         if valid_pair_x != 0 {
             for r in 1..=h {
                 let xor_h = m[r] ^ (m[r] >> 1);
@@ -795,6 +792,8 @@ impl Board {
 
         for r in 1..h {
             let xor_v = m[r] ^ m[r + 1];
+            // 2x2 diagonal checkerboard (`*./.*` or `.*/.*`) whose 4 outer corners are
+            // mines/border.
             if valid_pair_x != 0 {
                 let checker = (m[r] ^ (m[r] >> 1)) & (m[r + 1] ^ (m[r + 1] >> 1)) & xor_v;
                 let corners = (m[r - 1] << 1) & (m[r - 1] >> 2) & (m[r + 2] << 1) & (m[r + 2] >> 2);
@@ -802,6 +801,7 @@ impl Board {
                     return true;
                 }
             }
+            // Vertical 2x1 `{*, .}` domino surrounded on all 10 neighboring cells by mines/border.
             let ends_v = m[r - 1] & m[r + 2];
             let col4 = ends_v & m[r] & m[r + 1];
             let sides = (col4 << 1) & (col4 >> 1);

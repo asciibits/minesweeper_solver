@@ -13,7 +13,8 @@ use crate::{
     wasm_utils::{buffered_entropy_from_js, duration_from_ms, to_js_err},
 };
 
-/// Result of scoring a [`Board`] from a starting position using single-cell `easiest_hint` play.
+/// Result of scoring a `Board` from a starting position by opening the simplest logical move at
+/// each step (matching `HuntedBoard.difficulty_score()`).
 #[wasm_bindgen]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardDifficulty {
@@ -268,8 +269,8 @@ impl Board {
         }
     }
 
-    /// Evaluates the difficulty of this [`Board`] from `start` using single-cell `easiest_hint`
-    /// play (matching `HuntedBoard.difficulty_score()`).
+    /// Evaluates the difficulty of this `Board` from `start` by opening the simplest logical move
+    /// at each step (matching `HuntedBoard.difficulty_score()`).
     ///
     /// Returns `undefined` if `start` is a mine or interior wall. When logical deductions stall,
     /// continues using the safest non-mine guess and reports the count in `guesses()`.

@@ -129,9 +129,8 @@ pub(crate) mod api {
         /// Pairwise deductions across two overlapping opened clues sharing at least two unknown
         /// neighbors.
         Pair = 2,
-        /// Trivial endgame `mine_count` deductions when no variable-mine-count frontier
-        /// partitions remain (only fixed-mine-count frontiers and/or exterior unknowns, where
-        /// `remaining_exterior_mines == 0` or `remaining_exterior_mines == exterior_unknowns`).
+        /// Endgame `mine_count` deductions when every frontier component has a fixed number of
+        /// mines and the remaining exterior cells are either all safe or all mines.
         EndgameMineCount = 3,
         /// Three-clue additive subset deductions (`C - S1 - S2`) hitting a boundary limit.
         TripleLinear = 4,
@@ -173,8 +172,9 @@ pub(crate) mod api {
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     #[non_exhaustive]
     pub enum LevelGranularity {
-        /// Zero-cost difficulty attribution: labels [`DifficultyLevel::Basic`] and
-        /// [`DifficultyLevel::Pair`], grouping all higher deductions into
+        /// Fast difficulty attribution: labels [`DifficultyLevel::Basic`],
+        /// [`DifficultyLevel::Pair`], [`DifficultyLevel::EndgameMineCount`], and
+        /// [`DifficultyLevel::MineCount`], grouping all other multi-clue deductions into
         /// [`DifficultyLevel::Complex`].
         ///
         /// Because [`DifficultyLevel::TripleLinear`], [`DifficultyLevel::TripleCoupled`],
@@ -184,9 +184,9 @@ pub(crate) mod api {
         /// weights).
         #[default]
         Fast,
-        /// Post-hoc classifies [`DifficultyLevel::TripleLinear`] and
-        /// [`DifficultyLevel::TripleCoupled`] patterns (and any cascades they unlock) out of
-        /// [`DifficultyLevel::Complex`].
+        /// Classifies [`DifficultyLevel::TripleLinear`], [`DifficultyLevel::TripleCoupled`], and
+        /// 1-step [`DifficultyLevel::Contradiction`] patterns (and any cascades they unlock) out
+        /// of [`DifficultyLevel::Complex`].
         Detailed,
     }
 
@@ -314,14 +314,14 @@ pub(crate) mod api {
         /// [`LevelGranularity::Detailed`] for full per-tier and pattern-adjusted scoring.
         ///
         /// # Typical Empirical Ranges (`LevelGranularity::Detailed`, No-Guess)
-        /// - **Beginner (`9×9/10`):** mean `0.73`, median `0.00`, p75 `0.67`, p90 `2.99`, p99
-        ///   `5.93`.
-        /// - **Intermediate (`16×16/40`):** mean `1.24`, median `0.65`, p75 `2.11`, p90 `3.23`, p99
-        ///   `6.15`.
-        /// - **Expert (`30×16/99`):** mean `3.58`, median `3.36`, p75 `4.51`, p90 `6.05`, p95
-        ///   `6.99`, p99 `9.18`, p99.9 `12.72`, p99.99 `17.30`.
-        /// - **Large (`24×30/151`):** mean `3.83`, median `3.63`, p75 `4.73`, p90 `6.12`, p99
-        ///   `9.13`.
+        /// - **Beginner (`9×9/10`):** mean `0.69`, median `0.00`, p75 `0.67`, p90 `2.62`, p99
+        ///   `5.36`.
+        /// - **Intermediate (`16×16/40`):** mean `1.18`, median `0.65`, p75 `1.93`, p90 `3.06`, p99
+        ///   `5.73`.
+        /// - **Expert (`30×16/99`):** mean `3.45`, median `3.28`, p75 `4.33`, p90 `5.67`, p95
+        ///   `6.56`, p99 `8.48`, p99.9 `11.20`, p99.99 `14.43`.
+        /// - **Large (`24×30/151`):** mean `3.71`, median `3.57`, p75 `4.55`, p90 `5.80`, p99
+        ///   `8.55`.
         ///
         /// # Rule-of-Thumb Difficulty Bands (Score Guide)
         /// For UI labels or
@@ -334,7 +334,7 @@ pub(crate) mod api {
         ///   easiest ~30% of Expert boards).
         /// - **Medium (`2.0..=6.0`):** moderate `Pair` / corner / hole / triangle density or
         ///   occasional `TripleLinear` / `EndgameMineCount` steps (Expert ~p30–p90).
-        /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `Contradiction` / `MineCount`
+        /// - **Hard (`6.0..=10.0`):** heavy `Pair` / `TripleLinear` / `MineCount` / `Contradiction`
         ///   deductions (~90th–99.3rd percentile on Expert).
         /// - **Very Hard (`10.0..=16.0`):** multiple hard tiers or `Complex` multi-clue solves
         ///   (~99.3rd–99.98th percentile on Expert).
@@ -536,7 +536,7 @@ impl CellIdx {
     #[inline]
     #[must_use]
     pub(crate) fn offset(&self, offset: i32) -> Self {
-        debug_assert!(self.0 as i32 > -offset);
+        debug_assert!(self.0 as i32 >= -offset);
         Self(self.0.wrapping_add_signed(offset))
     }
 
@@ -554,6 +554,8 @@ impl CellIdx {
         prev_value: CellValue,
         new_value: CellValue,
     ) {
+        // Spread the 4-bit toggle mask across the 4 byte lanes of `NeighborSets`
+        // (`unknown`, `opened`, `mines`, `inferred`), shifted to the neighbor's bit position.
         static TOGGLE_MASKS: [[u32; 8]; 16] = const {
             let mut table = [[0u32; 8]; 16];
             let mut bits = 0usize;
@@ -652,7 +654,7 @@ impl Display for CellIdx {
 /// - [`Self::is_mine`]: value $\ge 14$ (user mine `14` and inferred flag `15`).
 /// - [`Self::is_wall`]: value $== 10$ ([`Self::WALL`]).
 /// - [`Self::is_inferred`]: `value & 0b1001 == 0b1001` (matches only `9` and `15`).
-/// - [`Self::cell_type`]: calculated via `value.saturating_sub(8)` mapped to [`CellType`].
+/// - [`Self::cell_type`]: looked up via `(value & 0xf)` in a 16-entry `CELL_TYPES` table.
 #[derive(Debug, Default, Hash, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct CellValue(u8);
@@ -1023,6 +1025,8 @@ impl NeighborSets {
         const {
             assert!(size_of::<Self>() == 4 && align_of::<Self>() == 4);
         }
+        // SAFETY: `NeighborSets` is `#[repr(C, align(4))]` holding four 1-byte `DirectionSet`
+        // fields with no padding, and the compile-time assert above verifies size and alignment.
         unsafe { &mut *(self as *mut NeighborSets as *mut u32) }
     }
 

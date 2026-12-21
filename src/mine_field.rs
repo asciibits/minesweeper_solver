@@ -468,16 +468,13 @@ impl MineField {
         Ok(())
     }
 
-    /// Creates a new [`MineField`] with dimensions inferred from `field_spec` and populates its
-    /// initial cells (see the [specification format](crate#specification-format)).
+    /// Parses an ASCII `field_spec` into a [`MineField`] (see the
+    /// [specification format](crate#specification-format)), returning an error instead of panicking
+    /// on malformed input.
     ///
     /// Dimensions are determined by the maximum `x + 1` and `y + 1` coordinates encountered across
     /// all grid rows in `field_spec` (including `'.'` and `' '`). If the first non-empty line is
     /// `mines: <N>`, the field is configured with total mine count `N`.
-    ///
-    /// # Examples
-    /// Parses an ASCII `field_spec` into a [`MineField`], returning an error instead of panicking
-    /// on malformed input.
     ///
     /// # Errors
     ///
@@ -546,7 +543,7 @@ impl MineField {
         Ok(field)
     }
 
-    /// Returns the width of the board in cells.
+    /// Returns the dimensions of the board in cells.
     #[inline]
     pub const fn dimensions(&self) -> Dimensions {
         Dimensions::new(self.width_with_border - 1, self.height_with_border - 2)
@@ -1653,7 +1650,7 @@ impl HintOptions {
         Self::new().with_chord_strategy(ChordStrategy::Aggressive)
     }
 
-    /// Controls whether deduced mines participating in an [`Hint::Open`] deduction are included.
+    /// Controls whether deduced mines participating in a [`Hint::Open`] deduction are included.
     #[inline]
     pub const fn with_mines(mut self, include_mines: bool) -> Self {
         self.include_mines = include_mines;
@@ -1793,11 +1790,11 @@ impl MineField {
             && !self.basic_queue.iter().any(|idx| self.is_cell_invalid(idx))
     }
 
-    /// Returns the [`BoardCell`] at the given coordinate `p`.
+    /// Returns the [`BoardCell`] at the given coordinate `point`.
     ///
     /// # Panics
     ///
-    /// Panics if `p.x >= self.width()` or `p.y >= self.height()`.
+    /// Panics if `point` is outside `self.dimensions()`.
     #[track_caller]
     pub fn cell(&self, point: Point) -> BoardCell {
         assert!(self.dimensions().contains(point));
@@ -2034,7 +2031,7 @@ impl MineField {
             .map(|idx| self.coordinates(idx))
     }
 
-    /// Returns the calculated or trivial mine probability for the cell at `p`.
+    /// Returns the calculated or trivial mine probability for the cell at `point`.
     ///
     /// - Known or inferred mines (`CellValue::Mine` / [`InferredValue::Mine`]) return `Exact(1.0)`.
     /// - Opened cells, inferred safe cells ([`InferredValue::Safe`]), and walls return
@@ -2045,7 +2042,7 @@ impl MineField {
     ///
     /// # Panics
     ///
-    /// Panics if `p` is outside `0..self.width()` or `0..self.height()`.
+    /// Panics if `point` is outside `self.dimensions()`.
     #[track_caller]
     pub fn cell_probability(&self, point: Point) -> CellProbability {
         assert!(self.dimensions().contains(point));
@@ -4754,7 +4751,6 @@ impl MineField {
         self.partition_ids[idx]
     }
 
-    /// Updates `partition_ids[idx]` and keeps [`FlagMask::IN_PARTITION`] in sync.
     /// Dissolves partition `pid` if still active in `self.partitions`, resetting `partition_ids`
     /// and [`FlagMask::IN_PARTITION`] across all its members and staging any still-unsettled
     /// `Opened` members (not already queued on `basic_queue` or `subset_queue`) onto
@@ -4784,6 +4780,7 @@ impl MineField {
         }
     }
 
+    /// Updates `partition_ids[idx]` and keeps [`FlagMask::IN_PARTITION`] in sync.
     #[inline]
     pub(crate) fn set_partition_id(&mut self, idx: CellIdx, pid: PartitionId) {
         self.partition_ids[idx] = pid;
@@ -5504,23 +5501,6 @@ const SUBSET_CHECK_WORK: u64 = 1;
 const SUBSET_COMPARE_WORK: u64 = 1;
 const SUBSET_INFERENCE_WORK: u64 = 2;
 
-/// Configuration and execution budgets for bounded [`MineField`] solver calls.
-///
-/// Combines the solver pass cap ([`SolveOptions::with_solve_depth`]), wall-clock timeouts
-/// ([`SolveOptions::with_max_duration`]), deterministic algorithmic work limits
-/// ([`SolveOptions::with_max_work`]), early exit on finding a safe cell
-/// ([`SolveOptions::with_return_early`]), difficulty attribution granularity
-/// ([`SolveOptions::with_level_granularity`]), and the prior mine density used when estimating
-/// uncertain probabilities ([`SolveOptions::with_fallback_density`]).
-///
-/// # Zero-Budget Semantics (`max_work(0)` / `Duration::ZERO`)
-///
-/// Already-settled `O(1)` results—such as an already-inferred safe cell under
-/// `solve_until_safe_*` / `return_early` or cached results matching the requested probability
-/// settings—complete with `0` work and report `was_interrupted() == false`. Whenever uncached
-/// solving, global deduction, or probability computation remains, `max_work(0)` or
-/// `Duration::ZERO` stops without producing additional inferences and reports
-/// `was_interrupted() == true`.
 impl std::str::FromStr for MineField {
     type Err = SolverError;
 

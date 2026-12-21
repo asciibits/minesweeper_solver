@@ -47,7 +47,7 @@ fn main() {
         }
     }
 
-    // got a viable cadidate. Print and exit
+    // got a viable candidate. Print and exit
     eprintln!("The game with the hard solve shown:");
     eprintln!("{}", game.mine_field().colored());
 

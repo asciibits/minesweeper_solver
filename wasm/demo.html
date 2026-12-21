@@ -30,7 +30,7 @@
     <p>Serve this directory over HTTP (e.g. <code>python3 -m http.server</code> from <code>wasm/</code>).</p>
 
     <div>
-      <button id="hunt-btn">Hunt No-Guess Board (16x16, 40)</button>
+      <button id="hunt-btn">Hunt No-Guess Board (30x16, 99)</button>
       <button id="solve-btn">Solve Sample Field</button>
     </div>
 
@@ -76,7 +76,7 @@
           return true;
         });
 
-        const hunted = outcome.into_board();
+        const hunted = outcome.take_board();
         if (!hunted) {
           log(`Hunt stopped (interrupted=${outcome.was_interrupted()}, attempts=${outcome.attempts()}).`);
           return;

@@ -41,7 +41,8 @@ impl From<CoreAdvanceStop> for AdvanceStop {
     }
 }
 
-/// Result of advancing a `Game` via single-cell `easiest_hint` play toward a target level.
+/// Result of advancing a `Game` by opening the simplest logical move at each step (no chording)
+/// toward a target `DifficultyLevel`.
 #[wasm_bindgen]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvanceResult {
@@ -65,7 +66,8 @@ impl AdvanceResult {
         self.inner.steps
     }
 
-    /// Coordinate of the next hint when `reached_target()` is `true`, or `undefined`.
+    /// Coordinate of the next hint when `reached_target()` is `true` or `stop() == NeedsGuess`
+    /// (when a fallback hint is available), or `undefined`.
     pub fn next_hint_point(&self) -> Option<Point> {
         self.inner.next_hint.as_ref().map(|h| h.point().into())
     }
@@ -300,8 +302,8 @@ impl Game {
         self.inner.expand_inferred_safe()
     }
 
-    /// Advances this `Game` using single-cell `easiest_hint` play (no chording) until the next
-    /// logical move has `level >= target_level`, the board is won, or a guess is required.
+    /// Advances this `Game` by opening the simplest logical move at each step (no chording) until
+    /// the next logical move has `level >= target_level`, the board is won, or a guess is required.
     pub fn advance_to_level(&mut self, target_level: DifficultyLevel) -> AdvanceResult {
         AdvanceResult {
             inner: self.inner.advance_to_level(target_level.into()),
@@ -434,6 +436,11 @@ impl Game {
         self.inner
             .ensure_mine_with_options(point.into(), options.inner, entropy)
             .map_err(to_js_err)
+    }
+
+    /// Total number of mines on the underlying board.
+    pub fn mine_count(&self) -> u32 {
+        self.inner.board().mine_count()
     }
 
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.

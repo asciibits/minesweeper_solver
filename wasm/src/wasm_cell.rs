@@ -426,9 +426,8 @@ impl InferenceStats {
 
     /// Composite human-effort difficulty score normalized by `20 * sqrt(playable_cells)`.
     ///
-    /// Rule-of-thumb bands under `LevelGranularity::Detailed`: Easy `0..=2.0`, Medium `2.0..=6.0`,
-    /// Hard `6.0..=10.0`, Very Hard `10.0..=16.0`, Insane `>= 16.0` (typical Expert median is
-    /// `3.53`, p90 `7.04`).
+    /// Rule-of-thumb bands under `LevelGranularity.Detailed`: Easy `0–2`, Medium `2–6`,
+    /// Hard `6–10`, Very Hard `10–16`, Insane `16+` (typical Expert median is `3.28`, p90 `5.67`).
     pub fn difficulty_score(&self, playable_cells: u32) -> f64 {
         self.inner.difficulty_score(playable_cells)
     }

@@ -89,6 +89,7 @@ pub(crate) fn next_u128_below(entropy: &mut impl EntropySource, bound: u128) -> 
 /// Returns a uniform `f64` in `[0.0, 1.0)`.
 #[inline]
 pub(crate) fn next_f64_unit(entropy: &mut impl EntropySource) -> f64 {
+    // Shift down to the 53 significand bits of an IEEE-754 f64 for exact uniform spacing.
     ((entropy.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
@@ -121,7 +122,8 @@ pub enum StartConstraint {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-/// Unit marker selecting OS-backed random entropy (`getrandom`) for board generation and hunting.
+/// Unit marker selecting runtime-seeded pseudo-random entropy (via
+/// `std::collections::hash_map::RandomState`) for board generation and hunting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct OsRandom;
 
@@ -130,7 +132,7 @@ pub struct OsRandom;
 ///
 /// Implemented for:
 /// - `u64` (deterministic SplitMix64 seeded with the given value),
-/// - [`OsRandom`] (OS-backed `getrandom` entropy), and
+/// - [`OsRandom`] (runtime-seeded entropy via `RandomState`), and
 /// - any `F: FnMut() -> u64` closure.
 pub trait EntropySource {
     /// Advances the entropy source and returns the next 64-bit random word.

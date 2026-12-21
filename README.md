@@ -18,9 +18,34 @@ with explicit solving passes (`SolveDepth::Basic`, `Pair`, `Complete`) via `solv
 `LevelGranularity`, `InferenceStats`), deterministic work and timeout budgets (`SolveOptions`,
 `SolveOutcome`), and exact/estimated mine probability calculation (`calculate_probabilities`,
 `frontier_cells`, `exterior_probability`).
-- **`Board`** — Ground-truth mine and interior wall (`@`) layouts with lazy adjacent mine count computation, configurable [`StartConstraint`] / [`EntropySource`] generators, and in-place reset methods.
-- **`Game`** — Pairs a `Board` with a live `MineField` for progressive reveals, zero-region flood fills (`expand_points`), and replay testing.
+- **`Board`** — Ground-truth mine and interior wall (`@`) layouts with lazy adjacent mine count computation, configurable `StartConstraint` / `EntropySource` generators, in-place reset methods, and single-cell difficulty scoring (`evaluate_difficulty`).
+- **`Game`** — Pairs a `Board` with a live `MineField` for progressive reveals, zero-region flood fills (`expand_points`), skilled-player hints (`hint`, `HintOptions`, `ChordStrategy`), practice helpers (`advance_to_level`, `verify_practice_level`), and "never hit a mine" resampling (`ensure_safe`, `ensure_mine`).
+- **`MineField::sample_board`** — Samples a random board consistent with the current clues, walls, and optional mine count.
 - **`BoardHunter`** — Fixed-dimension reusable hunter (`BoardConfig`) that searches random boards satisfying `HuntCriteria` (guess-count bounds such as `HuntCriteria::no_guess()`, plus optional inference, wave, and `difficulty_score` bounds), or finds the highest-scoring board within a budget via `hunt_hardest`, reusing internal allocations and supporting `SolveLimits` work/timeout budgets.
+
+## Difficulty Levels & Score Bands
+
+For players and UIs, the solver labels deductions from simplest to hardest:
+
+| Level | Plain-Language Meaning |
+| :--- | :--- |
+| **Basic** (`1`) | A single number already has all its mines found (remaining neighbors are safe) or has only as many hidden neighbors left as mines remaining (all are mines). |
+| **Pair** (`2`) | Comparing two nearby numbers shows that the extra hidden cells belonging to one of them must all be safe or all be mines (e.g., `1-2` patterns, corners, triangles, holes). |
+| **Endgame Mine Count** (`3`) | Near the end of a game, the remaining total mine count alone tells you every leftover unrevealed cell is safe or every leftover cell is a mine. |
+| **Triple Linear** (`4`) | Combining three overlapping numbers in a straightforward way (subtracting two smaller regions from a larger one) forces a safe cell or mine. |
+| **Triple Coupled** (`5`) | Combining three overlapping numbers in a tighter loop (such as a 3-way cycle or parity check) forces a cell. |
+| **Mine Count** (`6`) | Combining the total remaining mine count with unsolved pockets on the frontier rules out impossible arrangements. |
+| **Contradiction** (`7`) | Temporarily assuming a cell is a mine (or safe) and following ordinary Basic/Pair logic hits an impossible number, proving the opposite must be true. |
+| **Complex** (`8`) | Harder multi-clue deductions that go beyond the categories above (4+ interacting numbers or multi-step reasoning). |
+
+Rule-of-thumb **difficulty score** bands (`LevelGranularity::Detailed`, normalized across board sizes):
+
+- **Trivial (`0.0`):** Basic logic only (`HuntCriteria::trivial()`).
+- **Easy (`0.0–2.0`):** Light Pair logic (most Beginner/Intermediate boards and the easiest Expert boards).
+- **Medium (`2.0–6.0`):** Moderate Pair / reduction / corner / hole patterns or occasional Endgame Mine Count / Triple Linear steps.
+- **Hard (`6.0–10.0`):** Heavy Pair / Triple Linear / Mine Count / Contradiction deductions.
+- **Very Hard (`10.0–16.0`):** Multiple hard tiers or Complex multi-clue solves.
+- **Insane (`16.0+`):** Extreme multi-tier or Complex dependency chains.
 
 ## Quick Start
 

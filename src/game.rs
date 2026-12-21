@@ -26,8 +26,8 @@ pub enum AdvanceStop {
     Interrupted,
 }
 
-/// Result of advancing a [`Game`] via single-cell `easiest_hint` play toward a target
-/// [`DifficultyLevel`].
+/// Result of advancing a [`Game`] by opening the simplest logical move at each step (no
+/// chording) toward a target [`DifficultyLevel`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvanceResult {
     /// Why advancement stopped.
@@ -215,7 +215,7 @@ impl Game {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::from_points`].
+    /// Returns the same validation errors as [`Board::try_from_points`].
     pub fn try_from_points(
         dimensions: Dimensions,
         mines: impl IntoIterator<Item = Point>,
@@ -261,39 +261,8 @@ impl Game {
         Self::try_from_points_with_walls(dimensions, mines, walls).unwrap()
     }
 
-    /// Creates a [`Game`] from a single ground-truth `spec` or a two-part spec separated by
-    /// a line of `'='` characters (`<board spec>\n===\n<visible MineField spec>`), matching
-    /// [`Display::fmt`](Self#impl-Display-for-Game).
-    ///
-    /// In the second (`MineField`) section, `'+'` reveals the ground-truth value computed from the
-    /// [`Board`] without having to manually specify the count digit. See the
-    /// [specification format](crate#specification-format) for all supported characters.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use minesweeper_solver::{CellValue, Game, Point};
-    /// let mut game = Game::from_spec(
-    ///     "*..
-    ///      ...
-    ///      ===
-    ///      .+.
-    ///      ...",
-    /// );
-    ///
-    /// assert_eq!(game.mine_field().dimensions().width(), 3);
-    /// assert_eq!(game.mine_field().dimensions().height(), 2);
-    /// assert_eq!(
-    ///     game.mine_field().cell(Point::new(1, 0)).value,
-    ///     CellValue::Opened(1)
-    /// );
-    /// assert_eq!(
-    ///     game.mine_field().cell(Point::new(0, 0)).value,
-    ///     CellValue::Unknown
-    /// );
-    /// ```
-    /// Parses an ASCII `spec` into a [`Game`], returning an error instead of panicking on
-    /// malformed input.
+    /// Parses an ASCII `spec` into a [`Game`] (see [`crate#specification-format`]), returning an
+    /// error instead of panicking on malformed input.
     ///
     /// # Errors
     ///
@@ -352,7 +321,38 @@ impl Game {
         Ok(game)
     }
 
-    /// Parses an ASCII `spec` into a [`Game`] (see [`crate#specification-format`]).
+    /// Creates a [`Game`] from a single ground-truth `spec` or a two-part spec separated by
+    /// a line of `'='` characters (`<board spec>\n===\n<visible MineField spec>`), matching
+    /// [`Display::fmt`](Self#impl-Display-for-Game).
+    ///
+    /// In the second (`MineField`) section, `'+'` reveals the ground-truth value computed from the
+    /// [`Board`] without having to manually specify the count digit. Note that `'#'` and `'x'`
+    /// markers emitted by `Display` parse back as [`crate::CellValue::Unknown`] for re-inference.
+    /// See the [specification format](crate#specification-format) for all supported characters.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use minesweeper_solver::{CellValue, Game, Point};
+    /// let mut game = Game::from_spec(
+    ///     "*..
+    ///      ...
+    ///      ===
+    ///      .+.
+    ///      ...",
+    /// );
+    ///
+    /// assert_eq!(game.mine_field().dimensions().width(), 3);
+    /// assert_eq!(game.mine_field().dimensions().height(), 2);
+    /// assert_eq!(
+    ///     game.mine_field().cell(Point::new(1, 0)).value,
+    ///     CellValue::Opened(1)
+    /// );
+    /// assert_eq!(
+    ///     game.mine_field().cell(Point::new(0, 0)).value,
+    ///     CellValue::Unknown
+    /// );
+    /// ```
     ///
     /// # Panics
     ///
@@ -377,7 +377,7 @@ impl Game {
     ///
     /// # Errors
     ///
-    /// Returns the same validation errors as [`Board::random`].
+    /// Returns the same validation errors as [`Board::try_random`].
     pub fn try_random(
         config: BoardConfig,
         start: StartConstraint,
@@ -734,8 +734,9 @@ impl Game {
         self.field.hint_with_options(options)
     }
 
-    /// Advances this [`Game`] using single-cell `easiest_hint` play (no chording) until the next
-    /// logical move has `level >= target_level`, the board is won, or a guess is required.
+    /// Advances this [`Game`] by opening the simplest logical cell at each step (no chording)
+    /// until the next logical move has `level >= target_level`, the board is won, or a guess is
+    /// required.
     ///
     /// Leaves the game positioned right **before** the `>= target_level` move so the bottleneck
     /// deduction remains unspoiled.
@@ -807,17 +808,9 @@ impl Game {
                         self.expand_points([hint.point]);
                         steps += 1;
                     }
-                    HintKind::Probabilistic(_) => {
-                        return AdvanceResult {
-                            stop: AdvanceStop::NeedsGuess,
-                            next_hint: Some(Hint::Open {
-                                point: hint.point,
-                                kind: hint.kind,
-                                mines: Vec::new(),
-                            }),
-                            steps,
-                        };
-                    }
+                    HintKind::Probabilistic(_) => unreachable!(
+                        "easiest_hint_with_scratch_effort_and_budget only returns Logical hints"
+                    ),
                 },
                 None => {
                     return AdvanceResult {
@@ -841,8 +834,11 @@ impl Game {
     }
 
     /// Verifies that advancing this [`Game`] to `target_level` stops at a clean handover state
-    /// where the next move requires exactly `target_level`, and that solving forward stays within
-    /// `{Basic, Pair, target_level}`.
+    /// where the next move requires exactly `target_level`, and that continuing along the
+    /// canonical simplest-move path stays within `{Basic, Pair, target_level}`.
+    ///
+    /// Note: this checks the single canonical simplest-move ordering, not arbitrary alternate
+    /// safe-cell choices a player might click after handover.
     ///
     /// Does not mutate `self`.
     pub fn verify_practice_level(&self, target_level: DifficultyLevel) -> bool {

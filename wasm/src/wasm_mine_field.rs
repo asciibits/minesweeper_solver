@@ -202,11 +202,6 @@ macro_rules! impl_mine_field_methods {
                 self.$accessor().dimensions().into()
             }
 
-            /// Returns the total mine count, if configured.
-            pub fn mine_count(&self) -> Option<u32> {
-                self.$accessor().mine_count()
-            }
-
             /// Returns the number of currently opened cells.
             pub fn opened_count(&self) -> u32 {
                 self.$accessor().opened_count()
@@ -441,7 +436,7 @@ macro_rules! impl_mine_field_methods {
 
 pub(crate) use impl_mine_field_methods;
 
-/// Standalone Minesweeper probability/logic solver backed by [`CoreMineField`].
+/// Standalone Minesweeper probability and logic solver for a visible board state.
 #[wasm_bindgen]
 pub struct MineField {
     pub(crate) inner: CoreMineField,
@@ -470,6 +465,11 @@ impl MineField {
             None => CoreMineField::try_new(dims),
         };
         field.map(|inner| Self { inner }).map_err(to_js_err)
+    }
+
+    /// Returns the total mine count, if configured.
+    pub fn mine_count(&self) -> Option<u32> {
+        self.inner.mine_count()
     }
 
     /// Creates a [`MineField`] of `dimensions` with optional `mine_count` and initial `cells`
