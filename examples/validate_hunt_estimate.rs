@@ -1,3 +1,10 @@
+//! Single-threaded smoke validation for `hunt_estimate` (`easy`, `trivial`, Expert percentiles,
+//! and hard-tier combinations).
+//!
+//! For full multi-threaded cross-configuration validation (`9x9`–`50x50`, `12%–25%` density),
+//! deep Expert tail scanning, and refitting constants in `src/hunt_estimate.rs`, run:
+//! `cargo run --release --example recalibrate_hunt_estimate -- --help`
+
 use std::time::{Duration, Instant};
 
 use minesweeper_solver::{

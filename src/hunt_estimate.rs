@@ -3,6 +3,10 @@
 //! Uses empirical baseline curves calibrated from random no-guess sampling to approximate the
 //! expected number of candidate boards and release-build wall-clock time needed to satisfy a
 //! [`HuntCriteria`] configuration.
+//!
+//! To recalibrate or re-validate after changing [`effort`](crate::effort) weights or solver
+//! rules, see `examples/recalibrate_hunt_estimate.rs` (`--fit` / `--expert-tail`) and
+//! `examples/validate_hunt_estimate.rs`.
 
 use std::{
     fmt::{self, Display, Formatter},
@@ -12,8 +16,8 @@ use std::{
 use crate::{BoardConfig, DifficultyLevel, HuntCriteria, LevelGranularity, effort};
 
 /// Reference calibration anchors measured across Beginner (`9×9/10`), Intermediate
-/// (`16×16/40`), and Expert (`30×16/99`) with [`LevelGranularity::Detailed`], plus asymptotic
-/// `h_board + h_cell * playable` no-guess survival fitted across `81..=2500` cells.
+/// (`16×16/40`), Expert (`30×16/99`), and Dense Expert (`30×16/120`, 25%) with
+/// [`LevelGranularity::Detailed`].
 ///
 /// Order of rates matches `DifficultyLevel::index()`:
 /// `[Basic, Pair, EndgameMineCount, TripleLinear, TripleCoupled, MineCount, Contradiction,
@@ -21,20 +25,13 @@ use crate::{BoardConfig, DifficultyLevel, HuntCriteria, LevelGranularity, effort
 #[derive(Clone, Copy)]
 struct CalibrationPoint {
     density: f64,
-    /// Per-board boundary/corner/endgame no-guess log-hazard term (tapered below 72 playable
-    /// cells).
-    no_guess_board_hazard: f64,
-    /// Per-playable-cell interior no-guess log-hazard term.
-    no_guess_cell_hazard: f64,
     wave_rates: [f64; DifficultyLevel::COUNT],
 }
 
-const CALIBRATION: [CalibrationPoint; 3] = [
+const CALIBRATION: [CalibrationPoint; 4] = [
     // Beginner: 9x9/10 (playable=72, density=0.1235, ng=89.87%)
     CalibrationPoint {
         density: 10.0 / 81.0,
-        no_guess_board_hazard: 0.056,
-        no_guess_cell_hazard: 0.00070,
         wave_rates: [
             4.2897,   // Basic
             1.0431,   // Pair (single-cell easiest_hint steps)
@@ -49,8 +46,6 @@ const CALIBRATION: [CalibrationPoint; 3] = [
     // Intermediate: 16x16/40 (playable=247, density=0.15625, ng=70.04%)
     CalibrationPoint {
         density: 40.0 / 256.0,
-        no_guess_board_hazard: 0.185,
-        no_guess_cell_hazard: 0.00069,
         wave_rates: [
             11.3129, // Basic
             2.8403,  // Pair
@@ -65,8 +60,6 @@ const CALIBRATION: [CalibrationPoint; 3] = [
     // Expert: 30x16/99 (playable=471, density=0.20625, ng=15.14%)
     CalibrationPoint {
         density: 99.0 / 480.0,
-        no_guess_board_hazard: 1.563,
-        no_guess_cell_hazard: 0.00069,
         wave_rates: [
             32.8392,  // Basic
             15.0469,  // Pair
@@ -78,9 +71,23 @@ const CALIBRATION: [CalibrationPoint; 3] = [
             0.000133, // Complex
         ],
     },
+    // Dense Expert: 30x16/120 (playable=471, density=0.2500, ng=0.330%)
+    CalibrationPoint {
+        density: 120.0 / 480.0,
+        wave_rates: [
+            46.7970,  // Basic
+            28.0524,  // Pair
+            0.2486,   // EndgameMineCount
+            0.3484,   // TripleLinear
+            0.000355, // TripleCoupled
+            0.6739,   // MineCount
+            0.0213,   // Contradiction
+            0.000355, // Complex
+        ],
+    },
 ];
 
-const REFERENCE_AREAS: [f64; 3] = [81.0, 256.0, 480.0];
+const REFERENCE_AREAS: [f64; 4] = [81.0, 256.0, 480.0, 480.0];
 
 /// Sublinear area-scaling exponents per `DifficultyLevel` (matching empirical scaling across
 /// `81 -> 256 -> 480 -> 720 -> 2500` cells: `Basic`/`Pair` grow with frontier length `~A^0.75`,
@@ -257,7 +264,6 @@ fn estimate_hunt_inner(
         &wave_rates,
         &wave_bounds,
         area,
-        playable,
         density,
         criteria.min_difficulty_score(),
         criteria.max_difficulty_score(),
@@ -353,10 +359,14 @@ fn interpolate_rates(
         let span = CALIBRATION[1].density - CALIBRATION[0].density;
         let t = ((density - CALIBRATION[0].density) / span).clamp(-1.0, 1.0);
         (0usize, 1usize, t)
-    } else {
+    } else if density <= CALIBRATION[2].density {
         let span = CALIBRATION[2].density - CALIBRATION[1].density;
-        let t = ((density - CALIBRATION[1].density) / span).clamp(0.0, 3.0);
+        let t = ((density - CALIBRATION[1].density) / span).clamp(0.0, 1.0);
         (1usize, 2usize, t)
+    } else {
+        let span = CALIBRATION[3].density - CALIBRATION[2].density;
+        let t = ((density - CALIBRATION[2].density) / span).clamp(0.0, 1.5);
+        (2usize, 3usize, t)
     };
 
     let c0 = CALIBRATION[i0];
@@ -365,24 +375,19 @@ fn interpolate_rates(
         REFERENCE_AREAS[i0] + t.clamp(0.0, 1.0) * (REFERENCE_AREAS[i1] - REFERENCE_AREAS[i0]);
     let area_ratio = (area / ref_area).max(0.05);
 
-    // No-guess log-hazard splits into a board-level corner/endgame/edge term and a weak
-    // interior per-cell term, tapered cleanly near 0 and 1 mine densities and on tiny boards.
-    let board_hazard = (c0.no_guess_board_hazard
-        + t * (c1.no_guess_board_hazard - c0.no_guess_board_hazard))
-        .max(0.01);
-    let cell_hazard = (c0.no_guess_cell_hazard
-        + t * (c1.no_guess_cell_hazard - c0.no_guess_cell_hazard))
-        .max(1e-5);
-    let small_board_taper = (playable / 72.0).min(1.0);
-    let edge_taper = if density < c0.density {
-        (density / c0.density).clamp(0.0, 1.0)
-    } else if density > 0.45 {
+    // Smooth power-law no-guess log-hazard fitted across 15 empirical points (9x9..=50x50,
+    // 12.3%..=27.1% density): H(P, d) = exp(3.390) * d^2.974 * P^k(d), where k(d) increases
+    // smoothly with mine density so smaller high-density boards (e.g. 12x12/30) and dense boards
+    // (e.g. 30x16/120) both track closely and extrapolate monotonically.
+    let edge_taper = if density > 0.45 {
         ((1.0 - density) / 0.55).clamp(0.0, 1.0)
     } else {
         1.0
     };
-    let total_hazard = (board_hazard * small_board_taper + cell_hazard * playable) * edge_taper;
-    let p_no_guess = (-total_hazard).exp().clamp(1e-6, 1.0);
+    let k = (-0.103 + 2.020 * density).clamp(0.15, 0.85);
+    let total_hazard =
+        (3.390_f64.exp() * density.max(1e-6).powf(2.974) * playable.max(1.0).powf(k)) * edge_taper;
+    let p_no_guess = (-total_hazard).exp().clamp(1e-12, 1.0);
 
     let mut wave_rates = [0.0f64; DifficultyLevel::COUNT];
     for i in 0..DifficultyLevel::COUNT {
@@ -473,7 +478,7 @@ fn effective_wave_bounds(criteria: HuntCriteria, level: DifficultyLevel) -> (u32
 }
 
 fn pair_dispersion_shape(density: f64, area: f64) -> f64 {
-    const SHAPES: [f64; 3] = [0.22, 0.58, 2.39];
+    const SHAPES: [f64; 4] = [0.22, 0.58, 2.39, 3.50];
     let (base, ref_area) = if density <= CALIBRATION[0].density {
         (SHAPES[0], REFERENCE_AREAS[0])
     } else if density <= CALIBRATION[1].density {
@@ -490,8 +495,15 @@ fn pair_dispersion_shape(density: f64, area: f64) -> f64 {
             SHAPES[1] + t * (SHAPES[2] - SHAPES[1]),
             REFERENCE_AREAS[1] + t * (REFERENCE_AREAS[2] - REFERENCE_AREAS[1]),
         )
+    } else if density <= CALIBRATION[3].density {
+        let t =
+            (density - CALIBRATION[2].density) / (CALIBRATION[3].density - CALIBRATION[2].density);
+        (
+            SHAPES[2] + t * (SHAPES[3] - SHAPES[2]),
+            REFERENCE_AREAS[2] + t * (REFERENCE_AREAS[3] - REFERENCE_AREAS[2]),
+        )
     } else {
-        (SHAPES[2], REFERENCE_AREAS[2])
+        (SHAPES[3], REFERENCE_AREAS[3])
     };
     base * (area / ref_area).max(0.1).powf(0.42)
 }
@@ -667,7 +679,6 @@ fn estimate_score_prob(
     wave_rates: &[f64; DifficultyLevel::COUNT],
     wave_bounds: &[(u32, u32); DifficultyLevel::COUNT],
     area: f64,
-    playable: f64,
     density: f64,
     min_score: Option<f64>,
     max_score: Option<f64>,
@@ -675,7 +686,7 @@ fn estimate_score_prob(
     if min_score.is_none() && max_score.is_none() {
         return 1.0;
     }
-    let norm = effort::SQRT_DIVISOR_SCALE * playable.max(1.0).sqrt();
+    let norm = effort::SQRT_DIVISOR_SCALE * area.max(1.0).sqrt();
 
     let mut mean = 0.0f64;
     let mut var = 0.0f64;
@@ -740,12 +751,12 @@ fn estimate_score_prob(
     if lo > hi {
         return 0.0;
     }
-    let cdf_lo = skewed_score_cdf(lo, mean, stdev);
-    let cdf_hi = skewed_score_cdf(hi, mean, stdev);
+    let cdf_lo = skewed_score_cdf(lo, mean, stdev, area, density);
+    let cdf_hi = skewed_score_cdf(hi, mean, stdev, area, density);
     (cdf_hi - cdf_lo).clamp(0.0, 1.0)
 }
 
-fn skewed_score_cdf(x: f64, mean: f64, stdev: f64) -> f64 {
+fn skewed_score_cdf(x: f64, mean: f64, stdev: f64, area: f64, density: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -757,7 +768,18 @@ fn skewed_score_cdf(x: f64, mean: f64, stdev: f64) -> f64 {
         normal_cdf(z)
     } else {
         let base_tail = 1.0 - normal_cdf(0.05);
-        let tail = base_tail * (-1.58 * (z - 0.05)).exp();
+        let u = z - 0.05;
+        let expert_density = CALIBRATION[2].density;
+        let d_delta = density - expert_density;
+        let low_d = (expert_density - density).max(0.0);
+        let log_area_ratio = (area / REFERENCE_AREAS[2]).max(0.05).ln();
+        // Smooth Weibull-quadratic tail centered on Expert (30x16/99): smaller or lower-density
+        // boards exhibit heavier rare-tier tails (gamma < 1), while larger boards tighten toward
+        // Gaussian (gamma > 1). Monotonically decreasing for all z > 0.05.
+        let a = (1.77 - 2.5 * d_delta - 0.25 * log_area_ratio).clamp(1.05, 2.45);
+        let gamma = (0.98 + 0.12 * log_area_ratio - 2.4 * low_d).clamp(0.72, 1.25);
+        let b = 0.012 * (1.0 - low_d / 0.03).max(0.0);
+        let tail = base_tail * (-(a * u.powf(gamma) + b * u * u)).exp();
         (1.0 - tail).clamp(0.0, 1.0)
     }
 }

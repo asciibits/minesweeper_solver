@@ -1318,12 +1318,6 @@ impl BoardHunter {
             let allow_early_exit = best.is_some()
                 || best_fallback.is_some()
                 || budget.work_used() < FALLBACK_WARMUP_WORK;
-            if allow_early_exit
-                && self.criteria.has_bbbv_bounds()
-                && !self.criteria.matches_bbbv(self.game.board().bbbv())
-            {
-                continue;
-            }
             self.game.reset_field_to_board()?;
 
             match eval_candidate(
@@ -1783,12 +1777,6 @@ impl BoardHunter {
             }
             let allow_early_exit =
                 best_fallback.is_some() || budget.work_used() < FALLBACK_WARMUP_WORK;
-            if allow_early_exit
-                && self.criteria.has_bbbv_bounds()
-                && !self.criteria.matches_bbbv(self.game.board().bbbv())
-            {
-                continue;
-            }
             self.game.reset_field_to_board()?;
 
             match eval_candidate(
