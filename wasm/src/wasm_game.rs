@@ -443,6 +443,13 @@ impl Game {
         self.inner.board().mine_count()
     }
 
+    /// Creates a [`Game`] from a single-part or two-part (`===`) ASCII spec string.
+    pub fn from_spec(spec: &str) -> Result<Game, JsError> {
+        CoreGame::try_from_spec(spec)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
     /// Formats the underlying ground-truth [`Board`] as an ASCII spec string.
     pub fn board_to_spec(&self) -> String {
         self.inner.board().to_string()

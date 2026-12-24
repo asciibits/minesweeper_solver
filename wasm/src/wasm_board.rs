@@ -327,6 +327,16 @@ impl Board {
             .map(|inner| BoardDifficulty { inner }))
     }
 
+    /// Creates a [`Board`] from an ASCII spec string.
+    ///
+    /// Accepts `*` (mine), `#` (wall), and `.` (safe) characters; rows may be separated by
+    /// newlines.
+    pub fn from_spec(spec: &str) -> Result<Board, JsError> {
+        CoreBoard::try_from_spec(spec)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
     /// Formats the ground-truth board as an ASCII spec string.
     pub fn to_spec(&self) -> String {
         self.inner.to_string()

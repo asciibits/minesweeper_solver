@@ -489,6 +489,16 @@ impl MineField {
         self.inner.reset(mine_count).map_err(to_js_err)
     }
 
+    /// Creates a [`MineField`] from an ASCII spec string.
+    ///
+    /// Accepts optional `mines: N` header, digits `0..=8`, `.`/`+`/`?` (unknown),
+    /// `*`/`!` (mine), and `#` (wall).
+    pub fn from_spec(spec: &str) -> Result<MineField, JsError> {
+        CoreMineField::try_from_spec(spec)
+            .map(|inner| Self { inner })
+            .map_err(to_js_err)
+    }
+
     /// Formats the field state as an ASCII spec string.
     pub fn to_spec(&self) -> String {
         self.inner.to_string()
