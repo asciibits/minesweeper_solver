@@ -87,6 +87,21 @@ impl DiagnoseOptions {
     }
 }
 
+/// Pipeline stage where diagnostic limits were exhausted, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPhase {
+    /// All stages completed within the configured limits.
+    None,
+    /// Limits expired while checking whether a connected component is satisfiable.
+    ComponentCheck,
+    /// A contradiction was proven, and limits expired while shrinking its conflict set with
+    /// QuickXplain (so `is_minimal()` is `false` on that conflict).
+    MusShrinking,
+    /// All components were individually satisfiable, and limits expired while computing global
+    /// mine-count bounds or verifying reachability.
+    GlobalMineCount,
+}
+
 /// High-level classification returned by [`MineField::diagnose_invalid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosisStatus {
@@ -94,6 +109,10 @@ pub enum DiagnosisStatus {
     Valid,
     /// One or more connected frontier components are unsatisfiable; see
     /// [`InvalidDiagnosis::conflicts`].
+    ///
+    /// Note: if limits expired while shrinking a proven conflict, `status()` remains
+    /// `Contradiction` while [`InvalidDiagnosis::budget_phase`] reports
+    /// [`BudgetPhase::MusShrinking`] and the affected conflict has `is_minimal() == false`.
     Contradiction,
     /// Every connected frontier component is individually satisfiable, but no combination of
     /// valid partition mine counts plus exterior unknowns can match `required` (the board's
@@ -110,9 +129,8 @@ pub enum DiagnosisStatus {
         /// Maximum total mines achievable across fixed mines, partitions, and exterior unknowns.
         max_possible: u32,
     },
-    /// Work or duration limits expired before satisfiability or MUS minimality could be proven.
-    /// Any partial or already-isolated conflicts are still returned in
-    /// [`InvalidDiagnosis::conflicts`].
+    /// Work or duration limits expired before any contradiction was proven (either during
+    /// [`BudgetPhase::ComponentCheck`] or [`BudgetPhase::GlobalMineCount`]).
     BudgetExhausted,
 }
 
@@ -136,6 +154,9 @@ pub struct InvalidConflict {
     /// [`Self::is_minimal`] is `true`, modifying or clearing *any single cell* in `clues`
     /// resolves this contradiction.
     clues: Vec<Point>,
+    /// Subset of [`Self::clues`] that are explicit `Mine` cells (non-empty only when
+    /// [`DiagnoseOptions::include_mines_as_suspect`] is `true`).
+    suspect_mines: Vec<Point>,
     /// Cell coordinates where basic unit propagation directly collided (`forced_mines > value` or
     /// `forced_mines + unknown_neighbors < value`), if the contradiction is reachable by unit
     /// propagation. Empty for deeper contradictions requiring `Pair`/partition backtracking.
@@ -143,6 +164,12 @@ pub struct InvalidConflict {
     /// `true` when `clues` was proven strictly minimal within the configured budget; `false` if
     /// shrinking aborted early due to [`DiagnoseOptions::limits`].
     is_minimal: bool,
+    /// `true` if clearing all cells in [`Self::clues`] still leaves at least one *disjoint*
+    /// unsatisfiable conflict inside the same connected component.
+    ///
+    /// Note: `false` only means no *disjoint* conflict remains; an overlapping conflict sharing a
+    /// clue with `clues` may still exist and will be surfaced on the next diagnosis after repair.
+    has_additional_conflicts: bool,
 }
 
 impl InvalidConflict {
@@ -150,6 +177,14 @@ impl InvalidConflict {
     #[inline]
     pub fn clues(&self) -> &[Point] {
         &self.clues
+    }
+
+    /// Returns the subset of [`Self::clues`] that are explicit `Mine` cells.
+    ///
+    /// Empty when [`DiagnoseOptions::include_mines_as_suspect`] is `false`.
+    #[inline]
+    pub fn suspect_mines(&self) -> &[Point] {
+        &self.suspect_mines
     }
 
     /// Returns witness cell coordinates where basic unit propagation directly collided, if any.
@@ -163,6 +198,13 @@ impl InvalidConflict {
     pub const fn is_minimal(&self) -> bool {
         self.is_minimal
     }
+
+    /// Returns `true` if clearing all cells in [`Self::clues`] still leaves a disjoint conflict
+    /// in the same connected component.
+    #[inline]
+    pub const fn has_additional_conflicts(&self) -> bool {
+        self.has_additional_conflicts
+    }
 }
 
 /// Diagnostic report produced by [`MineField::diagnose_invalid`] and its variants.
@@ -170,6 +212,8 @@ impl InvalidConflict {
 pub struct InvalidDiagnosis {
     status: DiagnosisStatus,
     conflicts: Vec<InvalidConflict>,
+    mine_count_bounds: Option<(u32, u32)>,
+    budget_phase: BudgetPhase,
 }
 
 impl InvalidDiagnosis {
@@ -192,6 +236,57 @@ impl InvalidDiagnosis {
     #[inline]
     pub const fn is_valid(&self) -> bool {
         matches!(self.status, DiagnosisStatus::Valid)
+    }
+
+    /// Returns `(min_possible, max_possible)` achievable total mines when the board has no local
+    /// partition contradiction and bounds completed within budget (populated for both
+    /// [`DiagnosisStatus::Valid`] and [`DiagnosisStatus::GlobalMineCount`]).
+    #[inline]
+    pub const fn mine_count_bounds(&self) -> Option<(u32, u32)> {
+        self.mine_count_bounds
+    }
+
+    /// Returns the configured total mine count when
+    /// [`Self::status`] is [`DiagnosisStatus::GlobalMineCount`].
+    #[inline]
+    pub const fn required_mines(&self) -> Option<u32> {
+        match self.status {
+            DiagnosisStatus::GlobalMineCount { required, .. } => Some(required),
+            _ => None,
+        }
+    }
+
+    /// Returns the minimum achievable total mine count when available (populated for both
+    /// [`DiagnosisStatus::Valid`] and [`DiagnosisStatus::GlobalMineCount`]).
+    #[inline]
+    pub const fn min_possible_mines(&self) -> Option<u32> {
+        match self.mine_count_bounds {
+            Some((min_m, _)) => Some(min_m),
+            None => None,
+        }
+    }
+
+    /// Returns the maximum achievable total mine count when available (populated for both
+    /// [`DiagnosisStatus::Valid`] and [`DiagnosisStatus::GlobalMineCount`]).
+    #[inline]
+    pub const fn max_possible_mines(&self) -> Option<u32> {
+        match self.mine_count_bounds {
+            Some((_, max_m)) => Some(max_m),
+            None => None,
+        }
+    }
+
+    /// Returns the [`BudgetPhase`] where work or duration limits expired, or
+    /// [`BudgetPhase::None`] if diagnosis completed cleanly.
+    #[inline]
+    pub const fn budget_phase(&self) -> BudgetPhase {
+        self.budget_phase
+    }
+
+    /// Returns `true` if any stage hit its configured work or duration limit.
+    #[inline]
+    pub const fn timed_out(&self) -> bool {
+        !matches!(self.budget_phase, BudgetPhase::None)
     }
 }
 
@@ -522,6 +617,37 @@ fn quickxplain(
     Ok(d1)
 }
 
+fn split_clues_and_suspect_mines(constraints: &[Constraint]) -> (Vec<Point>, Vec<Point>) {
+    let clues = constraints.iter().map(|c| c.point).collect();
+    let suspect_mines = constraints
+        .iter()
+        .filter(|c| c.value == UserCellValue::Mine)
+        .map(|c| c.point)
+        .collect();
+    (clues, suspect_mines)
+}
+
+fn select_witness_cells(
+    mus: &[Constraint],
+    mus_witness: Vec<Point>,
+    initial_witness: Vec<Point>,
+) -> Vec<Point> {
+    if !mus_witness.is_empty() {
+        return mus_witness;
+    }
+    let mus_pts: HashSet<Point> = mus.iter().map(|c| c.point).collect();
+    let intersecting: Vec<Point> = initial_witness
+        .iter()
+        .copied()
+        .filter(|p| mus_pts.contains(p))
+        .collect();
+    if !intersecting.is_empty() {
+        intersecting
+    } else {
+        initial_witness
+    }
+}
+
 pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -> InvalidDiagnosis {
     let snapshot = Snapshot::from_mine_field(field, options.include_mines_as_suspect);
     let mut init_opts = SolveOptions::new().with_return_early(false);
@@ -533,38 +659,59 @@ pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -
     }
     let mut budget = SolveBudget::from_options(init_opts);
     let mut conflicts = Vec::new();
-    let mut hit_budget = false;
+    let mut budget_phase = BudgetPhase::None;
 
     for comp in snapshot.connected_components() {
         match check_sat(&snapshot, &comp, &mut budget) {
             SatResult::Sat => {}
             SatResult::BudgetExhausted => {
-                hit_budget = true;
+                budget_phase = BudgetPhase::ComponentCheck;
                 break;
             }
             SatResult::Unsat(initial_witness) => {
                 match quickxplain(&snapshot, &[], &comp, &mut budget) {
                     Ok(mut mus) => {
                         mus.sort_by_key(|c| (c.point.y, c.point.x));
-                        let clues = mus.iter().map(|c| c.point).collect();
-                        let witness_cells = match check_sat(&snapshot, &mus, &mut budget) {
+                        let (clues, suspect_mines) = split_clues_and_suspect_mines(&mus);
+                        let mus_witness = match check_sat(&snapshot, &mus, &mut budget) {
                             SatResult::Unsat(w) => w,
-                            _ => initial_witness,
+                            _ => Vec::new(),
                         };
+                        let witness_cells =
+                            select_witness_cells(&mus, mus_witness, initial_witness);
+
+                        // Cheap check for any disjoint conflict remaining in the same component
+                        // even if all clues in `mus` were cleared.
+                        let mus_set: HashSet<Point> = clues.iter().copied().collect();
+                        let remaining: Vec<Constraint> = comp
+                            .iter()
+                            .copied()
+                            .filter(|c| !mus_set.contains(&c.point))
+                            .collect();
+                        let has_additional_conflicts = !remaining.is_empty()
+                            && matches!(
+                                check_sat(&snapshot, &remaining, &mut budget),
+                                SatResult::Unsat(_)
+                            );
+
                         conflicts.push(InvalidConflict {
                             clues,
+                            suspect_mines,
                             witness_cells,
                             is_minimal: true,
+                            has_additional_conflicts,
                         });
                     }
                     Err(()) => {
-                        let clues = comp.iter().map(|c| c.point).collect();
+                        let (clues, suspect_mines) = split_clues_and_suspect_mines(&comp);
                         conflicts.push(InvalidConflict {
                             clues,
+                            suspect_mines,
                             witness_cells: initial_witness,
                             is_minimal: false,
+                            has_additional_conflicts: false,
                         });
-                        hit_budget = true;
+                        budget_phase = BudgetPhase::MusShrinking;
                         break;
                     }
                 }
@@ -574,78 +721,88 @@ pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -
 
     if !conflicts.is_empty() {
         return InvalidDiagnosis {
-            status: if hit_budget {
-                DiagnosisStatus::BudgetExhausted
-            } else {
-                DiagnosisStatus::Contradiction
-            },
+            status: DiagnosisStatus::Contradiction,
             conflicts,
+            mine_count_bounds: None,
+            budget_phase,
         };
     }
 
-    if hit_budget {
+    if !matches!(budget_phase, BudgetPhase::None) {
         return InvalidDiagnosis {
             status: DiagnosisStatus::BudgetExhausted,
             conflicts,
+            mine_count_bounds: None,
+            budget_phase,
         };
     }
 
-    // No connected component is locally unsatisfiable; check global mine count if set.
-    if let Some(required) = snapshot.mine_count {
-        let mut full = snapshot.build_full_raw_field();
-        let opts = apply_budget_to_options(
-            SolveOptions::new()
-                .with_solve_depth(SolveDepth::Complete)
-                .with_return_early(false),
-            &budget,
-        );
-        let outcome = full.solve_with_options(opts);
-        consume_outcome_work(opts, outcome.remaining_work(), &mut budget);
-        if outcome.was_interrupted() || budget.check_exhausted() {
+    // No connected component is locally unsatisfiable; compute exact achievable mine-count bounds
+    // for both Valid and GlobalMineCount responses.
+    let mut full = snapshot.build_full_raw_field();
+    let opts = apply_budget_to_options(
+        SolveOptions::new()
+            .with_solve_depth(SolveDepth::Complete)
+            .with_return_early(false),
+        &budget,
+    );
+    let outcome = full.solve_with_options(opts);
+    consume_outcome_work(opts, outcome.remaining_work(), &mut budget);
+    if outcome.was_interrupted() || budget.check_exhausted() {
+        return InvalidDiagnosis {
+            status: DiagnosisStatus::BudgetExhausted,
+            conflicts,
+            mine_count_bounds: None,
+            budget_phase: BudgetPhase::GlobalMineCount,
+        };
+    }
+
+    let mine_count_bounds = full.achievable_mine_count_range();
+    if let Some(required) = snapshot.mine_count
+        && let Some((min_possible, max_possible)) = mine_count_bounds
+    {
+        if required < min_possible || required > max_possible {
             return InvalidDiagnosis {
-                status: DiagnosisStatus::BudgetExhausted,
+                status: DiagnosisStatus::GlobalMineCount {
+                    required,
+                    min_possible,
+                    max_possible,
+                },
                 conflicts,
+                mine_count_bounds,
+                budget_phase: BudgetPhase::None,
             };
         }
-
-        if let Some((min_possible, max_possible)) = full.achievable_mine_count_range() {
-            if required < min_possible || required > max_possible {
-                return InvalidDiagnosis {
-                    status: DiagnosisStatus::GlobalMineCount {
-                        required,
-                        min_possible,
-                        max_possible,
-                    },
-                    conflicts,
-                };
-            }
-            if full.reset_mine_count_for_diagnose(required).is_ok() {
-                let sample_opts = apply_budget_to_options(
-                    SolveOptions::new()
-                        .with_solve_depth(SolveDepth::Complete)
-                        .with_return_early(false),
-                    &budget,
-                );
-                match full.sample_board_with_options(sample_opts, 1u64) {
-                    Ok(_) => {}
-                    Err(SolverError::Unsatisfiable) => {
-                        return InvalidDiagnosis {
-                            status: DiagnosisStatus::GlobalMineCount {
-                                required,
-                                min_possible,
-                                max_possible,
-                            },
-                            conflicts,
-                        };
-                    }
-                    Err(SolverError::BudgetExhausted) => {
-                        return InvalidDiagnosis {
-                            status: DiagnosisStatus::BudgetExhausted,
-                            conflicts,
-                        };
-                    }
-                    Err(_) => {}
+        if full.reset_mine_count_for_diagnose(required).is_ok() {
+            let sample_opts = apply_budget_to_options(
+                SolveOptions::new()
+                    .with_solve_depth(SolveDepth::Complete)
+                    .with_return_early(false),
+                &budget,
+            );
+            match full.sample_board_with_options(sample_opts, 1u64) {
+                Ok(_) => {}
+                Err(SolverError::Unsatisfiable) => {
+                    return InvalidDiagnosis {
+                        status: DiagnosisStatus::GlobalMineCount {
+                            required,
+                            min_possible,
+                            max_possible,
+                        },
+                        conflicts,
+                        mine_count_bounds,
+                        budget_phase: BudgetPhase::None,
+                    };
                 }
+                Err(SolverError::BudgetExhausted) => {
+                    return InvalidDiagnosis {
+                        status: DiagnosisStatus::BudgetExhausted,
+                        conflicts,
+                        mine_count_bounds,
+                        budget_phase: BudgetPhase::GlobalMineCount,
+                    };
+                }
+                Err(_) => {}
             }
         }
     }
@@ -653,6 +810,8 @@ pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -
     InvalidDiagnosis {
         status: DiagnosisStatus::Valid,
         conflicts,
+        mine_count_bounds,
+        budget_phase: BudgetPhase::None,
     }
 }
 
@@ -801,6 +960,11 @@ mod tests {
             suspect.conflicts()[0].clues(),
             &[Point::new(0, 0), Point::new(1, 0), Point::new(2, 0)]
         );
+        assert_eq!(
+            suspect.conflicts()[0].suspect_mines(),
+            &[Point::new(0, 0), Point::new(2, 0)]
+        );
+        assert!(fixed.conflicts()[0].suspect_mines().is_empty());
     }
 
     #[test]
@@ -866,5 +1030,195 @@ mod tests {
                 Point::new(1, 2),
             ]
         );
+    }
+
+    #[test]
+    fn test_diagnose_board_a_local_two_cell_conflict() {
+        let field = MineField::from_spec(
+            "mines: 168
+             .............
+             .1112.212.10.
+             .2.33.21.431.
+             .2..21112..1.
+             .24431101332.
+             .1..2.1112.1.
+             .3432222.322.
+             ...212.323.2.
+             .4.44.6.33.2.
+             ..3......322.
+             .1335....3...
+             .01.2........
+             .11121.......
+             .3333..23....
+             ........4332.
+             .235.54..100.
+             .103.5.42211.
+             .202.5.312.2.
+             .30114.42.5..
+             .31102.5.4...
+             .2.1013..532.
+             .333112...32.
+             ...4.21244...
+             .5.5.3100.43.
+             .4.412.334.2.
+             .2.3123..4.3.
+             .............",
+        );
+        let diag = field.diagnose_invalid();
+        assert_eq!(diag.status(), DiagnosisStatus::Contradiction);
+        assert!(!diag.timed_out());
+        assert_eq!(diag.budget_phase(), BudgetPhase::None);
+        assert_eq!(diag.conflicts().len(), 1);
+        let c = &diag.conflicts()[0];
+        assert!(c.is_minimal());
+        assert_eq!(c.clues(), &[Point::new(8, 22), Point::new(8, 23)]);
+        assert!(!c.witness_cells().is_empty());
+        assert!(c.witness_cells().contains(&Point::new(8, 22)));
+    }
+
+    #[test]
+    fn test_diagnose_board_b_cascading_contradiction_mus() {
+        let field = MineField::from_spec(
+            "mines: 192
+             00000.........
+             01112.212.10..
+             02.33.21.431..
+             02..21112..1..
+             024431101332..
+             01..2.1112.1..
+             03432222.322..
+             0..212.323.2..
+             04.44.6.33.2..
+             0.3......322..
+             01335....3....
+             001.2.........
+             011121........
+             .3333..23.....
+             ........4332..
+             .235.54..100..
+             .103.5.42211..
+             .202.5.312.2..
+             .30114.42.5...
+             .31102.5.4....
+             .2.1013..532..
+             .333112...32..
+             ...4.21244....
+             .5.5.3111.43..
+             .4.412.334.2..
+             .2.3123..4.3..
+             ..............
+             ..............",
+        );
+        let diag = field.diagnose_invalid();
+        assert_eq!(diag.status(), DiagnosisStatus::Contradiction);
+        assert_eq!(diag.conflicts().len(), 1);
+        let c = &diag.conflicts()[0];
+        assert!(c.is_minimal());
+        assert!(c.clues().contains(&Point::new(4, 0)));
+        assert!(c.clues().contains(&Point::new(4, 1)));
+        assert!(c.clues().len() <= 5, "got clues: {:?}", c.clues());
+        assert!(!c.witness_cells().is_empty());
+        assert!(c.witness_cells().contains(&Point::new(4, 1)));
+    }
+
+    #[test]
+    fn test_diagnose_board_c_global_and_valid_mine_count_bounds() {
+        let base_grid = "
+             0122101.1000.
+             01..10111000.
+             012211110000.
+             000001.21100.
+             11000112.210.
+             .20111012.11.
+             .411.1012211.
+             ..211101.101.
+             ..5211121111.
+             ....11.1001..
+             .8.522110011.
+             ...3.2100000.
+             .3222.210000.
+             .10012.21100.
+             .3210112.100.
+             ...100011100.";
+
+        let invalid = MineField::from_spec(&format!("mines: 48{base_grid}"));
+        let diag = invalid.diagnose_invalid();
+        assert_eq!(
+            diag.status(),
+            DiagnosisStatus::GlobalMineCount {
+                required: 48,
+                min_possible: 32,
+                max_possible: 33,
+            }
+        );
+        assert_eq!(diag.required_mines(), Some(48));
+        assert_eq!(diag.min_possible_mines(), Some(32));
+        assert_eq!(diag.max_possible_mines(), Some(33));
+        assert_eq!(diag.mine_count_bounds(), Some((32, 33)));
+        assert!(diag.conflicts().is_empty());
+
+        for valid_mines in [32, 33] {
+            let valid = MineField::from_spec(&format!("mines: {valid_mines}{base_grid}"));
+            let vd = valid.diagnose_invalid();
+            assert_eq!(vd.status(), DiagnosisStatus::Valid);
+            assert!(vd.is_valid());
+            assert_eq!(vd.min_possible_mines(), Some(32));
+            assert_eq!(vd.max_possible_mines(), Some(33));
+            assert_eq!(vd.mine_count_bounds(), Some((32, 33)));
+        }
+    }
+
+    #[test]
+    fn test_diagnose_board_d_populates_witness_cells() {
+        let field = MineField::from_spec(
+            "mines: 32
+             111.21000
+             .112.2110
+             110112.21
+             0111012.1
+             01.100111
+             022200000
+             01.100000
+             011100000
+             121100111
+             .3.2101.2
+             .42.1023.
+             .321212.2
+             2.113.433
+             1233..5..
+             01..1....
+             0123..4..
+             0012322..
+             001.221..
+             2333.....
+             ...2.....",
+        );
+        let invalid_pts: Vec<Point> = field.invalid_cells().collect();
+        assert_eq!(invalid_pts, vec![Point::new(4, 14)]);
+
+        let diag = field.diagnose_invalid();
+        assert_eq!(diag.status(), DiagnosisStatus::Contradiction);
+        assert_eq!(diag.conflicts().len(), 1);
+        let c = &diag.conflicts()[0];
+        assert!(c.is_minimal());
+        assert!(c.clues().contains(&Point::new(4, 14)));
+        assert!(!c.witness_cells().is_empty());
+        assert!(c.witness_cells().contains(&Point::new(4, 14)));
+    }
+
+    #[test]
+    fn test_diagnose_budget_phase_on_tight_limit() {
+        let field = MineField::from_spec("0.1");
+        let diag = field.diagnose_invalid_with_options(DiagnoseOptions::new().with_max_work(1));
+        assert_eq!(diag.status(), DiagnosisStatus::Contradiction);
+        assert!(diag.timed_out());
+        assert_eq!(diag.budget_phase(), BudgetPhase::MusShrinking);
+        assert!(!diag.conflicts()[0].is_minimal());
+
+        let zero_budget =
+            field.diagnose_invalid_with_options(DiagnoseOptions::new().with_max_work(0));
+        assert_eq!(zero_budget.status(), DiagnosisStatus::BudgetExhausted);
+        assert!(zero_budget.timed_out());
+        assert_eq!(zero_budget.budget_phase(), BudgetPhase::ComponentCheck);
     }
 }

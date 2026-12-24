@@ -1,6 +1,7 @@
 use minesweeper_solver::{
-    DiagnoseOptions as CoreDiagnoseOptions, DiagnosisStatus as CoreDiagnosisStatus,
-    InvalidConflict as CoreInvalidConflict, InvalidDiagnosis as CoreInvalidDiagnosis,
+    BudgetPhase as CoreBudgetPhase, DiagnoseOptions as CoreDiagnoseOptions,
+    DiagnosisStatus as CoreDiagnosisStatus, InvalidConflict as CoreInvalidConflict,
+    InvalidDiagnosis as CoreInvalidDiagnosis,
 };
 use wasm_bindgen::prelude::*;
 
@@ -51,6 +52,23 @@ impl DiagnoseOptions {
     }
 }
 
+/// Pipeline stage where diagnostic limits were exhausted, if any.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPhase {
+    /// All stages completed within the configured limits.
+    None = 0,
+    /// Limits expired while checking whether a connected component is satisfiable.
+    ComponentCheck = 1,
+    /// A contradiction was proven, and limits expired while shrinking its conflict set with
+    /// QuickXplain (`status()` remains `Contradiction` and the conflict has `is_minimal() ==
+    /// false`).
+    MusShrinking = 2,
+    /// All components were individually satisfiable, and limits expired while computing global
+    /// mine-count bounds or verifying reachability.
+    GlobalMineCount = 3,
+}
+
 /// High-level classification returned by `InvalidDiagnosis.status()`.
 #[wasm_bindgen]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +76,15 @@ pub enum DiagnosisStatus {
     /// No local, partition-level, or global mine-count contradiction exists.
     Valid = 0,
     /// One or more connected frontier components are unsatisfiable; inspect `conflicts()`.
+    ///
+    /// If limits expired during QuickXplain shrinking, `status()` remains `Contradiction`,
+    /// `budget_phase()` reports `BudgetPhase.MusShrinking`, and the affected conflict has
+    /// `is_minimal() == false`.
     Contradiction = 1,
     /// Every connected component is individually satisfiable, but no combination of valid
     /// partition mine counts plus exterior unknowns can match `required_mines()`.
     GlobalMineCount = 2,
-    /// Work or duration limits expired before satisfiability or MUS minimality could be proven.
+    /// Work or duration limits expired before any contradiction was proven.
     BudgetExhausted = 3,
 }
 
@@ -90,6 +112,17 @@ impl InvalidConflict {
         self.inner.clues().iter().copied().map(Into::into).collect()
     }
 
+    /// Subset of `clues()` that are explicit `Mine` cells (non-empty only when
+    /// `include_mines_as_suspect` is `true`).
+    pub fn suspect_mines(&self) -> Vec<Point> {
+        self.inner
+            .suspect_mines()
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect()
+    }
+
     /// Cell coordinates where basic unit propagation directly collided, when available.
     pub fn witness_cells(&self) -> Vec<Point> {
         self.inner
@@ -103,6 +136,12 @@ impl InvalidConflict {
     /// Returns `true` when `clues()` was proven strictly minimal within budget.
     pub fn is_minimal(&self) -> bool {
         self.inner.is_minimal()
+    }
+
+    /// Returns `true` if clearing all cells in `clues()` still leaves a *disjoint* conflict in
+    /// the same connected component.
+    pub fn has_additional_conflicts(&self) -> bool {
+        self.inner.has_additional_conflicts()
     }
 }
 
@@ -148,25 +187,33 @@ impl InvalidDiagnosis {
 
     /// Configured total mine count when `status() == DiagnosisStatus.GlobalMineCount`.
     pub fn required_mines(&self) -> Option<u32> {
-        match self.inner.status() {
-            CoreDiagnosisStatus::GlobalMineCount { required, .. } => Some(required),
-            _ => None,
-        }
+        self.inner.required_mines()
     }
 
-    /// Minimum achievable total mines when `status() == DiagnosisStatus.GlobalMineCount`.
+    /// Minimum achievable total mines when available (populated for both
+    /// `DiagnosisStatus.Valid` and `DiagnosisStatus.GlobalMineCount`).
     pub fn min_possible_mines(&self) -> Option<u32> {
-        match self.inner.status() {
-            CoreDiagnosisStatus::GlobalMineCount { min_possible, .. } => Some(min_possible),
-            _ => None,
+        self.inner.min_possible_mines()
+    }
+
+    /// Maximum achievable total mines when available (populated for both
+    /// `DiagnosisStatus.Valid` and `DiagnosisStatus.GlobalMineCount`).
+    pub fn max_possible_mines(&self) -> Option<u32> {
+        self.inner.max_possible_mines()
+    }
+
+    /// Pipeline stage where work or duration limits expired, or `BudgetPhase.None`.
+    pub fn budget_phase(&self) -> BudgetPhase {
+        match self.inner.budget_phase() {
+            CoreBudgetPhase::None => BudgetPhase::None,
+            CoreBudgetPhase::ComponentCheck => BudgetPhase::ComponentCheck,
+            CoreBudgetPhase::MusShrinking => BudgetPhase::MusShrinking,
+            CoreBudgetPhase::GlobalMineCount => BudgetPhase::GlobalMineCount,
         }
     }
 
-    /// Maximum achievable total mines when `status() == DiagnosisStatus.GlobalMineCount`.
-    pub fn max_possible_mines(&self) -> Option<u32> {
-        match self.inner.status() {
-            CoreDiagnosisStatus::GlobalMineCount { max_possible, .. } => Some(max_possible),
-            _ => None,
-        }
+    /// Returns `true` if any stage hit its configured work or duration limit.
+    pub fn timed_out(&self) -> bool {
+        self.inner.timed_out()
     }
 }

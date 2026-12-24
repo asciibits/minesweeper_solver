@@ -87,7 +87,9 @@ pub use board::Board;
 pub use cell::api::{
     BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue, LevelGranularity,
 };
-pub use diagnose::{DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis};
+pub use diagnose::{
+    BudgetPhase, DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis,
+};
 pub use game::{AdvanceResult, AdvanceStop, Game};
 pub use grid::{BoardConfig, Dimensions, Point};
 pub use hunt::{

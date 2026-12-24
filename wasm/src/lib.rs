@@ -18,7 +18,9 @@ pub use wasm_cell::{
     BoardCell, Cell, CellKind, CellValue, DifficultyLevel, InferenceStats, InferredKind,
     InferredValue, LevelGranularity,
 };
-pub use wasm_diagnose::{DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis};
+pub use wasm_diagnose::{
+    BudgetPhase, DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis,
+};
 pub use wasm_game::{AdvanceResult, AdvanceStop, Game};
 pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
@@ -259,6 +261,10 @@ mod tests {
             suspect.conflicts()[0].clues(),
             vec![Point::new(0, 0), Point::new(1, 0), Point::new(2, 0)]
         );
+        assert_eq!(
+            suspect.conflicts()[0].suspect_mines(),
+            vec![Point::new(0, 0), Point::new(2, 0)]
+        );
 
         let global = MineField::from_spec("mines:3\n1.@1.\n@@@@@").unwrap();
         let gd = global.diagnose_invalid();
@@ -266,8 +272,13 @@ mod tests {
         assert_eq!(gd.required_mines(), Some(3));
         assert_eq!(gd.min_possible_mines(), Some(2));
         assert_eq!(gd.max_possible_mines(), Some(2));
+        assert_eq!(gd.budget_phase(), BudgetPhase::None);
+        assert!(!gd.timed_out());
 
         let ok = MineField::from_spec("0.1.\n..22\n...1").unwrap();
-        assert!(ok.diagnose_invalid().is_valid());
+        let ok_diag = ok.diagnose_invalid();
+        assert!(ok_diag.is_valid());
+        assert_eq!(ok_diag.min_possible_mines(), Some(2));
+        assert_eq!(ok_diag.max_possible_mines(), Some(3));
     }
 }
