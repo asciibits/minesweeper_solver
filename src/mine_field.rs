@@ -2016,19 +2016,191 @@ impl MineField {
     }
 
     /// Returns an iterator over contradictory opened cell [`Point`] coordinates currently on the
-    /// board.
+    /// board, without mutating solver state or requiring a mine count.
+    ///
+    /// Includes both direct single-cell violations (`value < known_mines` or
+    /// `value > known_mines + unknown_neighbors`) and multi-cell contradictions reachable via
+    /// deterministic fixed-point basic unit propagation when un-propagated edits remain in
+    /// `basic_queue`.
     pub fn invalid_cells(&self) -> impl Iterator<Item = Point> + use<'_> {
-        self.invalid_cells
+        let mut invalid = Vec::new();
+        if self.invalid_cells.is_empty() && self.basic_queue.is_empty() {
+            return invalid.into_iter();
+        }
+
+        let mut in_invalid = vec![false; self.cells.len()];
+        for &idx in &self.invalid_cells {
+            if self.is_cell_invalid(idx) && !in_invalid[idx.val() as usize] {
+                in_invalid[idx.val() as usize] = true;
+                invalid.push(self.coordinates(idx));
+            }
+        }
+
+        if !self.basic_queue.is_empty() {
+            self.collect_unit_propagation_invalid(&mut in_invalid, &mut invalid);
+        }
+
+        invalid.into_iter()
+    }
+
+    /// Runs an on-demand diagnostic to isolate minimal unsatisfiable clue sets (MUS) or global
+    /// mine-count contradictions.
+    ///
+    /// Unlike the fast [`Self::invalid_cells`], this uses partition isolation, a layered solver
+    /// oracle (unit propagation -> `Pair` -> exact partition backtracking), and QuickXplain
+    /// shrinking. Equivalent to `self.diagnose_invalid_with_options(DiagnoseOptions::new())`.
+    ///
+    /// See [`DiagnoseOptions`](crate::DiagnoseOptions), [`DiagnosisStatus`](crate::DiagnosisStatus),
+    /// and [`InvalidConflict`](crate::InvalidConflict) for mine semantics, non-uniqueness, and
+    /// multiple-conflict caveats.
+    pub fn diagnose_invalid(&self) -> crate::InvalidDiagnosis {
+        crate::diagnose::diagnose_mine_field(self, crate::DiagnoseOptions::new())
+    }
+
+    /// Like [`Self::diagnose_invalid`], bounded by `timeout`.
+    pub fn diagnose_invalid_with_timeout(&self, timeout: Duration) -> crate::InvalidDiagnosis {
+        crate::diagnose::diagnose_mine_field(
+            self,
+            crate::DiagnoseOptions::new().with_max_duration(timeout),
+        )
+    }
+
+    /// Like [`Self::diagnose_invalid`], configured by `options`.
+    pub fn diagnose_invalid_with_options(
+        &self,
+        options: crate::DiagnoseOptions,
+    ) -> crate::InvalidDiagnosis {
+        crate::diagnose::diagnose_mine_field(self, options)
+    }
+
+    /// Computes the `(min_possible, max_possible)` total mine count achievable across committed
+    /// known/inferred mines, solved partitions, and exterior unknowns.
+    ///
+    /// Returns `None` if any partition lacks completed stats.
+    pub(crate) fn achievable_mine_count_range(&self) -> Option<(u32, u32)> {
+        let mut min_m = self.known_mine_count;
+        let mut max_m = self.known_mine_count;
+        for p in self.partitions.values() {
+            let stats = p.stats()?;
+            let (pmin, pmax) = stats.stats_by_mine_count.mine_count_range()?;
+            min_m = min_m.saturating_add(u32::from(pmin));
+            max_m = max_m.saturating_add(u32::from(pmax));
+        }
+        let mut exterior = 0u32;
+        for pt in self.dimensions().points() {
+            let cell = self.cells[self.cell_idx(pt)];
+            if cell.value.is_unknown() && !cell.flags.is_marked_mask(FlagMask::IN_PARTITION.mask())
+            {
+                exterior += 1;
+            }
+        }
+        max_m = max_m.saturating_add(exterior);
+        Some((min_m, max_m))
+    }
+
+    pub(crate) fn reset_mine_count_for_diagnose(
+        &mut self,
+        mine_count: u32,
+    ) -> Result<(), SolverError> {
+        let area = self.dimensions().area();
+        if mine_count > area {
+            return Err(SolverError::Unsatisfiable);
+        }
+        self.mine_count = Some(mine_count);
+        Ok(())
+    }
+
+    /// Runs a deterministic, read-only fixed-point basic unit-propagation pass over pending
+    /// opened cells (and any opened neighbors touched by newly forced cells), appending newly
+    /// violated opened cell coordinates to `invalid` without duplicates.
+    fn collect_unit_propagation_invalid(&self, in_invalid: &mut [bool], invalid: &mut Vec<Point>) {
+        const STATE_UNKNOWN: u8 = 0;
+        const STATE_SAFE: u8 = 1;
+        const STATE_MINE: u8 = 2;
+
+        let len = self.cells.len();
+        let mut state = vec![STATE_UNKNOWN; len];
+        let mut in_queue = vec![false; len];
+        let mut queue = std::collections::VecDeque::new();
+
+        // Seed in deterministic row-major CellIdx order so output is independent of queue
+        // insertion history.
+        let mut initial: Vec<CellIdx> = self
+            .basic_queue
             .iter()
-            .copied()
-            .filter(|&idx| self.is_cell_invalid(idx))
-            .chain(self.basic_queue.iter().filter(|&idx| {
-                !self.cells[idx]
-                    .flags
-                    .is_marked_mask(FlagMask::IN_INVALID.mask())
-                    && self.is_cell_invalid(idx)
-            }))
-            .map(|idx| self.coordinates(idx))
+            .filter(|&idx| self.cells[idx].value.is_opened())
+            .collect();
+        initial.sort_by_key(|idx| idx.val());
+        for idx in initial {
+            let slot = idx.val() as usize;
+            if !in_queue[slot] {
+                in_queue[slot] = true;
+                queue.push_back(idx);
+            }
+        }
+
+        let offsets = self.neighbor_offsets;
+        while let Some(idx) = queue.pop_front() {
+            let slot = idx.val() as usize;
+            in_queue[slot] = false;
+            if in_invalid[slot] {
+                continue;
+            }
+
+            let cell = self.cells[idx];
+            if !cell.value.is_opened() {
+                continue;
+            }
+
+            let target = cell.value.mine_count();
+            let mut forced_mines = cell.neighbors.mines().len();
+            let mut unknown_buf = [CellIdx::from(0u32); 8];
+            let mut unknown_len = 0usize;
+            for n_idx in idx.neighbor_iter(&offsets, cell.neighbors.unknown()) {
+                match state[n_idx.val() as usize] {
+                    STATE_MINE => forced_mines += 1,
+                    STATE_SAFE => {}
+                    _ => {
+                        unknown_buf[unknown_len] = n_idx;
+                        unknown_len += 1;
+                    }
+                }
+            }
+
+            let unknown_count = unknown_len as u8;
+            if forced_mines > target || forced_mines + unknown_count < target {
+                in_invalid[slot] = true;
+                invalid.push(self.coordinates(idx));
+                continue;
+            }
+
+            if unknown_count == 0 {
+                continue;
+            }
+
+            let forced_state = if forced_mines == target {
+                STATE_SAFE
+            } else if forced_mines + unknown_count == target {
+                STATE_MINE
+            } else {
+                continue;
+            };
+
+            for &u_idx in &unknown_buf[..unknown_len] {
+                let u_slot = u_idx.val() as usize;
+                if state[u_slot] == STATE_UNKNOWN {
+                    state[u_slot] = forced_state;
+                    let opened_mask = self.cells[u_idx].neighbors.opened();
+                    for n_idx in u_idx.neighbor_iter(&offsets, opened_mask) {
+                        let n_slot = n_idx.val() as usize;
+                        if !in_invalid[n_slot] && !in_queue[n_slot] {
+                            in_queue[n_slot] = true;
+                            queue.push_back(n_idx);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the calculated or trivial mine probability for the cell at `point`.
@@ -6274,6 +6446,164 @@ mod tests {
         let invalid: Vec<_> = field.invalid_cells().collect();
         assert_eq!(invalid.len(), 1);
         assert!(invalid[0].x == 4 || invalid[0].x == 6);
+    }
+
+    #[test]
+    fn test_invalid_cells_unit_propagation_shared_neighbor() {
+        // Two adjacent cells disagreeing on one shared unopened neighbor:
+        // (6, 23) = 1 with only unopened neighbor (6, 24) forces mine;
+        // (7, 23) = 0 is adjacent to (6, 24) and forces safe.
+        let mut field = MineField::new(Dimensions::new(10, 26));
+        for pt in field.dimensions().points() {
+            field
+                .set_cell(UserCell {
+                    point: pt,
+                    value: UserCellValue::Wall,
+                })
+                .unwrap();
+        }
+        field
+            .set_cells([
+                UserCell {
+                    point: Point::new(6, 23),
+                    value: UserCellValue::Opened(1),
+                },
+                UserCell {
+                    point: Point::new(7, 23),
+                    value: UserCellValue::Opened(0),
+                },
+                UserCell {
+                    point: Point::new(6, 24),
+                    value: UserCellValue::Unknown,
+                },
+            ])
+            .unwrap();
+
+        let invalid: Vec<_> = field.invalid_cells().collect();
+        assert_eq!(invalid, vec![Point::new(7, 23)]);
+        // Must remain read-only (no inferences written to the field).
+        assert!(!field.has_inferred_cells());
+    }
+
+    #[test]
+    fn test_invalid_cells_unit_propagation_zero_leaves_two_short() {
+        // (4, 0) = 0 forces (5, 0) and (5, 1) safe, leaving (4, 1) = 2 with only (5, 2) unopened.
+        let mut field = MineField::new(Dimensions::new(8, 5));
+        for pt in field.dimensions().points() {
+            field
+                .set_cell(UserCell {
+                    point: pt,
+                    value: UserCellValue::Wall,
+                })
+                .unwrap();
+        }
+        field
+            .set_cells([
+                UserCell {
+                    point: Point::new(4, 0),
+                    value: UserCellValue::Opened(0),
+                },
+                UserCell {
+                    point: Point::new(4, 1),
+                    value: UserCellValue::Opened(2),
+                },
+                UserCell {
+                    point: Point::new(5, 0),
+                    value: UserCellValue::Unknown,
+                },
+                UserCell {
+                    point: Point::new(5, 1),
+                    value: UserCellValue::Unknown,
+                },
+                UserCell {
+                    point: Point::new(5, 2),
+                    value: UserCellValue::Unknown,
+                },
+            ])
+            .unwrap();
+
+        let invalid: Vec<_> = field.invalid_cells().collect();
+        assert_eq!(invalid, vec![Point::new(4, 1)]);
+        assert!(!field.has_inferred_cells());
+    }
+
+    #[test]
+    fn test_invalid_cells_unit_propagation_three_forced_mines_around_one() {
+        // Multi-cell propagation forces (4, 13), (5, 13), and (3, 14) to be mines,
+        // contradicting (4, 14) = 1 which touches all three.
+        let mut field = MineField::new(Dimensions::new(8, 17));
+        for pt in field.dimensions().points() {
+            field
+                .set_cell(UserCell {
+                    point: pt,
+                    value: UserCellValue::Wall,
+                })
+                .unwrap();
+        }
+        field
+            .set_cells([
+                // Helper clues that each uniquely force one mine (non-overlapping neighbors).
+                UserCell {
+                    point: Point::new(3, 12),
+                    value: UserCellValue::Opened(1),
+                },
+                UserCell {
+                    point: Point::new(6, 12),
+                    value: UserCellValue::Opened(1),
+                },
+                UserCell {
+                    point: Point::new(2, 14),
+                    value: UserCellValue::Opened(1),
+                },
+                // Forced mine targets.
+                UserCell {
+                    point: Point::new(4, 13),
+                    value: UserCellValue::Unknown,
+                },
+                UserCell {
+                    point: Point::new(5, 13),
+                    value: UserCellValue::Unknown,
+                },
+                UserCell {
+                    point: Point::new(3, 14),
+                    value: UserCellValue::Unknown,
+                },
+                // Target cell touching all three forced mines.
+                UserCell {
+                    point: Point::new(4, 14),
+                    value: UserCellValue::Opened(1),
+                },
+            ])
+            .unwrap();
+
+        let invalid: Vec<_> = field.invalid_cells().collect();
+        assert_eq!(invalid, vec![Point::new(4, 14)]);
+        assert!(!field.has_inferred_cells());
+    }
+
+    #[test]
+    fn test_invalid_cells_valid_propagation_returns_empty() {
+        // Multi-step unit-propagation chain that stays completely consistent
+        // (valid solution has mines at (3, 0) and (3, 2)).
+        let mut field = MineField::from_spec(
+            "0.1.
+             ..22
+             ...1",
+        );
+        assert!(field.invalid_cells().next().is_none());
+        field.solve();
+        assert!(field.invalid_cells().next().is_none());
+
+        // Single-cell local invalid and multi-cell contradiction remain deduplicated.
+        let mut dup = MineField::from_spec("*1*\n0.1");
+        let invalid: Vec<_> = dup.invalid_cells().collect();
+        let mut uniq = invalid.clone();
+        uniq.sort_by_key(|p| (p.y, p.x));
+        uniq.dedup();
+        assert_eq!(invalid.len(), uniq.len());
+        assert!(invalid.contains(&Point::new(1, 0)));
+        dup.solve();
+        assert!(!dup.invalid_cells().collect::<Vec<_>>().is_empty());
     }
 
     #[test]

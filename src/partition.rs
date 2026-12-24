@@ -842,6 +842,25 @@ pub(crate) enum MineCountTallies {
 }
 
 impl MineCountTallies {
+    /// Returns the `(min, max)` mine count across all entries with non-zero solution counts,
+    /// or `None` if no valid solution exists.
+    pub(crate) fn mine_count_range(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::U64(v) => {
+                let mut iter = v.iter().filter(|(_, s)| s.n > 0).map(|(mc, _)| *mc);
+                let first = iter.next()?;
+                let last = iter.next_back().unwrap_or(first);
+                Some((first, last))
+            }
+            Self::U128(v) => {
+                let mut iter = v.iter().filter(|(_, s)| s.n > 0).map(|(mc, _)| *mc);
+                let first = iter.next()?;
+                let last = iter.next_back().unwrap_or(first);
+                Some((first, last))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         match self {

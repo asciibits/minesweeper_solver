@@ -63,6 +63,7 @@ mod board;
 mod cell;
 #[cfg(any(feature = "colored", feature = "debug", feature = "debug-playthrough"))]
 mod colored;
+mod diagnose;
 mod effort;
 mod game;
 mod grid;
@@ -86,6 +87,7 @@ pub use board::Board;
 pub use cell::api::{
     BoardCell, Cell, CellValue, DifficultyLevel, InferenceStats, InferredValue, LevelGranularity,
 };
+pub use diagnose::{DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis};
 pub use game::{AdvanceResult, AdvanceStop, Game};
 pub use grid::{BoardConfig, Dimensions, Point};
 pub use hunt::{

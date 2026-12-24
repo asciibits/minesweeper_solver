@@ -305,9 +305,40 @@ macro_rules! impl_mine_field_methods {
                 self.$accessor().has_inferred_cells()
             }
 
-            /// Returns all contradictory opened cell [`Point`] coordinates.
+            /// Returns deduplicated contradictory opened cell [`Point`] coordinates, including
+            /// multi-cell contradictions reachable via basic unit propagation.
             pub fn invalid_cells(&self) -> Vec<Point> {
                 self.$accessor().invalid_cells().map(Into::into).collect()
+            }
+
+            /// Runs an on-demand diagnostic to isolate minimal unsatisfiable clue sets (MUS) or
+            /// global mine-count contradictions.
+            ///
+            /// Unlike the fast `invalid_cells()`, this uses partition isolation, a layered solver
+            /// oracle (unit propagation -> `Pair` -> exact partition backtracking), and QuickXplain
+            /// shrinking. See `DiagnoseOptions`, `DiagnosisStatus`, and `InvalidConflict` for mine
+            /// semantics, non-uniqueness, and multiple-conflict caveats.
+            pub fn diagnose_invalid(&self) -> $crate::wasm_diagnose::InvalidDiagnosis {
+                self.$accessor().diagnose_invalid().into()
+            }
+
+            /// Like `diagnose_invalid()`, bounded to `timeout_ms` milliseconds.
+            pub fn diagnose_invalid_with_timeout(
+                &self,
+                timeout_ms: f64,
+            ) -> Result<$crate::wasm_diagnose::InvalidDiagnosis, JsError> {
+                let dur = duration_from_ms(timeout_ms, "timeout_ms")?;
+                Ok(self.$accessor().diagnose_invalid_with_timeout(dur).into())
+            }
+
+            /// Like `diagnose_invalid()`, configured by `options`.
+            pub fn diagnose_invalid_with_options(
+                &self,
+                options: &$crate::wasm_diagnose::DiagnoseOptions,
+            ) -> $crate::wasm_diagnose::InvalidDiagnosis {
+                self.$accessor()
+                    .diagnose_invalid_with_options(options.inner)
+                    .into()
             }
 
             /// Returns the calculated or trivial [`CellProbability`] for `point`.

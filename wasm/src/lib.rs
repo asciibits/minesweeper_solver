@@ -4,6 +4,7 @@
 
 mod wasm_board;
 mod wasm_cell;
+mod wasm_diagnose;
 mod wasm_game;
 mod wasm_grid;
 mod wasm_hunt;
@@ -17,6 +18,7 @@ pub use wasm_cell::{
     BoardCell, Cell, CellKind, CellValue, DifficultyLevel, InferenceStats, InferredKind,
     InferredValue, LevelGranularity,
 };
+pub use wasm_diagnose::{DiagnoseOptions, DiagnosisStatus, InvalidConflict, InvalidDiagnosis};
 pub use wasm_game::{AdvanceResult, AdvanceStop, Game};
 pub use wasm_grid::{BoardConfig, Dimensions, Point};
 pub use wasm_hunt::{
@@ -230,5 +232,42 @@ mod tests {
         assert_eq!(res.next_hint_point(), Some(Point::new(1, 0)));
         assert_eq!(res.next_hint_level(), Some(DifficultyLevel::Pair));
         assert!(!game.verify_practice_level(DifficultyLevel::TripleLinear));
+    }
+
+    #[test]
+    fn mine_field_invalid_cells_unit_propagation_wasm() {
+        let field = MineField::from_spec("0.1").unwrap();
+        let invalid = field.invalid_cells();
+        assert_eq!(invalid, vec![Point::new(2, 0)]);
+
+        let valid = MineField::from_spec("0.1.").unwrap();
+        assert!(valid.invalid_cells().is_empty());
+    }
+
+    #[test]
+    fn mine_field_diagnose_invalid_wasm() {
+        let field = MineField::from_spec("*1*").unwrap();
+        let fixed = field.diagnose_invalid();
+        assert_eq!(fixed.status(), DiagnosisStatus::Contradiction);
+        assert_eq!(fixed.conflicts()[0].clues(), vec![Point::new(1, 0)]);
+        assert!(fixed.conflicts()[0].is_minimal());
+
+        let mut opts = DiagnoseOptions::new();
+        opts.with_include_mines_as_suspect(true);
+        let suspect = field.diagnose_invalid_with_options(&opts);
+        assert_eq!(
+            suspect.conflicts()[0].clues(),
+            vec![Point::new(0, 0), Point::new(1, 0), Point::new(2, 0)]
+        );
+
+        let global = MineField::from_spec("mines:3\n1.@1.\n@@@@@").unwrap();
+        let gd = global.diagnose_invalid();
+        assert_eq!(gd.status(), DiagnosisStatus::GlobalMineCount);
+        assert_eq!(gd.required_mines(), Some(3));
+        assert_eq!(gd.min_possible_mines(), Some(2));
+        assert_eq!(gd.max_possible_mines(), Some(2));
+
+        let ok = MineField::from_spec("0.1.\n..22\n...1").unwrap();
+        assert!(ok.diagnose_invalid().is_valid());
     }
 }
