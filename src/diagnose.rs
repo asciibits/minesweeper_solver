@@ -648,6 +648,261 @@ fn select_witness_cells(
     }
 }
 
+/// Fast O(|comp|) check for direct single-cell local violations before calling QuickXplain.
+///
+/// Matches [`MineField::invalid_cells`] semantics: an opened cell `p` with value `v` violates its
+/// local bounds when either:
+/// - `v > adj_unopened_and_mines` (not enough unopened/mine neighbors left to satisfy `v`), or
+/// - `v < adj_fixed_mines` (already touches too many fixed ground-truth mines), or
+/// - `include_mines_as_suspect` is `true` and `v < adj_fixed_mines + adj_suspect_mines`.
+///
+/// In the first two cases `{p}` is returned directly as a 1-cell MUS; in the third case, `p`
+/// paired with the first `v - adj_fixed_mines + 1` adjacent suspect mines (at most 9 cells total)
+/// forms an exact minimal MUS in O(1) without calling the solver.
+fn direct_local_mus(snapshot: &Snapshot, comp: &[Constraint]) -> Option<InvalidConflict> {
+    let w = snapshot.dims.width() as usize;
+    let h = snapshot.dims.height() as usize;
+    let idx_of = |pt: Point| pt.y as usize * w + pt.x as usize;
+
+    const CELL_UNKNOWN: u8 = 0;
+    const CELL_OPENED: u8 = 1;
+    const CELL_WALL: u8 = 2;
+    const CELL_FIXED_MINE: u8 = 3;
+    const CELL_SUSPECT_MINE: u8 = 4;
+
+    let mut kind = vec![CELL_UNKNOWN; w * h];
+    for &pt in &snapshot.walls {
+        kind[idx_of(pt)] = CELL_WALL;
+    }
+    for &pt in &snapshot.fixed_mines {
+        kind[idx_of(pt)] = CELL_FIXED_MINE;
+    }
+    for c in comp {
+        kind[idx_of(c.point)] = match c.value {
+            UserCellValue::Opened(_) => CELL_OPENED,
+            UserCellValue::Mine => CELL_SUSPECT_MINE,
+            _ => CELL_UNKNOWN,
+        };
+    }
+
+    for c in comp {
+        let UserCellValue::Opened(target) = c.value else {
+            continue;
+        };
+        let mut adj_fixed_mines = 0u8;
+        let mut adj_possible = 0u8;
+        let mut adj_suspect = Vec::new();
+        for npt in neighbor_points(snapshot.dims, c.point) {
+            match kind[idx_of(npt)] {
+                CELL_FIXED_MINE => {
+                    adj_fixed_mines += 1;
+                    adj_possible += 1;
+                }
+                CELL_SUSPECT_MINE => {
+                    adj_suspect.push(npt);
+                    adj_possible += 1;
+                }
+                CELL_UNKNOWN => adj_possible += 1,
+                _ => {}
+            }
+        }
+
+        if target > adj_possible || target < adj_fixed_mines {
+            return Some(InvalidConflict {
+                clues: vec![c.point],
+                suspect_mines: Vec::new(),
+                witness_cells: vec![c.point],
+                is_minimal: true,
+                has_additional_conflicts: false,
+            });
+        }
+
+        let total_mines = adj_fixed_mines as usize + adj_suspect.len();
+        if (target as usize) < total_mines {
+            adj_suspect.sort_by_key(|p| (p.y, p.x));
+            let need = (target - adj_fixed_mines) as usize + 1;
+            let suspect_mines: Vec<Point> = adj_suspect.into_iter().take(need).collect();
+            let mut clues = Vec::with_capacity(1 + suspect_mines.len());
+            clues.push(c.point);
+            clues.extend_from_slice(&suspect_mines);
+            clues.sort_by_key(|p| (p.y, p.x));
+            return Some(InvalidConflict {
+                clues,
+                suspect_mines,
+                witness_cells: vec![c.point],
+                is_minimal: true,
+                has_additional_conflicts: false,
+            });
+        }
+    }
+    None
+}
+
+/// Runs deterministic unit propagation with per-cell provenance tracking on `comp`.
+///
+/// When a collision is detected at opened cell `w`, walks backward along forcing-clue provenance
+/// links to return `(cone, witness_cells)` where `cone` is typically far smaller than `comp`.
+fn unit_prop_conflict_cone(
+    snapshot: &Snapshot,
+    comp: &[Constraint],
+) -> Option<(Vec<Constraint>, Point)> {
+    const STATE_UNKNOWN: u8 = 0;
+    const STATE_SAFE: u8 = 1;
+    const STATE_MINE: u8 = 2;
+
+    let w = snapshot.dims.width() as usize;
+    let h = snapshot.dims.height() as usize;
+    let len = w * h;
+    let idx_of = |pt: Point| pt.y as usize * w + pt.x as usize;
+
+    let mut state = vec![STATE_UNKNOWN; len];
+    let mut reason: Vec<Option<usize>> = vec![None; len];
+    let mut is_opened = vec![false; len];
+
+    for &pt in &snapshot.walls {
+        state[idx_of(pt)] = STATE_SAFE;
+    }
+    for &pt in &snapshot.fixed_mines {
+        state[idx_of(pt)] = STATE_MINE;
+    }
+    let mut queue = VecDeque::new();
+    let mut in_queue = vec![false; comp.len()];
+    for (ci, c) in comp.iter().enumerate() {
+        let slot = idx_of(c.point);
+        match c.value {
+            UserCellValue::Opened(_) => {
+                state[slot] = STATE_SAFE;
+                reason[slot] = Some(ci);
+                is_opened[slot] = true;
+                in_queue[ci] = true;
+                queue.push_back(ci);
+            }
+            UserCellValue::Mine => {
+                state[slot] = STATE_MINE;
+                reason[slot] = Some(ci);
+            }
+            _ => {}
+        }
+    }
+
+    let mut cell_to_opened: Vec<Vec<usize>> = vec![Vec::new(); len];
+    for (ci, c) in comp.iter().enumerate() {
+        if matches!(c.value, UserCellValue::Opened(_)) {
+            for npt in neighbor_points(snapshot.dims, c.point) {
+                cell_to_opened[idx_of(npt)].push(ci);
+            }
+        }
+    }
+
+    while let Some(ci) = queue.pop_front() {
+        in_queue[ci] = false;
+        let c = comp[ci];
+        let UserCellValue::Opened(target) = c.value else {
+            continue;
+        };
+
+        let mut forced_mines = 0u8;
+        let mut unknown_pts = [Point::new(0, 0); 8];
+        let mut unknown_len = 0usize;
+        for npt in neighbor_points(snapshot.dims, c.point) {
+            match state[idx_of(npt)] {
+                STATE_MINE => forced_mines += 1,
+                STATE_SAFE => {}
+                _ => {
+                    unknown_pts[unknown_len] = npt;
+                    unknown_len += 1;
+                }
+            }
+        }
+
+        let unknown_count = unknown_len as u8;
+        if forced_mines > target || forced_mines + unknown_count < target {
+            // Walk backward through provenance links to isolate the small causal cone.
+            let mut in_cone = vec![false; comp.len()];
+            let mut trace = VecDeque::new();
+            in_cone[ci] = true;
+            trace.push_back(ci);
+            while let Some(cur) = trace.pop_front() {
+                let cc = comp[cur];
+                if !matches!(cc.value, UserCellValue::Opened(_)) {
+                    continue;
+                }
+                for npt in neighbor_points(snapshot.dims, cc.point) {
+                    if let Some(src) = reason[idx_of(npt)]
+                        && !in_cone[src]
+                    {
+                        in_cone[src] = true;
+                        trace.push_back(src);
+                    }
+                }
+            }
+            let cone: Vec<Constraint> = comp
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &cc)| in_cone[i].then_some(cc))
+                .collect();
+            return Some((cone, c.point));
+        }
+
+        if unknown_count == 0 {
+            continue;
+        }
+        let forced_state = if forced_mines == target {
+            STATE_SAFE
+        } else if forced_mines + unknown_count == target {
+            STATE_MINE
+        } else {
+            continue;
+        };
+
+        for &upt in &unknown_pts[..unknown_len] {
+            let uslot = idx_of(upt);
+            if state[uslot] == STATE_UNKNOWN {
+                state[uslot] = forced_state;
+                reason[uslot] = Some(ci);
+                for &other_ci in &cell_to_opened[uslot] {
+                    if !in_queue[other_ci] {
+                        in_queue[other_ci] = true;
+                        queue.push_back(other_ci);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_disjoint_conflict_bounded(
+    snapshot: &Snapshot,
+    comp: &[Constraint],
+    mus_clues: &[Point],
+    budget: &mut SolveBudget,
+) -> bool {
+    if budget.check_exhausted() {
+        return false;
+    }
+    let mus_set: HashSet<Point> = mus_clues.iter().copied().collect();
+    let remaining: Vec<Constraint> = comp
+        .iter()
+        .copied()
+        .filter(|c| !mus_set.contains(&c.point))
+        .collect();
+    if remaining.is_empty() {
+        return false;
+    }
+    // Cap this optional secondary check so a huge component with a trivial 1-cell conflict
+    // finishes promptly instead of exhausting the caller's entire timeout.
+    let mut probe_opts = SolveOptions::new()
+        .with_max_work(250_000)
+        .with_max_duration(Duration::from_millis(20))
+        .with_return_early(false);
+    probe_opts = budget.remaining_options_for(probe_opts);
+    let mut probe_budget = SolveBudget::from_options(probe_opts);
+    let res = check_sat(snapshot, &remaining, &mut probe_budget);
+    budget.consume_work(probe_budget.work_used());
+    matches!(res, SatResult::Unsat(_))
+}
+
 pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -> InvalidDiagnosis {
     let snapshot = Snapshot::from_mine_field(field, options.include_mines_as_suspect);
     let mut init_opts = SolveOptions::new().with_return_early(false);
@@ -662,59 +917,77 @@ pub(crate) fn diagnose_mine_field(field: &MineField, options: DiagnoseOptions) -
     let mut budget_phase = BudgetPhase::None;
 
     for comp in snapshot.connected_components() {
-        match check_sat(&snapshot, &comp, &mut budget) {
-            SatResult::Sat => {}
-            SatResult::BudgetExhausted => {
-                budget_phase = BudgetPhase::ComponentCheck;
-                break;
-            }
-            SatResult::Unsat(initial_witness) => {
-                match quickxplain(&snapshot, &[], &comp, &mut budget) {
-                    Ok(mut mus) => {
-                        mus.sort_by_key(|c| (c.point.y, c.point.x));
-                        let (clues, suspect_mines) = split_clues_and_suspect_mines(&mus);
-                        let mus_witness = match check_sat(&snapshot, &mus, &mut budget) {
-                            SatResult::Unsat(w) => w,
-                            _ => Vec::new(),
-                        };
-                        let witness_cells =
-                            select_witness_cells(&mus, mus_witness, initial_witness);
+        if budget.check_exhausted() {
+            budget_phase = BudgetPhase::ComponentCheck;
+            break;
+        }
 
-                        // Cheap check for any disjoint conflict remaining in the same component
-                        // even if all clues in `mus` were cleared.
-                        let mus_set: HashSet<Point> = clues.iter().copied().collect();
-                        let remaining: Vec<Constraint> = comp
-                            .iter()
-                            .copied()
-                            .filter(|c| !mus_set.contains(&c.point))
-                            .collect();
-                        let has_additional_conflicts = !remaining.is_empty()
-                            && matches!(
-                                check_sat(&snapshot, &remaining, &mut budget),
-                                SatResult::Unsat(_)
-                            );
+        // Fast path 1: direct single-cell violation (zero solver calls, O(|comp|)).
+        if let Some(mut conflict) = direct_local_mus(&snapshot, &comp) {
+            budget.consume_work(1);
+            conflict.has_additional_conflicts =
+                has_disjoint_conflict_bounded(&snapshot, &comp, &conflict.clues, &mut budget);
+            conflicts.push(conflict);
+            continue;
+        }
 
-                        conflicts.push(InvalidConflict {
-                            clues,
-                            suspect_mines,
-                            witness_cells,
-                            is_minimal: true,
-                            has_additional_conflicts,
-                        });
-                    }
-                    Err(()) => {
-                        let (clues, suspect_mines) = split_clues_and_suspect_mines(&comp);
-                        conflicts.push(InvalidConflict {
-                            clues,
-                            suspect_mines,
-                            witness_cells: initial_witness,
-                            is_minimal: false,
-                            has_additional_conflicts: false,
-                        });
-                        budget_phase = BudgetPhase::MusShrinking;
+        // Fast path 2: unit-propagation provenance cone to avoid running QuickXplain on huge
+        // connected components (e.g. 50x50 boards).
+        let (candidate_set, initial_witness) =
+            if let Some((cone, witness)) = unit_prop_conflict_cone(&snapshot, &comp) {
+                budget.consume_work(1);
+                let seed = if cone.len() < comp.len()
+                    && matches!(
+                        check_sat(&snapshot, &cone, &mut budget),
+                        SatResult::Unsat(_)
+                    ) {
+                    cone
+                } else {
+                    comp.clone()
+                };
+                (seed, vec![witness])
+            } else {
+                match check_sat(&snapshot, &comp, &mut budget) {
+                    SatResult::Sat => continue,
+                    SatResult::BudgetExhausted => {
+                        budget_phase = BudgetPhase::ComponentCheck;
                         break;
                     }
+                    SatResult::Unsat(w) => (comp.clone(), w),
                 }
+            };
+
+        match quickxplain(&snapshot, &[], &candidate_set, &mut budget) {
+            Ok(mut mus) => {
+                mus.sort_by_key(|c| (c.point.y, c.point.x));
+                let (clues, suspect_mines) = split_clues_and_suspect_mines(&mus);
+                let mus_witness = match check_sat(&snapshot, &mus, &mut budget) {
+                    SatResult::Unsat(w) => w,
+                    _ => Vec::new(),
+                };
+                let witness_cells = select_witness_cells(&mus, mus_witness, initial_witness);
+                let has_additional_conflicts =
+                    has_disjoint_conflict_bounded(&snapshot, &comp, &clues, &mut budget);
+
+                conflicts.push(InvalidConflict {
+                    clues,
+                    suspect_mines,
+                    witness_cells,
+                    is_minimal: true,
+                    has_additional_conflicts,
+                });
+            }
+            Err(()) => {
+                let (clues, suspect_mines) = split_clues_and_suspect_mines(&candidate_set);
+                conflicts.push(InvalidConflict {
+                    clues,
+                    suspect_mines,
+                    witness_cells: initial_witness,
+                    is_minimal: false,
+                    has_additional_conflicts: false,
+                });
+                budget_phase = BudgetPhase::MusShrinking;
+                break;
             }
         }
     }
@@ -1270,5 +1543,36 @@ mod tests {
             assert_eq!(d.budget_phase(), BudgetPhase::None);
             assert_eq!(d.mine_count_bounds(), Some((98, 100)));
         }
+    }
+
+    #[test]
+    fn test_diagnose_50x50_direct_local_violation_fast_path() {
+        // Large 50x50 connected component (~2,499 opened cells) with a single direct local
+        // violation: (18, 40) = 8 surrounded by opened 0s (0 unopened neighbors).
+        let mut field = MineField::new(Dimensions::new(50, 50));
+        let mut cells = Vec::with_capacity(2500);
+        for pt in field.dimensions().points() {
+            let value = if pt == Point::new(18, 40) {
+                UserCellValue::Opened(8)
+            } else {
+                UserCellValue::Opened(0)
+            };
+            cells.push(UserCell { point: pt, value });
+        }
+        field.set_cells(cells).unwrap();
+        let _ = field.reset_mine_count_for_diagnose(500);
+
+        let opts = DiagnoseOptions::new()
+            .with_max_duration(Duration::from_millis(100))
+            .with_include_mines_as_suspect(true);
+        let diag = field.diagnose_invalid_with_options(opts);
+        assert_eq!(diag.status(), DiagnosisStatus::Contradiction);
+        assert!(!diag.timed_out());
+        assert_eq!(diag.budget_phase(), BudgetPhase::None);
+        assert_eq!(diag.conflicts().len(), 1);
+        let c = &diag.conflicts()[0];
+        assert!(c.is_minimal());
+        assert_eq!(c.clues(), &[Point::new(18, 40)]);
+        assert_eq!(c.witness_cells(), &[Point::new(18, 40)]);
     }
 }
