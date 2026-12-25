@@ -2082,9 +2082,13 @@ impl MineField {
         let mut max_m = self.known_mine_count;
         for p in self.partitions.values() {
             let stats = p.stats()?;
+            // `stats_by_mine_count` includes any `unknown_members` subsequently committed as
+            // `INF_MINE` (already counted in `known_mine_count`), so subtract `flagged` to avoid
+            // double-counting.
+            let (flagged, _) = stats.flagged_and_unknown_counts(&self.cells);
             let (pmin, pmax) = stats.stats_by_mine_count.mine_count_range()?;
-            min_m = min_m.saturating_add(u32::from(pmin));
-            max_m = max_m.saturating_add(u32::from(pmax));
+            min_m = min_m.saturating_add(u32::from(pmin.checked_sub(flagged)?));
+            max_m = max_m.saturating_add(u32::from(pmax.checked_sub(flagged)?));
         }
         let mut exterior = 0u32;
         for pt in self.dimensions().points() {

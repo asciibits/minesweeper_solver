@@ -1221,4 +1221,54 @@ mod tests {
         assert!(zero_budget.timed_out());
         assert_eq!(zero_budget.budget_phase(), BudgetPhase::ComponentCheck);
     }
+
+    #[test]
+    fn test_diagnose_30x16_mine_count_bounds_no_double_count() {
+        // Regression test: a mine inferred inside a solved partition after `stats_by_mine_count`
+        // was built previously caused `achievable_mine_count_range()` to double-count it, shifting
+        // the reported range from [98, 100] to [99, 101] and making `mines: 101` report
+        // GlobalMineCount despite lying inside [min_possible, max_possible].
+        let base_grid = "
+             1112..101123.2012322..22...2..
+             .22.33212.3..311...23.23.413..
+             12.222.12.434.124.432212.3.3.2
+             01234.31113.3111.4.4.20112....
+             001...20003.300224.5.412123...
+             00245310002.2013.313.3.2.2..31
+             122..1000011112..312121223..32
+             .2.33210000112.322.100123.33..
+             12111.100112.3210112222..3.222
+             1101221001.33.100001..22332100
+             .212.2001344.210111122101.2232
+             2.23.2001...22111.101221112...
+             222.2100134312.212212..10013.3
+             .221111101.212.201.12.31000111
+             3.3101.1013.211101112332110000
+             2..10111002.200000001..2.10000";
+
+        let opts = DiagnoseOptions::new().with_include_mines_as_suspect(true);
+        for mines in 98u32..=100 {
+            let f = MineField::from_spec(&format!("mines: {mines}{base_grid}"));
+            let d = f.diagnose_invalid_with_options(opts);
+            assert_eq!(d.status(), DiagnosisStatus::Valid, "mines={mines}");
+            assert!(!d.timed_out());
+            assert_eq!(d.mine_count_bounds(), Some((98, 100)));
+        }
+        for mines in [97u32, 101, 102] {
+            let f = MineField::from_spec(&format!("mines: {mines}{base_grid}"));
+            let d = f.diagnose_invalid_with_options(opts);
+            assert_eq!(
+                d.status(),
+                DiagnosisStatus::GlobalMineCount {
+                    required: mines,
+                    min_possible: 98,
+                    max_possible: 100,
+                },
+                "mines={mines}"
+            );
+            assert!(!d.timed_out());
+            assert_eq!(d.budget_phase(), BudgetPhase::None);
+            assert_eq!(d.mine_count_bounds(), Some((98, 100)));
+        }
+    }
 }
